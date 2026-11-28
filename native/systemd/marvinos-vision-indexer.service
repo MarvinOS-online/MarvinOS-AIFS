@@ -1,0 +1,27 @@
+[Unit]
+Description=MarvinOS vision indexer
+After=network-online.target ollama.service marvinos-indexer.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+User=root
+Group=root
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN
+# Lowest host scheduling priority (no true GPU nice on consumer NVIDIA).
+# Vision still submits work to Ollama on the GPU; this mainly yields CPU/IO
+# so wake-word Whisper can preempt host scheduling more easily.
+Nice=19
+CPUSchedulingPolicy=idle
+CPUWeight=1
+IOSchedulingClass=idle
+IOSchedulingPriority=7
+WorkingDirectory=/opt/marvinos/services/vision_indexer
+ExecStart=/opt/marvinos/native/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=marvinos.target

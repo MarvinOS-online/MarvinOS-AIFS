@@ -1,0 +1,22 @@
+[Unit]
+Description=MarvinOS Ollama worker on port %i (extra local GPU)
+Documentation=file:///opt/marvinos/docs
+After=network-online.target
+PartOf=marvinos.target
+
+[Service]
+Type=simple
+User=ollama
+Group=ollama
+# Port + CUDA device are supplied by /etc/marvinos/ollama-gpu-%i.env from apply-ollama-gpus.sh
+EnvironmentFile=-/etc/marvinos/ollama-gpu-%i.env
+Environment=OLLAMA_MODELS=/var/lib/marvinos/ollama/models
+Environment=HOME=/usr/share/ollama
+Environment=OLLAMA_KEEP_ALIVE=15m
+Environment=OLLAMA_HOST=127.0.0.1:%i
+ExecStart=/usr/local/bin/ollama serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=marvinos.target

@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# Build marvinos-desktop as a local .deb that installs:
+#   - GNOME Chat + Files clients
+#   - MarvinOS stack sources under /opt/marvinos (native systemd)
+#   - marvinos-setup helper (GPU-aware native systemd bring-up)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PKG_NAME="marvinos-desktop"
+VERSION="${MARVINOS_DESKTOP_VERSION:-$(date +%Y.%m.%d.%H%M)}"
+ARCH="$(dpkg --print-architecture)"
+OUT_DIR="${ROOT}/dist"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/${PKG_NAME}.XXXXXX")"
+trap 'rm -rf "${STAGE}"' EXIT
+
+APP_SRC="${ROOT}/desktop/gnome"
+LIB_DIR="${STAGE}/usr/lib/${PKG_NAME}"
+BIN_DIR="${STAGE}/usr/bin"
+APP_DIR="${STAGE}/usr/share/applications"
+DOC_DIR="${STAGE}/usr/share/doc/${PKG_NAME}"
+OPT_DIR="${STAGE}/opt/marvinos"
+DEBIAN_DIR="${STAGE}/DEBIAN"
+
+mkdir -p "${LIB_DIR}" "${BIN_DIR}" "${APP_DIR}" "${DOC_DIR}" "${OPT_DIR}" "${DEBIAN_DIR}" "${OUT_DIR}"
+
+# --- Desktop clients ---
+install -m 0644 \
+  "${APP_SRC}/chat_app.py" \
+  "${APP_SRC}/files_app.py" \
+  "${APP_SRC}/config.py" \
+  "${APP_SRC}/context_dialog.py" \
+  "${APP_SRC}/ops_dialog.py" \
+  "${APP_SRC}/ollama_prefs.py" \
+  "${APP_SRC}/exclude_prefs.py" \
+  "${APP_SRC}/net.py" \
+  "${APP_SRC}/markdown.py" \
+  "${APP_SRC}/wake_audio.py" \
+  "${LIB_DIR}/"
+
+chmod 0755 "${LIB_DIR}/chat_app.py" "${LIB_DIR}/files_app.py"
+
+cat > "${BIN_DIR}/marvinos-chat" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /usr/lib/marvinos-desktop/chat_app.py "$@"
+EOF
+
+cat > "${BIN_DIR}/marvinos-files" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /usr/lib/marvinos-desktop/files_app.py "$@"
+EOF
+chmod 0755 "${BIN_DIR}/marvinos-chat" "${BIN_DIR}/marvinos-files"
+
+cat > "${APP_DIR}/com.marvinos.Chat.desktop" <<'EOF'
+[Desktop Entry]
+Name=MarvinOS Chat
+Comment=Ask your files with voice wake-word support
+Exec=marvinos-chat
+Icon=user-available
+Terminal=false
+Type=Application
+Categories=Network;Chat;
+StartupNotify=true
+StartupWMClass=com.marvinos.Chat
+EOF
+
+cat > "${APP_DIR}/com.marvinos.Files.desktop" <<'EOF'
+[Desktop Entry]
+Name=MarvinOS Files
+Comment=Search, ask, and manage MarvinOS indexed files
+Exec=marvinos-files
+Icon=system-search
+Terminal=false
+Type=Application
+Categories=Utility;FileTools;
+StartupNotify=true
+StartupWMClass=com.marvinos.Files
+EOF
+chmod 0644 "${APP_DIR}/com.marvinos.Chat.desktop" "${APP_DIR}/com.marvinos.Files.desktop"
+
+# --- Full stack under /opt/marvinos (native systemd) ---
+copy_tree() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$(dirname "${dst}")"
+  rm -rf "${dst}"
+  cp -a "${src}" "${dst}"
+}
+
+copy_tree "${ROOT}/services" "${OPT_DIR}/services"
+copy_tree "${ROOT}/desktop_agent" "${OPT_DIR}/desktop_agent"
+copy_tree "${ROOT}/scripts" "${OPT_DIR}/scripts"
+copy_tree "${ROOT}/prompts" "${OPT_DIR}/prompts"
+copy_tree "${ROOT}/docs" "${OPT_DIR}/docs"
+copy_tree "${ROOT}/native" "${OPT_DIR}/native"
+# Drop local venv / logs / build artifacts from the package copy if present.
+rm -rf "${OPT_DIR}/native/.venv" "${OPT_DIR}/native/logs" || true
+rm -rf "${OPT_DIR}/services/common/build" "${OPT_DIR}/services/common/*.egg-info" || true
+# Service cwd copies of marvinos_common shadow the real package — never ship them.
+find "${OPT_DIR}/services" -mindepth 2 -maxdepth 2 -type d -name marvinos_common \
+  ! -path "${OPT_DIR}/services/common/marvinos_common" -exec rm -rf {} + 2>/dev/null || true
+find "${OPT_DIR}/services" -mindepth 2 -maxdepth 2 -type l -name marvinos_common -delete 2>/dev/null || true
+# Remote-only worker package (not used for local bring-up).
+if [ -d "${ROOT}/Docker Extras/LLMWorker" ]; then
+  mkdir -p "${OPT_DIR}/Docker Extras"
+  copy_tree "${ROOT}/Docker Extras/LLMWorker" "${OPT_DIR}/Docker Extras/LLMWorker"
+fi
+
+install -m 0644 "${ROOT}/readme.MD" "${OPT_DIR}/"
+
+install -m 0755 "${ROOT}/setup.sh" "${OPT_DIR}/setup.sh"
+install -m 0755 "${ROOT}/purge-index.sh" "${OPT_DIR}/purge-index.sh"
+
+mkdir -p "${STAGE}/opt/MarvinOS_Data"
+cat > "${STAGE}/opt/MarvinOS_Data/README" <<'EOF'
+MarvinOS persistent data (models, index, secrets).
+Created by marvinos-desktop; populated by marvinos-setup (native systemd).
+EOF
+
+cat > "${BIN_DIR}/marvinos-setup" <<'EOF'
+#!/usr/bin/env bash
+# Configure and start the MarvinOS native systemd stack (GPU-aware Whisper).
+set -euo pipefail
+STACK_ROOT="${MARVINOS_STACK_ROOT:-/opt/marvinos}"
+SETUP="${STACK_ROOT}/native/bin/setup-native.sh"
+if [ ! -x "${SETUP}" ] && [ -x "${STACK_ROOT}/setup.sh" ]; then
+  SETUP="${STACK_ROOT}/setup.sh"
+fi
+if [ ! -x "${SETUP}" ]; then
+  echo "MarvinOS native setup not found at ${STACK_ROOT}" >&2
+  exit 1
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Run as root: sudo marvinos-setup" >&2
+  exit 1
+fi
+export MARVINOS_STACK_ROOT="${STACK_ROOT}"
+export MARVINOS_DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
+export MARVINOS_FORCE_DEVICE="${MARVINOS_FORCE_DEVICE:-}"
+exec bash "${SETUP}" "$@"
+EOF
+chmod 0755 "${BIN_DIR}/marvinos-setup"
+
+cat > "${BIN_DIR}/marvinos-native" <<'EOF'
+#!/usr/bin/env bash
+# Manage host-native File Intelligence APIs + TTS (loopback multi-port helpers).
+# Prefer: sudo marvinos-setup  (systemd). These commands are for lab/debug use.
+set -euo pipefail
+STACK_ROOT="${MARVINOS_STACK_ROOT:-/opt/marvinos}"
+DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
+cmd="${1:-status}"
+shift || true
+case "${cmd}" in
+  bootstrap)
+    exec bash "${STACK_ROOT}/native/bin/bootstrap-venv.sh"
+    ;;
+  start)
+    if [ -d "${DATA_ROOT}" ] && [ -f "${STACK_ROOT}/native/env/native.env" ]; then
+      sed -i \
+        -e "s|/home/john/john's playland/MarvinOS_Data|${DATA_ROOT}|g" \
+        -e "s|HOST_HOME=/home/john|HOST_HOME=${HOME}|g" \
+        "${STACK_ROOT}/native/env/native.env" || true
+    fi
+    exec bash "${STACK_ROOT}/native/bin/start-native.sh"
+    ;;
+  stop)
+    exec bash "${STACK_ROOT}/native/bin/stop-native.sh"
+    ;;
+  health|status)
+    exec bash "${STACK_ROOT}/native/bin/health-native.sh"
+    ;;
+  *)
+    echo "usage: marvinos-native {bootstrap|start|stop|health}" >&2
+    exit 2
+    ;;
+esac
+EOF
+chmod 0755 "${BIN_DIR}/marvinos-native"
+
+cat > "${DOC_DIR}/copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: marvinos-desktop
+Copyright: MarvinOS local lab packaging
+License: proprietary-or-project
+ This package installs MarvinOS GNOME clients and native stack sources.
+EOF
+chmod 0644 "${DOC_DIR}/copyright"
+
+cat > "${DOC_DIR}/README.Debian" <<'EOF'
+MarvinOS desktop + native stack
+===============================
+
+After install:
+
+  sudo marvinos-setup
+
+That configures /opt/MarvinOS_Data, installs/refreshes systemd units, detects
+NVIDIA GPU support for Whisper (cuda vs cpu), and starts marvinos.target +
+Ollama on localhost ports.
+
+Force a mode:
+
+  sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup
+  sudo MARVINOS_FORCE_DEVICE=gpu marvinos-setup
+
+Desktop apps: marvinos-chat, marvinos-files (localhost multi-port APIs).
+
+Debug helpers:
+
+  marvinos-native health
+  marvinos-native start|stop
+EOF
+chmod 0644 "${DOC_DIR}/README.Debian"
+
+cat > "${DOC_DIR}/changelog" <<EOF
+${PKG_NAME} (${VERSION}) local; urgency=low
+
+  * Full-stack package with GPU/CPU-aware setup ($(date -u +%Y-%m-%dT%H:%M:%SZ)).
+
+ -- MarvinOS Lab <marvinos@localhost>  $(date -R)
+EOF
+gzip -9n "${DOC_DIR}/changelog"
+
+INSTALLED_SIZE="$(du -sk "${STAGE}/usr" "${STAGE}/opt" 2>/dev/null | awk '{s+=$1} END {print s+0}')"
+
+cat > "${DEBIAN_DIR}/control" <<EOF
+Package: ${PKG_NAME}
+Version: ${VERSION}
+Section: utils
+Priority: optional
+Architecture: ${ARCH}
+Maintainer: MarvinOS Lab <marvinos@localhost>
+Installed-Size: ${INSTALLED_SIZE}
+Depends: python3, python3-gi, python3-venv, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, wireplumber, pulseaudio-utils, mpv, ffmpeg, espeak-ng, imagemagick, rsync, curl, openssl, zstd
+Recommends: gnome-shell
+Suggests: nvidia-driver, ollama
+Description: MarvinOS Chat/Files clients and native stack
+ Installs GNOME desktop clients plus MarvinOS sources under /opt/marvinos.
+ Run \`marvinos-setup\` to configure and start the native systemd stack.
+ Desktop apps talk to localhost multi-port APIs.
+Homepage: https://localhost/
+EOF
+
+cat > "${DEBIAN_DIR}/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+# Local copies shadow the packaged launchers; remove known lab copies.
+for f in \
+  /home/*/.local/share/applications/com.marvinos.Chat.desktop \
+  /home/*/.local/share/applications/com.marvinos.Files.desktop
+do
+  if [ -f "$f" ]; then
+    rm -f "$f" || true
+  fi
+done
+
+mkdir -p /opt/MarvinOS_Data
+chmod 755 /opt/marvinos /opt/MarvinOS_Data || true
+
+# Orphaned per-service marvinos_common dirs shadow imports (cwd wins over site-packages).
+if [ -d /opt/marvinos/services ]; then
+  find /opt/marvinos/services -mindepth 2 -maxdepth 2 \( -type d -o -type l \) -name marvinos_common \
+    ! -path /opt/marvinos/services/common/marvinos_common -exec rm -rf {} + 2>/dev/null || true
+  rm -rf /opt/marvinos/services/common/build 2>/dev/null || true
+fi
+# Keep indexer prompt copies in sync with packaged prompts.
+if [ -d /opt/marvinos/prompts ] && [ -d /opt/MarvinOS_Data/indexer/prompts ]; then
+  cp -a /opt/marvinos/prompts/. /opt/MarvinOS_Data/indexer/prompts/ 2>/dev/null || true
+fi
+# Refresh editable common package when the native venv already exists.
+if [ -x /opt/marvinos/native/.venv/bin/pip ] && [ -d /opt/marvinos/services/common ]; then
+  /opt/marvinos/native/.venv/bin/pip install -e /opt/marvinos/services/common -q >/dev/null 2>&1 || true
+fi
+
+cat <<'MSG'
+
+MarvinOS desktop clients are installed (marvinos-chat, marvinos-files).
+
+To configure and start the native File Intelligence stack (GPU-aware Whisper):
+
+  sudo marvinos-setup
+
+Force CPU Whisper:
+
+  sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup
+
+MSG
+exit 0
+EOF
+
+cat > "${DEBIAN_DIR}/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+exit 0
+EOF
+chmod 0755 "${DEBIAN_DIR}/postinst" "${DEBIAN_DIR}/postrm"
+
+DEB_PATH="${OUT_DIR}/${PKG_NAME}_${VERSION}_${ARCH}.deb"
+rm -f "${OUT_DIR}/${PKG_NAME}_"*_"${ARCH}.deb"
+dpkg-deb --root-owner-group --build "${STAGE}" "${DEB_PATH}" >/dev/null
+dpkg-deb -I "${DEB_PATH}"
+echo "${DEB_PATH}"
