@@ -1,0 +1,8 @@
+httpx>=0.27.0
+fastapi>=0.115.0
+uvicorn>=0.32.0
+Pillow>=10.0.0
+numpy>=1.26.0,<2.3
+opencv-python-headless>=4.8.0,<5
+# CLIP ViT-B/32 object embeddings (entities.py); without this, CLIP matching is silently disabled.
+onnxruntime>=1.16.0,<2

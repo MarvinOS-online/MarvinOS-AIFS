@@ -16,6 +16,14 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+LUKS_UNENCRYPTED=0
+if [ -f "${ROOT}/native/bin/check-luks.sh" ]; then
+  if ! bash "${ROOT}/native/bin/check-luks.sh" --strict; then
+    LUKS_UNENCRYPTED=1
+  fi
+  export MARVINOS_LUKS_CHECKED=1
+fi
+
 detect_host_gpu() {
   case "${MARVINOS_FORCE_DEVICE:-}" in
     cpu|CPU) return 1 ;;
@@ -41,117 +49,279 @@ has_nvidia_pci() {
   return 1
 }
 
-prompt_nvidia_cuda_setup() {
-  echo "An NVIDIA GPU was detected on this system, but the proprietary NVIDIA/CUDA"
-  echo "driver is not currently active (for example, the open-source 'nouveau' driver"
-  echo "may still be loaded, or NVIDIA drivers/CUDA are not installed yet)."
-  echo ""
-  echo "To use GPU acceleration for Whisper and Ollama, MarvinOS can:"
-  echo "  1. Blacklist the 'nouveau' driver (/etc/modprobe.d/marvinos-blacklist-nouveau.conf)"
-  echo "  2. Install NVIDIA/CUDA driver packages (if missing) and rebuild initramfs"
-  echo "  3. Pause so you can reboot into the NVIDIA driver and re-run 'sudo marvinos-setup'"
-  echo ""
-
-  local reply=""
-  if [ "${MARVINOS_ASSUME_YES:-}" = "1" ]; then
-    reply="y"
-  elif [ -t 0 ]; then
-    read -r -p "Would you like MarvinOS to blacklist nouveau and set up CUDA now? [y/N] " reply
-  else
-    echo "Non-interactive shell detected; cannot prompt for driver/CUDA changes." >&2
-    echo "Re-run interactively, set MARVINOS_ASSUME_YES=1, or force CPU mode with:" >&2
-    echo "  sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup" >&2
-    exit 1
+# Packages the setup/install scripts call at runtime. The .deb declares them as
+# dependencies; this also repairs hosts where the package was force-installed
+# (`dpkg -i` does not resolve dependencies - use `apt install ./marvinos-desktop_*.deb`).
+ensure_runtime_prereqs() {
+  command -v apt-get >/dev/null 2>&1 || return 0
+  local missing=()
+  need_cmd() { command -v "$1" >/dev/null 2>&1 || missing+=("$2"); }
+  need_cmd curl curl
+  need_cmd openssl openssl
+  need_cmd zstd zstd
+  need_cmd lspci pciutils
+  need_cmd ip iproute2
+  need_cmd ss iproute2
+  need_cmd sudo sudo
+  need_cmd ffmpeg ffmpeg
+  need_cmd rsync rsync
+  need_cmd fuser psmisc
+  need_cmd python3 python3
+  # Used by indexer/extractors (.doc) and vision EXIF/XMP writeback.
+  need_cmd antiword antiword
+  need_cmd exiftool libimage-exiftool-perl
+  [ -e /etc/ssl/certs/ca-certificates.crt ] || missing+=(ca-certificates)
+  python3 -c 'import ensurepip, venv' >/dev/null 2>&1 || missing+=(python3-venv)
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "==> Installing missing runtime prerequisites: ${missing[*]}"
+    apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" \
+      || { echo "Could not install prerequisites: ${missing[*]}" >&2; exit 1; }
   fi
+}
 
-  case "${reply}" in
-    y|Y|yes|YES)
-      echo "==> Blacklisting nouveau driver"
-      cat > /etc/modprobe.d/marvinos-blacklist-nouveau.conf <<'EOF'
-blacklist nouveau
-options nouveau modeset=0
-EOF
-      if ! command -v nvidia-smi >/dev/null 2>&1; then
-        echo "==> Installing NVIDIA driver packages"
-        apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-driver firmware-misc-nonfree \
-          || DEBIAN_FRONTEND=noninteractive apt-get install -y cuda-drivers \
-          || {
-            echo "Could not install NVIDIA driver packages automatically." >&2
-            echo "Ensure Debian 'contrib non-free' or the NVIDIA CUDA repo is enabled, install the driver, reboot, and re-run 'sudo marvinos-setup'." >&2
-            exit 1
-          }
-      fi
-      if command -v update-initramfs >/dev/null 2>&1; then
-        echo "==> Updating initramfs"
-        update-initramfs -u
-      fi
+# Make sure the NVIDIA driver (hence usable CUDA level) matches every GPU architecture
+# present: upgrades are automatic, downgrades and first-time installs need confirmation.
+run_driver_check() {
+  case "${MARVINOS_FORCE_DEVICE:-}" in cpu|CPU) return 0 ;; esac
+  has_nvidia_pci || return 0
+  local rc=0
+  bash "${ROOT}/native/bin/ensure-nvidia-driver.sh" || rc=$?
+  case "${rc}" in
+    0) return 0 ;;
+    10)
       echo ""
-      echo "NVIDIA/CUDA driver setup is prepared."
-      echo "Please reboot this machine now, then re-run:"
+      echo "The NVIDIA driver was changed. Reboot this machine now, then re-run:"
       echo "  sudo marvinos-setup"
       exit 0
       ;;
     *)
-      echo "Installation aborted at user request."
-      echo "If you want to install in CPU-only mode instead, run:"
-      echo "  sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup"
+      echo ""
+      echo "NVIDIA driver check did not complete (exit ${rc}); not continuing."
+      echo "CPU-only alternative: sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup"
       exit 1
       ;;
   esac
 }
 
+# Total VRAM across ALL NVIDIA GPUs (MiB) and the number of cards.
+detect_gpu_vram_mib() {
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo 0
+    return
+  fi
+  local total=0 mib
+  while IFS= read -r mib; do
+    mib="$(echo "${mib}" | tr -dc '0-9')"
+    [ -n "${mib}" ] && total=$((total + mib))
+  done < <(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null || true)
+  echo "${total}"
+}
+
+detect_gpu_count() {
+  command -v nvidia-smi >/dev/null 2>&1 || { echo 0; return; }
+  nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true
+}
+
+ensure_runtime_prereqs
+run_driver_check
+
+MIN_FULL_VRAM_MIB="${MARVINOS_MIN_VRAM_MIB:-12000}"
+GPU_VRAM_MIB="$(detect_gpu_vram_mib)"
+GPU_COUNT="$(detect_gpu_count)"
+
 if detect_host_gpu; then
   WHISPER_DEVICE=cuda
-  DEVICE_LABEL="NVIDIA GPU (Whisper CUDA; Ollama uses host GPU)"
+  DEVICE_LABEL="NVIDIA ${GPU_COUNT} GPU(s), ${GPU_VRAM_MIB} MiB total VRAM (Whisper CUDA; Ollama uses host GPUs)"
 else
-  case "${MARVINOS_FORCE_DEVICE:-}" in
-    cpu|CPU) ;;
-    *)
-      if has_nvidia_pci; then
-        prompt_nvidia_cuda_setup
-      fi
-      ;;
-  esac
   WHISPER_DEVICE=cpu
-  DEVICE_LABEL="CPU only (Whisper CPU; Ollama CPU/Vulkan as available)"
+  DEVICE_LABEL="CPU only (no active NVIDIA CUDA GPU)"
 fi
+
+# Auto-select full vs thin client mode:
+#   Full/Provider requires NVIDIA CUDA and >= 12 GB of TOTAL VRAM summed across all
+#   GPUs (12000 MiB), so e.g. an 8 GiB + 4 GiB pair qualifies.
+#   Override with MARVINOS_MODE=full or MARVINOS_MODE=thin.
+case "${MARVINOS_MODE:-}" in
+  full|FULL) INSTALL_MODE=full ;;
+  thin|THIN) INSTALL_MODE=thin ;;
+  *)
+    if detect_host_gpu && [ "${GPU_VRAM_MIB}" -ge "${MIN_FULL_VRAM_MIB}" ]; then
+      INSTALL_MODE=full
+    else
+      INSTALL_MODE=thin
+    fi
+    ;;
+esac
+export MARVINOS_MODE="${INSTALL_MODE}"
 export MARVINOS_WHISPER_DEVICE="${WHISPER_DEVICE}"
 
 echo "=== MarvinOS native setup ==="
 echo "Stack:  ${ROOT}"
 echo "Data:   ${DATA_ROOT}"
 echo "Device: ${DEVICE_LABEL}"
+echo "Mode:   ${INSTALL_MODE} (full requires NVIDIA CUDA and >= ${MIN_FULL_VRAM_MIB} MiB total VRAM across all GPUs)"
 echo ""
-
-# One-time migration: stop orphaned local-stack containers from older installs
-# so they cannot steal ports / GPU. Local Docker bring-up is no longer supported.
-if command -v docker >/dev/null 2>&1; then
-  echo "==> Stopping leftover local-stack containers (if any)"
-  docker ps -q --filter name=marvinos --filter name=ollama --filter name=whisper \
-    --filter name=stable --filter name=openedai --filter name=qdrant \
-    --filter name=ingress --filter name=searxng 2>/dev/null \
-    | xargs -r docker stop >/dev/null 2>&1 || true
-fi
 
 echo "==> Installing / refreshing systemd units"
 MARVINOS_STACK_ROOT="${ROOT}" \
 MARVINOS_DATA_ROOT="${DATA_ROOT}" \
+MARVINOS_MODE="${INSTALL_MODE}" \
 MARVINOS_WHISPER_DEVICE="${WHISPER_DEVICE}" \
   bash "${ROOT}/native/bin/install-systemd.sh"
 
-# Ensure whisper device matches this run even when system.env already existed.
+# Record mode and whisper device in system.env.
 if [ -f /etc/marvinos/system.env ]; then
   if grep -q '^MARVINOS_WHISPER_DEVICE=' /etc/marvinos/system.env; then
     sed -i "s|^MARVINOS_WHISPER_DEVICE=.*|MARVINOS_WHISPER_DEVICE=${WHISPER_DEVICE}|" /etc/marvinos/system.env
   else
     echo "MARVINOS_WHISPER_DEVICE=${WHISPER_DEVICE}" >> /etc/marvinos/system.env
   fi
+  if grep -q '^MARVINOS_MODE=' /etc/marvinos/system.env; then
+    sed -i "s|^MARVINOS_MODE=.*|MARVINOS_MODE=${INSTALL_MODE}|" /etc/marvinos/system.env
+  else
+    echo "MARVINOS_MODE=${INSTALL_MODE}" >> /etc/marvinos/system.env
+  fi
+  # Thin clients speak with espeak-ng only (light enough for any box); full hosts add Piper voices.
+  sed -i '/^MARVINOS_TTS_ESPEAK_ONLY=/d' /etc/marvinos/system.env
+  if [ "${INSTALL_MODE}" = "thin" ]; then
+    echo "MARVINOS_TTS_ESPEAK_ONLY=1" >> /etc/marvinos/system.env
+  fi
 fi
 
-echo "==> Enabling and starting native services"
 systemctl daemon-reload
-systemctl enable ollama.service marvinos.target >/dev/null
+
+resolve_advertise_host() {
+  local host_ip fqdn ptr hn cand dom
+  host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+  if [ -z "${host_ip}" ]; then
+    host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  fi
+  hn="$(hostname -s 2>/dev/null || echo localhost)"
+  fqdn="$(hostname -f 2>/dev/null || echo "${hn}")"
+  if [ -n "${host_ip}" ]; then
+    ptr="$(getent hosts "${host_ip}" 2>/dev/null | awk '{print $2; exit}' || true)"
+    if [[ "${ptr}" == *.* ]] && getent hosts "${ptr}" 2>/dev/null | awk '{print $1}' | grep -qx "${host_ip}"; then
+      echo "${ptr}"
+      return
+    fi
+    if [[ "${fqdn}" == *.* ]] && getent hosts "${fqdn}" 2>/dev/null | awk '{print $1}' | grep -qx "${host_ip}"; then
+      echo "${fqdn}"
+      return
+    fi
+    if [ -r /etc/resolv.conf ]; then
+      while read -r dom; do
+        [ -n "${dom}" ] || continue
+        cand="${hn}.${dom%.}"
+        if getent hosts "${cand}" 2>/dev/null | awk '{print $1}' | grep -qx "${host_ip}"; then
+          echo "${cand}"
+          return
+        fi
+      done < <(awk '/^(domain|search)[[:space:]]/{for(i=2;i<=NF;i++) print $i}' /etc/resolv.conf 2>/dev/null || true)
+    fi
+    echo "${host_ip}"
+    return
+  fi
+  echo "${fqdn}"
+}
+
+ADVERTISE_HOST="$(resolve_advertise_host)"
+
+write_unit_limit() {
+  local unit="$1" high="$2" max="$3" swap="$4" tasks="$5"
+  mkdir -p "/etc/systemd/system/${unit}.d"
+  cat > "/etc/systemd/system/${unit}.d/10-limits.conf" <<EOF
+[Service]
+MemoryAccounting=yes
+MemoryHigh=${high}
+MemoryMax=${max}
+MemorySwapMax=${swap}
+TasksMax=${tasks}
+EOF
+}
+
+apply_service_limits() {
+  local mode="$1"
+  if [ "${mode}" = "thin" ]; then
+    # Tight cgroup ceilings so MarvinOS can never starve a thin desktop or thrash swap.
+    write_unit_limit marvinos-indexer.service         512M 768M 256M 64
+    write_unit_limit marvinos-rag-indexer.service     384M 640M 256M 32
+    write_unit_limit marvinos-vision-indexer.service  512M 768M 256M 32
+    write_unit_limit marvinos-file-api.service        384M 512M 256M 64
+    write_unit_limit marvinos-ranker.service          384M 512M 256M 64
+    write_unit_limit marvinos-context-builder.service 384M 512M 256M 64
+    write_unit_limit marvinos-web.service             384M 512M 256M 64
+    write_unit_limit marvinos-desktop-agent.service   192M 256M 128M 32
+    write_unit_limit marvinos-fleet-sync.service      256M 384M 128M 32
+    write_unit_limit marvinos-tts.service             128M 256M 128M 32
+  else
+    # Generous upper guardrails on full hosts so a leak cannot lock up the machine.
+    write_unit_limit marvinos-indexer.service         2G 4G 1G 128
+    write_unit_limit marvinos-rag-indexer.service     2G 4G 1G 64
+    write_unit_limit marvinos-vision-indexer.service  2G 4G 1G 64
+    write_unit_limit marvinos-file-api.service        768M 1G 512M 128
+    write_unit_limit marvinos-ranker.service          768M 1G 512M 64
+    write_unit_limit marvinos-context-builder.service 768M 1G 512M 64
+    write_unit_limit marvinos-web.service             512M 768M 256M 64
+    write_unit_limit marvinos-desktop-agent.service   256M 512M 256M 64
+    write_unit_limit marvinos-fleet-sync.service      512M 1G 256M 64
+  fi
+  systemctl daemon-reload
+}
+
+if [ "${INSTALL_MODE}" = "thin" ]; then
+  echo "==> Configuring Thin Client mode (offloading GPU/Qdrant to a paired Provider)"
+  systemctl disable --now ollama.service marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service 2>/dev/null || true
+  # Other units declare Wants= on these; mask so they are not pulled back in
+  # (and crash-loop) on a thin client. Full mode unmasks them again.
+  # (`systemctl mask` refuses while a real unit file exists in /etc/systemd/system.)
+  rm -f /etc/systemd/system/marvinos-qdrant.service /etc/systemd/system/marvinos-whisper.service \
+        /etc/systemd/system/marvinos-peer-gateway.service
+  systemctl daemon-reload
+  systemctl mask --now marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service >/dev/null 2>&1 || true
+  # Older thin installs masked TTS; thin clients now run a local espeak-ng TTS.
+  systemctl unmask marvinos-tts.service >/dev/null 2>&1 || true
+  systemctl reset-failed 'marvinos-*' >/dev/null 2>&1 || true
+  apply_service_limits thin
+  THIN_UNITS=(
+    marvinos-file-api.service
+    marvinos-web.service
+    marvinos-ranker.service
+    marvinos-context-builder.service
+    marvinos-indexer.service
+    marvinos-rag-indexer.service
+    marvinos-vision-indexer.service
+    marvinos-desktop-agent.service
+    marvinos-fleet-sync.service
+    marvinos-tts.service
+  )
+  systemctl enable marvinos.target "${THIN_UNITS[@]}" >/dev/null 2>&1 || true
+  systemctl restart "${THIN_UNITS[@]}" || true
+  sleep 2
+  echo ""
+  echo "MarvinOS Thin Client is up (no local Ollama/Qdrant/Whisper; espeak-ng TTS runs locally)."
+  echo "  File API:     http://127.0.0.1:8090/health"
+  echo "  TTS:          http://127.0.0.1:8000/health (espeak-ng)"
+  echo "  Web Console:  https://${ADVERTISE_HOST}:8444 (PAM login)"
+  if [ -f /etc/marvinos/peer.env ]; then
+    echo "  Peer:      $(grep -E '^MARVINOS_PEER_URL=' /etc/marvinos/peer.env | cut -d= -f2-)"
+  else
+    echo ""
+    echo "Next step — pair with a GPU Provider host:"
+    echo "  1. On the Provider: sudo marvinos-peer allow --name \"$(hostname -s)\""
+    echo "  2. On this host:    sudo marvinos-peer join https://<provider>:8443 --code <CODE>"
+  fi
+  echo ""
+  echo "Force mode: sudo MARVINOS_MODE=full marvinos-setup"
+  if [ "${LUKS_UNENCRYPTED:-0}" -eq 1 ]; then
+    bash "${ROOT}/native/bin/check-luks.sh" || true
+  fi
+  exit 0
+fi
+
+echo "==> Enabling and starting native services (Full + Provider mode)"
+apply_service_limits full
+systemctl enable ollama.service marvinos.target marvinos-peer-gateway.service >/dev/null
 # apply-ollama-gpus (from install-systemd) already restarts primary + extras when GPUs exist.
 systemctl restart ollama.service || systemctl start ollama.service
 
@@ -174,22 +344,62 @@ if [ -f "${MODELS_FILE}" ] && command -v ollama >/dev/null 2>&1; then
   done < "${MODELS_FILE}"
 fi
 
+echo "==> Vision embedding models (face + CLIP)"
+MARVINOS_DATA_ROOT="${DATA_ROOT}" "${ROOT}/native/bin/fetch-vision-models.sh" \
+  || echo "    (vision models incomplete; re-run sudo marvinos-setup when the network is available)"
+
+# Default Piper neural voice for full-host TTS (thin clients stay espeak-ng-only).
+if [ -x "${ROOT}/native/bin/fetch-piper-voice.sh" ]; then
+  echo "==> Piper TTS voice"
+  MARVINOS_DATA_ROOT="${DATA_ROOT}" "${ROOT}/native/bin/fetch-piper-voice.sh" \
+    || echo "    (Piper voice incomplete; TTS falls back to espeak-ng)"
+fi
+
+# Benchmark local GPU embedding parallelization (1..10) and save optimal concurrency per GPU.
+# Runs on its own: indexers are paused, peers are told to back off, and each GPU is only
+# measured once it is idle. Re-measures every setup run (use MARVINOS_REUSE_RAG_BENCH=1 to skip).
+if [ -x "${ROOT}/native/bin/bench-rag-parallel.py" ] && [ "${MARVINOS_SKIP_RAG_BENCH:-0}" != "1" ]; then
+  # The peer gateway must run the current code so it refuses peer GPU work during the sweep.
+  systemctl restart marvinos-peer-gateway.service >/dev/null 2>&1 || true
+  sleep 2
+  INDEXER_CONFIG_DIR="${DATA_ROOT}/indexer/config" \
+    "${ROOT}/native/.venv/bin/python" "${ROOT}/native/bin/bench-rag-parallel.py" \
+    || echo "    (RAG concurrency benchmark skipped or incomplete; using default)"
+fi
+
+# Flag a driver/Ollama mismatch instead of silently running on CPU/Vulkan.
+if [ "${WHISPER_DEVICE}" = "cuda" ]; then
+  sleep 3
+  if journalctl -u ollama.service --since "-2 min" --no-pager 2>/dev/null | grep -aq "NVIDIA driver too old"; then
+    echo "WARNING: Ollama rejected the installed NVIDIA driver (too old for its CUDA backend)." >&2
+    echo "         Re-run 'sudo marvinos-setup' - the driver check will upgrade it for your GPU architecture." >&2
+  fi
+fi
+
 systemctl start marvinos.target
-systemctl restart marvinos-whisper.service marvinos-file-api.service marvinos-ranker.service marvinos-context-builder.service marvinos-tts.service marvinos-indexer.service marvinos-rag-indexer.service marvinos-vision-indexer.service || true
+systemctl enable marvinos-web.service marvinos-fleet-sync.service >/dev/null 2>&1 || true
+systemctl restart marvinos-whisper.service marvinos-file-api.service marvinos-web.service marvinos-ranker.service marvinos-context-builder.service marvinos-tts.service marvinos-indexer.service marvinos-rag-indexer.service marvinos-vision-indexer.service marvinos-peer-gateway.service marvinos-fleet-sync.service || true
 
 sleep 2
 echo ""
 echo "MarvinOS native stack is up (${DEVICE_LABEL})."
-echo "  File API:  http://127.0.0.1:8090/health"
-echo "  Whisper:   http://127.0.0.1:9000"
-echo "  TTS:       http://127.0.0.1:8000/health"
-echo "  Ollama:    http://127.0.0.1:11434 (primary GPU)"
+echo "  File API:     http://127.0.0.1:8090/health"
+echo "  Web Console:  https://${ADVERTISE_HOST}:8444 (PAM login)"
+echo "  Whisper:      http://127.0.0.1:9000"
+echo "  TTS:          http://127.0.0.1:8000/health"
+echo "  Ollama:       http://127.0.0.1:11434 (primary GPU)"
 if systemctl is-active --quiet 'marvinos-ollama-gpu@11435.service' 2>/dev/null; then
-  echo "  Ollama:    http://127.0.0.1:11435 (extra GPU)"
+  echo "  Ollama:       http://127.0.0.1:11435 (extra GPU)"
 fi
-echo "  Qdrant:    http://127.0.0.1:6333"
+echo "  Qdrant:       http://127.0.0.1:6333"
+echo "  Peer Gateway: https://${ADVERTISE_HOST}:8443/peer/health"
+echo ""
+echo "Pair a thin client: sudo marvinos-peer allow --name <client-name>"
 echo ""
 echo "Desktop apps: marvinos-chat, marvinos-files (Preferences → API mode = native)"
 echo "Multi-GPU:    Files → Connection… → check local GPUs, then Save"
 echo "Force CPU:    sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup"
 echo "Force GPU:    sudo MARVINOS_FORCE_DEVICE=gpu marvinos-setup"
+if [ "${LUKS_UNENCRYPTED:-0}" -eq 1 ]; then
+  bash "${ROOT}/native/bin/check-luks.sh" || true
+fi

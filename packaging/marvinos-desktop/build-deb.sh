@@ -30,6 +30,9 @@ install -m 0644 \
   "${APP_SRC}/config.py" \
   "${APP_SRC}/context_dialog.py" \
   "${APP_SRC}/ops_dialog.py" \
+  "${APP_SRC}/failed_queue_dialog.py" \
+  "${APP_SRC}/drive_health_dialog.py" \
+  "${APP_SRC}/peer_prefs.py" \
   "${APP_SRC}/ollama_prefs.py" \
   "${APP_SRC}/exclude_prefs.py" \
   "${APP_SRC}/net.py" \
@@ -48,7 +51,12 @@ cat > "${BIN_DIR}/marvinos-files" <<'EOF'
 #!/usr/bin/env bash
 exec python3 /usr/lib/marvinos-desktop/files_app.py "$@"
 EOF
-chmod 0755 "${BIN_DIR}/marvinos-chat" "${BIN_DIR}/marvinos-files"
+
+cat > "${BIN_DIR}/marvinos-peer" <<'EOF'
+#!/usr/bin/env bash
+exec /opt/marvinos/native/.venv/bin/python /opt/marvinos/services/peer_gateway/cli.py "$@"
+EOF
+chmod 0755 "${BIN_DIR}/marvinos-chat" "${BIN_DIR}/marvinos-files" "${BIN_DIR}/marvinos-peer"
 
 cat > "${APP_DIR}/com.marvinos.Chat.desktop" <<'EOF'
 [Desktop Entry]
@@ -94,6 +102,9 @@ copy_tree "${ROOT}/docs" "${OPT_DIR}/docs"
 copy_tree "${ROOT}/native" "${OPT_DIR}/native"
 # Drop local venv / logs / build artifacts from the package copy if present.
 rm -rf "${OPT_DIR}/native/.venv" "${OPT_DIR}/native/logs" || true
+# native.env is generated per-host by install-systemd.sh (marvinos-setup). The repo copy
+# holds this dev machine's /home/john paths and must never ship in the package.
+rm -f "${OPT_DIR}/native/env/native.env" || true
 rm -rf "${OPT_DIR}/services/common/build" "${OPT_DIR}/services/common/*.egg-info" || true
 # Service cwd copies of marvinos_common shadow the real package — never ship them.
 find "${OPT_DIR}/services" -mindepth 2 -maxdepth 2 -type d -name marvinos_common \
@@ -189,13 +200,22 @@ cat > "${DOC_DIR}/README.Debian" <<'EOF'
 MarvinOS desktop + native stack
 ===============================
 
-After install:
+Install (resolves and installs all dependencies; plain `dpkg -i` does NOT):
 
+  sudo apt install ./marvinos-desktop_<version>_amd64.deb
   sudo marvinos-setup
 
-That configures /opt/MarvinOS_Data, installs/refreshes systemd units, detects
-NVIDIA GPU support for Whisper (cuda vs cpu), and starts marvinos.target +
+marvinos-setup configures /opt/MarvinOS_Data, installs/refreshes systemd units,
+detects NVIDIA GPU support for Whisper (cuda vs cpu), and starts marvinos.target +
 Ollama on localhost ports.
+
+NVIDIA driver / CUDA: setup checks the driver against every GPU architecture present
+(Maxwell/Pascal/Volta need R570-R580; Turing and newer need R570+; Blackwell needs the
+open modules). Upgrades are automatic; a downgrade is only done after you confirm
+(or MARVINOS_ALLOW_DRIVER_DOWNGRADE=1). A reboot is required after a driver change.
+
+Full (provider) mode needs NVIDIA CUDA and at least 12000 MiB of TOTAL VRAM summed
+across all GPUs; otherwise the host runs as a thin client.
 
 Force a mode:
 
@@ -230,8 +250,8 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: MarvinOS Lab <marvinos@localhost>
 Installed-Size: ${INSTALLED_SIZE}
-Depends: python3, python3-gi, python3-venv, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, wireplumber, pulseaudio-utils, mpv, ffmpeg, espeak-ng, imagemagick, rsync, curl, openssl, zstd
-Recommends: gnome-shell
+Depends: acl, python3, python3-gi, python3-numpy, python3-venv, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, wireplumber, pulseaudio-utils, mpv, ffmpeg, espeak-ng, imagemagick, rsync, curl, ca-certificates, openssl, zstd, sudo, pciutils, iproute2, psmisc, kmod, libpam0g, procps, smartmontools, antiword, libimage-exiftool-perl
+Recommends: gnome-shell, dkms, build-essential
 Suggests: nvidia-driver, ollama
 Description: MarvinOS Chat/Files clients and native stack
  Installs GNOME desktop clients plus MarvinOS sources under /opt/marvinos.
@@ -274,6 +294,10 @@ if [ -x /opt/marvinos/native/.venv/bin/pip ] && [ -d /opt/marvinos/services/comm
   /opt/marvinos/native/.venv/bin/pip install -e /opt/marvinos/services/common -q >/dev/null 2>&1 || true
 fi
 
+if [ -x /opt/marvinos/native/bin/check-luks.sh ]; then
+  /bin/bash /opt/marvinos/native/bin/check-luks.sh || true
+fi
+
 cat <<'MSG'
 
 MarvinOS desktop clients are installed (marvinos-chat, marvinos-files).
@@ -305,3 +329,4 @@ rm -f "${OUT_DIR}/${PKG_NAME}_"*_"${ARCH}.deb"
 dpkg-deb --root-owner-group --build "${STAGE}" "${DEB_PATH}" >/dev/null
 dpkg-deb -I "${DEB_PATH}"
 echo "${DEB_PATH}"
+echo "Install / upgrade (resolves dependencies):  sudo apt install \"${DEB_PATH}\"" >&2
