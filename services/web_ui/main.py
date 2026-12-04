@@ -35,6 +35,7 @@ if _COMMON_ROOT.is_dir() and str(_COMMON_ROOT) not in sys.path:
     sys.path.insert(0, str(_COMMON_ROOT))
 
 from marvinos_common import fleet_roster, fleet_router  # noqa: E402
+from marvinos_common.access import AccessPrincipal, principal_is_admin  # noqa: E402
 from marvinos_common.local_auth import load_local_api_token  # noqa: E402
 from pam_auth import authenticate_pam
 
@@ -293,12 +294,31 @@ def _file_api_identity_headers(sess: dict[str, Any]) -> dict[str, str]:
     return headers
 
 
+def _session_principal(sess: dict[str, Any]) -> AccessPrincipal | None:
+    try:
+        uid = int(sess.get("uid"))
+    except (TypeError, ValueError):
+        return None
+    return AccessPrincipal.resolve(uid=uid, username=str(sess.get("user") or "") or None)
+
+
 @app.api_route(
     "/api/file-api/{subpath:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"],
 )
 async def proxy_file_api(subpath: str, request: Request) -> Response:
     sess = _require_session(request)
+    path = "/" + subpath.lstrip("/")
+    if path.startswith("/ops/") or path in {
+        "/system/ops-insights",
+        "/system/logs",
+        "/system/drive-health",
+    }:
+        if not principal_is_admin(_session_principal(sess)):
+            raise HTTPException(
+                status_code=403,
+                detail="Administrator privileges required (root or sudo/marvinos-admin)",
+            )
     return await _proxy_to(
         request,
         FILE_API_URL,

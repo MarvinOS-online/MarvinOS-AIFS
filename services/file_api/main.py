@@ -26,6 +26,7 @@ if _COMMON_ROOT.is_dir():
 from marvinos_common.access import (
     AccessPrincipal,
     get_current_principal,
+    principal_is_admin,
     reset_current_principal,
     set_current_principal,
     user_can_read_path,
@@ -137,6 +138,17 @@ def _path_requires_identity(path: str) -> bool:
     return True
 
 
+def _path_requires_admin(path: str) -> bool:
+    """Host-management routes that must not be callable by arbitrary local users."""
+    if path.startswith("/ops/"):
+        return True
+    return path in {
+        "/system/ops-insights",
+        "/system/logs",
+        "/system/drive-health",
+    }
+
+
 @app.middleware("http")
 async def user_access_middleware(request: Request, call_next) -> Response:
     if request.method.upper() != "OPTIONS" and not _path_is_public(request.url.path):
@@ -178,6 +190,21 @@ async def user_access_middleware(request: Request, call_next) -> Response:
                     )
                 },
                 status_code=401,
+            )
+        if (
+            settings.enforce_user_access
+            and request.method.upper() != "OPTIONS"
+            and _path_requires_admin(request.url.path)
+            and not principal_is_admin(principal)
+        ):
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Administrator privileges required "
+                        "(root or membership in sudo/marvinos-admin)"
+                    )
+                },
+                status_code=403,
             )
         return await call_next(request)
     finally:
