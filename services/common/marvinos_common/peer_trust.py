@@ -55,16 +55,16 @@ def tofu_pq_ssl_context(
     By default requires ``expected_sha256`` (printed by fleet invite / peer allow) so a MitM
     cannot silently substitute another PQ certificate during join.
     """
-    pem, fp = fetch_provider_pem(provider_url)
-    if not fleet_roster.is_pq_cert_pem(pem):
-        raise PeerTrustError(
-            f"refusing non-post-quantum certificate from {provider_url} (ML-DSA/SLH-DSA required)"
-        )
     want = (expected_sha256 or "").strip().lower().replace(":", "")
     if require_fingerprint and not want:
         raise PeerTrustError(
             "provider certificate fingerprint required "
             "(pass --fingerprint from the invite/allow output, or --trust-first-use to skip)"
+        )
+    pem, fp = fetch_provider_pem(provider_url)
+    if not fleet_roster.is_pq_cert_pem(pem):
+        raise PeerTrustError(
+            f"refusing non-post-quantum certificate from {provider_url} (ML-DSA/SLH-DSA required)"
         )
     if want and want != fp:
         raise PeerTrustError(

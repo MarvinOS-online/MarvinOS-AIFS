@@ -115,7 +115,10 @@ def cmd_allow(args: argparse.Namespace) -> int:
         print(f"TLS SHA256: {fp}")
     print("")
     print("Run on the client machine:")
-    print(f"  sudo marvinos-peer join https://{host}:{port} --code {code}")
+    if fp:
+        print(f"  sudo marvinos-peer join https://{host}:{port} --code {code} --fingerprint {fp}")
+    else:
+        print(f"  sudo marvinos-peer join https://{host}:{port} --code {code}")
     return 0
 
 
@@ -128,7 +131,11 @@ def cmd_join(args: argparse.Namespace) -> int:
         provider = f"https://{provider}:8443"
 
     try:
-        tofu_ctx = tofu_pq_ssl_context(provider)
+        tofu_ctx = tofu_pq_ssl_context(
+            provider,
+            expected_sha256=getattr(args, "fingerprint", None),
+            require_fingerprint=not bool(getattr(args, "trust_first_use", False)),
+        )
     except PeerTrustError as exc:
         print(f"Pairing refused: {exc}", file=sys.stderr)
         return 1
@@ -750,6 +757,16 @@ def main() -> int:
     p_join = sub.add_parser("join", help="Pair this machine with a Provider host")
     p_join.add_argument("provider", help="Provider URL or hostname (e.g. https://omen.marvinos.online:8443)")
     p_join.add_argument("--code", required=True, help="One-time pairing code from provider")
+    p_join.add_argument(
+        "--fingerprint",
+        default="",
+        help="Provider cert SHA-256 from 'peer allow' (required unless --trust-first-use)",
+    )
+    p_join.add_argument(
+        "--trust-first-use",
+        action="store_true",
+        help="Dangerous: accept any PQ cert during join without fingerprint pin",
+    )
     p_join.add_argument(
         "--gpu-only",
         action="store_true",

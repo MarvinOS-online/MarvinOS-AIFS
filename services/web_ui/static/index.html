@@ -1,0 +1,1413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MarvinOS Console</title>
+<style>
+:root{
+  --bg:#0f1218;--panel:#171c26;--panel2:#1e2533;--border:#2b3446;
+  --text:#e6ecf5;--muted:#93a1b8;--accent:#4f8cff;--accent2:#356ee0;
+  --danger:#ef5350;--ok:#4caf50;
+  --radius:10px;--font:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px}
+button,input,select,textarea{font:inherit;color:var(--text)}
+button{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:6px 11px;cursor:pointer}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.primary:hover:not(:disabled){background:var(--accent2)}
+button.danger{background:#3a1d22;border-color:#742d37;color:#ffb4b4}
+input,select,textarea{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:7px 10px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+.hidden{display:none!important}
+.muted{color:var(--muted)}
+.small{font-size:12px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+.badge.ok{border-color:#2e5c34;color:#8be28f;background:#162919}
+.badge.err{border-color:#6e2b2b;color:#ff9e9e;background:#2e1616}
+.badge.warn{border-color:#6e5a20;color:#ffd27a;background:#2e2612}
+.drive-card{border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--panel2)}
+.drive-card .drive-title{font-weight:650}
+.drive-card .drive-status.passed{color:#8be28f}
+.drive-card .drive-status.warning{color:#ffd27a}
+.drive-card .drive-status.failing,.drive-card .drive-status.unavailable{color:#ff9e9e}
+.drive-card .attrs{margin-top:6px;display:grid;grid-template-columns:1fr 1fr;gap:2px 16px}
+.badge.accent{border-color:#2b4d8f;color:#9bc0ff;background:#152440}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.spacer{flex:1}
+
+/* Login */
+#login-screen{min-height:100%;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{width:100%;max-width:390px;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:28px;box-shadow:0 16px 50px rgba(0,0,0,.45)}
+.login-card h1{margin:0 0 6px;font-size:22px}
+.login-card p{margin:0 0 18px;color:var(--muted);font-size:13px}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
+.field input{width:100%}
+#login-err{color:#ff8a80;font-size:13px;margin:8px 0 0;min-height:18px}
+
+/* Shell & Desktop-matching Header */
+#app-shell{display:flex;flex-direction:column;height:100%}
+header.topbar{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--border);flex-wrap:wrap;position:relative}
+.mode-switch{display:inline-flex;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:2px}
+.mode-switch button{border:0;background:transparent;padding:5px 12px;border-radius:6px;color:var(--muted)}
+.mode-switch button.active{background:var(--panel2);color:var(--text);font-weight:600}
+.menu-wrap{position:relative}
+.menu-drop{position:absolute;right:0;top:calc(100% + 6px);min-width:230px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:6px;box-shadow:0 12px 36px rgba(0,0,0,.6);z-index:50;display:flex;flex-direction:column;gap:2px}
+.menu-drop button{text-align:left;background:transparent;border:0;border-radius:6px;padding:8px 10px;width:100%}
+.menu-drop button:hover{background:var(--panel2)}
+.menu-drop hr{border:0;border-top:1px solid var(--border);margin:4px 0}
+
+/* Progress + Workers strip (mirrors FilesWindow top section) */
+.status-strip{padding:8px 16px;background:#121721;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:4px}
+.progress-track{height:6px;background:var(--panel2);border-radius:999px;overflow:hidden}
+.progress-fill{height:100%;background:var(--accent);width:0%;transition:width .3s}
+.workers-table{display:flex;flex-direction:column;gap:2px;margin-top:2px}
+.worker-line{display:grid;grid-template-columns:150px 64px 1fr 70px 66px;gap:8px;font-size:12px;align-items:center}
+.worker-line a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
+@media(max-width:720px){.worker-line{grid-template-columns:110px 54px 1fr 60px}}
+
+/* Main workspace */
+main.workspace{flex:1;overflow:hidden;display:flex;flex-direction:column;min-height:0}
+.view{flex:1;overflow:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px;min-height:0}
+
+/* Conversation block */
+.conv-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:10px 12px;display:flex;flex-direction:column;gap:8px;max-height:220px;min-height:110px;overflow:auto}
+.conv-card.full{max-height:none;flex:1;min-height:240px}
+.msg{padding:9px 12px;border-radius:9px;white-space:pre-wrap;line-height:1.45}
+.msg.user{align-self:flex-end;background:#1d345e;border:1px solid #2d4f8c;max-width:86%}
+.msg.assistant{align-self:flex-start;background:var(--panel2);border:1px solid var(--border);width:100%}
+.sources{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.source-chip{font-size:12px;padding:3px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--border)}
+
+/* Files 2-pane layout (mirrors FilesWindow paned) */
+.files-grid{display:grid;grid-template-columns:minmax(360px,1.05fr) minmax(320px,0.95fr);gap:12px;flex:1;min-height:0}
+@media(max-width:960px){.files-grid{grid-template-columns:1fr}}
+.pane{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:12px;display:flex;flex-direction:column;gap:10px;min-height:0;overflow:auto}
+.result-list{display:flex;flex-direction:column;gap:6px}
+.result-item{padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);cursor:pointer}
+.result-item:hover,.result-item.selected{border-color:var(--accent);background:#151d2b}
+.detail-img{max-width:100%;max-height:280px;border-radius:8px;border:1px solid var(--border);object-fit:contain;background:#000}
+pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;overflow:auto;max-height:340px;white-space:pre-wrap;word-break:break-word;margin:0;font-size:12px}
+
+/* Modals (separate windows matching desktop Adw.Window dialogs) */
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;padding:16px;z-index:80}
+.modal{background:var(--panel);border:1px solid var(--border);border-radius:14px;width:100%;max-width:860px;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.65)}
+.modal-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border)}
+.modal-body{padding:14px 16px;overflow:auto;display:flex;flex-direction:column;gap:12px;flex:1}
+.section-box{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px}
+.queue-row{display:flex;gap:10px;align-items:flex-start;padding:9px;border:1px solid var(--border);border-radius:8px;background:var(--bg)}
+.toast{position:fixed;bottom:16px;right:16px;background:var(--panel2);border:1px solid var(--accent);padding:10px 14px;border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.5);z-index:99;max-width:440px}
+</style>
+</head>
+<body>
+
+<!-- PAM LOGIN -->
+<div id="login-screen" class="hidden">
+  <form class="login-card" id="login-form">
+    <h1>MarvinOS Console</h1>
+    <p id="login-host-info">Sign in with your Linux account (PAM).</p>
+    <div class="field"><label for="login-user">Username</label><input id="login-user" autocomplete="username" required></div>
+    <div class="field"><label for="login-pass">Password</label><input id="login-pass" type="password" autocomplete="current-password" required></div>
+    <button class="primary" style="width:100%" id="login-btn" type="submit">Sign in</button>
+    <div id="login-err"></div>
+  </form>
+</div>
+
+<!-- MAIN SHELL -->
+<div id="app-shell" class="hidden">
+  <header class="topbar">
+    <div class="mode-switch" id="mode-switch">
+      <button class="active" data-view="files">Files</button>
+      <button data-view="chat">Chat</button>
+    </div>
+    <span class="small muted" id="header-status">checking…</span>
+    <span class="badge accent" id="host-badge">host</span>
+    <div class="spacer"></div>
+    <button id="failed-btn" title="Inspect failed queue attempts and reprocess selected or all items">Failed queue</button>
+    <button id="ops-btn" title="Queues, GPUs, Ollama endpoints, bottlenecks, and service logs">Ops insights</button>
+    <button id="drives-btn" title="SMART health and errors for every drive on this machine">Drive health</button>
+    <button id="pause-btn" title="Pause or resume indexer services">Pause indexing</button>
+    <span class="badge ok" id="user-badge">user</span>
+    <div class="menu-wrap">
+      <button id="menu-btn" title="Menu">☰</button>
+      <div class="menu-drop hidden" id="menu-drop">
+        <button data-act="failed">Failed queue…</button>
+        <button data-act="ops">Ops insights…</button>
+        <button data-act="drives">Drive health…</button>
+        <hr>
+        <button data-act="rebuild-fsi">Rebuild filesystem index</button>
+        <button data-act="rebuild-rag">Rebuild RAG embeddings</button>
+        <button data-act="rebuild-both">Rebuild both</button>
+        <hr>
+        <button data-act="dups">Find duplicates</button>
+        <button data-act="speak" id="menu-speak">Speak replies: off</button>
+        <button data-act="dirs">Directory setup…</button>
+        <button data-act="conn">Connection…</button>
+        <hr>
+        <button data-act="logout">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- STATUS + WORKERS STRIP (mirrors FilesWindow) -->
+  <section class="status-strip">
+    <div class="row small">
+      <span id="progress-label">Indexing…</span>
+      <div class="spacer"></div>
+      <span id="load-line" class="muted">CPU — · GPU —</span>
+    </div>
+    <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+    <div class="row small muted">
+      <span id="qdrant-line">Qdrant · checking…</span>
+      <span>·</span>
+      <span id="queues-line">Queues · checking…</span>
+    </div>
+    <div class="workers-table" id="workers-table"></div>
+  </section>
+
+  <main class="workspace">
+    <!-- FILES VIEW (mirrors FilesWindow) -->
+    <section class="view" id="view-files">
+      <div class="conv-card" id="files-conv">
+        <div class="muted small">Answers show up here.</div>
+      </div>
+      <div class="files-grid">
+        <div class="pane">
+          <div><strong>Ask your files</strong></div>
+          <div class="row" style="align-items:stretch">
+            <textarea id="ask-input" style="flex:1;min-height:68px;resize:vertical" placeholder="Ask a question about your files… (Ctrl+Enter)"></textarea>
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <button id="ask-voice-btn" type="button" title="Record speech into this box">Voice</button>
+              <button class="primary" id="ask-search-box-btn" type="button" title="Search files for the text in this box">Search</button>
+              <label class="small muted"><input type="checkbox" id="ask-speak"> Speak</label>
+            </div>
+          </div>
+          <div class="row">
+            <select id="ask-mode">
+              <option value="both">Both (filesystem + RAG)</option>
+              <option value="filesystem">Filesystem</option>
+              <option value="rag">RAG</option>
+            </select>
+            <select id="ask-scope">
+              <option value="local">This machine</option>
+              <option value="fleet">All fleet hosts</option>
+            </select>
+            <label class="small muted"><input type="checkbox" id="ask-search-again"> Search again</label>
+            <button class="primary" id="ask-btn" type="button">Ask</button>
+            <button id="ask-clear-btn" type="button">Clear context</button>
+            <span class="small muted" id="ask-step"></span>
+          </div>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:2px 0">
+          <div><strong>Search</strong></div>
+          <form class="row" id="search-form">
+            <input id="search-q" style="flex:1;min-width:160px" placeholder="Search files by keyword, topic, or description…">
+            <select id="search-mode">
+              <option value="both">Both</option>
+              <option value="filesystem">Filesystem</option>
+              <option value="rag">RAG</option>
+            </select>
+            <select id="search-scope">
+              <option value="local">This machine</option>
+              <option value="fleet">All fleet hosts</option>
+            </select>
+            <button class="primary" type="submit">Search</button>
+          </form>
+          <div class="row small muted" id="media-filters">
+            <label><input type="checkbox" id="use-result-cap" checked> Use result cap (<span id="cap-val">50</span>)</label>
+            <span>·</span>
+            <label><input type="checkbox" value="document"> Docs</label>
+            <label><input type="checkbox" value="text"> Text</label>
+            <label><input type="checkbox" value="image"> Images</label>
+            <label><input type="checkbox" value="audio"> Audio</label>
+            <label><input type="checkbox" value="video"> Video</label>
+            <div class="spacer"></div>
+            <span id="search-meta"></span>
+          </div>
+          <div class="result-list" id="results-list"><div class="muted small">Enter a query above to search your indexed files.</div></div>
+        </div>
+
+        <div class="pane" id="file-detail">
+          <div class="muted small">Select a result to inspect metadata, fact card, extracted text, or open/download it.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CHAT VIEW (mirrors ChatWindow) -->
+    <section class="view hidden" id="view-chat">
+      <div style="max-width:960px;width:100%;margin:0 auto;flex:1;display:flex;flex-direction:column;gap:10px;min-height:0">
+        <div class="row small muted">
+          <span>Assistant / wake name:</span>
+          <input id="chat-wake-name" style="width:180px" placeholder="Marvin">
+          <div class="spacer"></div>
+          <span id="chat-step"></span>
+        </div>
+        <div class="conv-card full" id="chat-conv">
+          <div class="muted small">Ask anything about your files. Access matches your Linux user permissions.</div>
+        </div>
+        <div class="section-box">
+          <textarea id="chat-input" style="width:100%;min-height:68px;resize:vertical" placeholder="Ask MarvinOS… (Ctrl+Enter to send)"></textarea>
+          <div class="row">
+            <select id="chat-mode">
+              <option value="both">Both (filesystem + RAG)</option>
+              <option value="filesystem">Filesystem</option>
+              <option value="rag">RAG</option>
+            </select>
+            <select id="chat-scope">
+              <option value="local">This machine</option>
+              <option value="fleet">All fleet hosts</option>
+            </select>
+            <label class="small muted"><input type="checkbox" id="chat-search-again"> Search again</label>
+            <label class="small muted"><input type="checkbox" id="chat-speak"> Speak</label>
+            <button id="chat-voice-btn" type="button">Voice</button>
+            <div class="spacer"></div>
+            <button id="chat-clear-btn" type="button">Clear context</button>
+            <button class="primary" id="chat-send-btn" type="button">Ask</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- MODAL: CONNECTION / PREFERENCES (exact parity with desktop Connection… + Chat Preferences) -->
+<div class="modal-bg hidden" id="modal-conn">
+  <div class="modal">
+    <div class="modal-head">
+      <strong>Connection &amp; Preferences</strong>
+      <div class="spacer"></div>
+      <button onclick="closeModal('modal-conn')">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="section-box">
+        <strong>Client preferences</strong>
+        <div class="row">
+          <label class="small muted">Search result cap (1–5000): <input id="pref-cap" type="number" min="1" max="5000" value="50" style="width:90px"></label>
+          <label class="small muted">Assistant / wake name: <input id="pref-wake" placeholder="Marvin" style="width:170px"></label>
+        </div>
+        <div class="row">
+          <label class="small muted">Voice: <select id="pref-voice" style="min-width:260px"><option value="">Default</option></select></label>
+          <button id="pref-voice-test" type="button">Test voice</button>
+        </div>
+        <div class="small muted" id="pref-voice-status"></div>
+      </div>
+
+      <div class="section-box">
+        <div class="row">
+          <strong>Ollama workers (indexer)</strong>
+          <span class="small muted" id="ollama-cfg-dir"></span>
+          <div class="spacer"></div>
+          <button id="ollama-reload-btn" type="button">Reload</button>
+        </div>
+        <div class="small muted">Select local NVIDIA GPUs and/or up to 5 remote Ollama servers with per-role checkboxes (Text, RAG, Vision).</div>
+        <div id="ollama-gpus-box" style="display:flex;flex-direction:column;gap:6px"></div>
+        <div id="ollama-local-box"></div>
+        <div class="small"><strong>Remote Ollama servers (optional)</strong></div>
+        <div id="ollama-extras-box" style="display:flex;flex-direction:column;gap:6px"></div>
+        <div class="row">
+          <div class="spacer"></div>
+          <button class="primary" id="conn-save-btn" type="button">Save &amp; apply GPUs / restart indexers</button>
+        </div>
+      </div>
+
+      <div class="section-box">
+        <div class="row">
+          <strong>Fleet: peer-to-peer GPU &amp; Qdrant sharing</strong>
+          <div class="spacer"></div>
+          <button id="peer-refresh-btn" type="button">Refresh</button>
+        </div>
+        <div class="small muted" id="peer-status-text">Checking fleet status…</div>
+        <div class="section-box" style="margin:6px 0">
+          <div class="row">
+            <strong class="small">Fleet Group (shared GPUs, RAG &amp; replicated SQL across thick hosts)</strong>
+            <div class="spacer"></div>
+            <button id="fg-init-btn" type="button" class="hidden">Initialize group</button>
+            <button id="fg-sync-btn" type="button" class="hidden">Sync roster</button>
+          </div>
+          <div class="small muted" id="fg-status-text">Fleet Group: checking…</div>
+          <div class="row hidden" id="fg-invite-row">
+            <input id="fg-inv-name" placeholder="Joining host name (e.g. omen)" style="flex:1;min-width:140px">
+            <select id="fg-inv-role">
+              <option value="thin">Thin client</option>
+              <option value="thick">Thick provider</option>
+            </select>
+            <input id="fg-inv-host" placeholder="My host/IP (optional)" style="width:170px">
+            <button id="fg-inv-btn" type="button">Invite to group</button>
+          </div>
+          <div class="row">
+            <input id="fg-join-prov" placeholder="Any thick host (e.g. 10.9.0.132)" style="flex:1;min-width:160px">
+            <input id="fg-join-code" placeholder="Group invite code" style="width:160px">
+            <input id="fg-join-my-url" placeholder="My thick URL (if thick)" style="width:190px">
+            <button class="primary" id="fg-join-btn" type="button">Join group</button>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
+            <input id="fg-join-fp" placeholder="Host cert SHA-256 fingerprint (from invite)" style="flex:1;min-width:220px">
+            <label class="chk"><input type="checkbox" id="fg-join-tofu"> Trust first use (unsafe)</label>
+          </div>
+          <div id="fg-members" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+        <div class="small"><strong>Let another host use this host's GPUs (generate a pairing code)</strong></div>
+        <div class="row">
+          <input id="peer-allow-name" placeholder="Client name (e.g. kitchen-pc)" style="flex:1;min-width:150px">
+          <input id="peer-allow-host" placeholder="Hostname / DNS (optional)" style="flex:1;min-width:160px">
+          <button id="peer-allow-btn" type="button">Generate code</button>
+        </div>
+        <div class="row hidden" id="peer-code-wrap">
+          <pre class="codebox mono" id="peer-code-out" style="flex:1"></pre>
+          <button id="peer-copy-btn" type="button">Copy command</button>
+        </div>
+        <div id="peer-list" style="display:flex;flex-direction:column;gap:6px"></div>
+        <div class="small" style="margin-top:4px"><strong>Use another host's GPUs (enter its pairing code)</strong></div>
+        <div class="row">
+          <input id="peer-join-host" placeholder="Provider host (e.g. omen.marvinos.online)" style="flex:1;min-width:200px">
+          <input id="peer-join-code" placeholder="Pairing code (MVO-XXXX-XXXX)" style="width:200px">
+          <button class="primary" id="peer-join-btn" type="button">Join</button>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
+          <input id="peer-join-fp" placeholder="Provider cert SHA-256 fingerprint (from pairing code)" style="flex:1;min-width:220px">
+          <label class="chk"><input type="checkbox" id="peer-join-tofu"> Trust first use (unsafe)</label>
+        </div>
+        <label class="small hidden" id="peer-gpu-only-wrap"><input type="checkbox" id="peer-gpu-only"> Add GPUs only (keep the current primary provider for Qdrant, Whisper and TTS)</label>
+        <div class="small" style="margin-top:4px"><strong>GPUs this host can use (linked hosts)</strong></div>
+        <div id="peer-links" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: DIRECTORY SETUP (exact parity with desktop Directory setup…) -->
+<div class="modal-bg hidden" id="modal-dirs">
+  <div class="modal" style="max-width:660px">
+    <div class="modal-head">
+      <strong>Directory setup</strong>
+      <div class="spacer"></div>
+      <button onclick="closeModal('modal-dirs')">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="small"><strong>Directories to exclude from indexing</strong></div>
+      <div class="small muted" id="dirs-hint">One absolute path per line. Excluded trees are skipped and dequeued from vision/RAG when you save (indexers restart).</div>
+      <textarea id="dirs-textarea" class="mono" style="width:100%;min-height:150px" placeholder="/home/user/Downloads/some-huge-folder"></textarea>
+      <div class="section-box">
+        <strong class="small">Largest vision queues (pending/processing)</strong>
+        <pre class="codebox mono" id="dirs-vision-queues">Loading…</pre>
+      </div>
+      <div class="row">
+        <div class="spacer"></div>
+        <button class="primary" id="dirs-save-btn" type="button">Save &amp; restart indexers</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: FAILED QUEUE -->
+<div class="modal-bg hidden" id="modal-failed">
+  <div class="modal" style="max-width:940px">
+    <div class="modal-head">
+      <strong>Failed queue</strong>
+      <span class="small muted" id="failed-summary">Loading…</span>
+      <div class="spacer"></div>
+      <button id="failed-refresh-btn" type="button">Refresh</button>
+      <button onclick="closeModal('modal-failed')">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="row">
+        <input id="failed-filter" style="flex:1;min-width:200px" placeholder="Filter by file, path, type, or error…">
+        <button id="failed-select-all" type="button">Select all</button>
+        <button id="failed-select-none" type="button">Select none</button>
+        <button class="primary" id="failed-reprocess-sel" type="button" disabled>Reprocess selected</button>
+        <button id="failed-reprocess-all" type="button" disabled>Reprocess all</button>
+      </div>
+      <div id="failed-list" style="display:flex;flex-direction:column;gap:6px"></div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: OPS INSIGHTS -->
+<div class="modal-bg hidden" id="modal-ops">
+  <div class="modal" style="max-width:920px">
+    <div class="modal-head">
+      <strong>Ops insights</strong>
+      <div class="spacer"></div>
+      <button id="ops-refresh-btn" type="button">Refresh</button>
+      <button onclick="closeModal('modal-ops')">Close</button>
+    </div>
+    <div class="modal-body">
+      <pre class="codebox mono" id="ops-report">Loading…</pre>
+      <div class="row">
+        <strong class="small">Service logs</strong>
+        <select id="log-name">
+          <option value="indexer">indexer</option>
+          <option value="rag_indexer">rag_indexer</option>
+          <option value="vision_indexer">vision_indexer</option>
+          <option value="file_api">file_api</option>
+          <option value="ranker">ranker</option>
+          <option value="context_builder">context_builder</option>
+        </select>
+        <button id="log-load-btn" type="button">Load log</button>
+      </div>
+      <pre class="codebox mono" id="log-output">Select a log and click Load log.</pre>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: DRIVE HEALTH -->
+<div class="modal-bg hidden" id="modal-drives">
+  <div class="modal" style="max-width:820px">
+    <div class="modal-head">
+      <strong>Drive health</strong>
+      <span class="small muted" id="drives-meta"></span>
+      <div class="spacer"></div>
+      <button id="drives-refresh-btn" type="button">Refresh</button>
+      <button onclick="closeModal('modal-drives')">Close</button>
+    </div>
+    <div class="modal-body" id="drives-list" style="display:flex;flex-direction:column;gap:8px">Checking drives…</div>
+  </div>
+</div>
+
+<!-- MODAL: DUPLICATES -->
+<div class="modal-bg hidden" id="modal-dups">
+  <div class="modal" style="max-width:740px">
+    <div class="modal-head">
+      <strong>Duplicates</strong>
+      <span class="small muted" id="dups-meta"></span>
+      <div class="spacer"></div>
+      <button id="dups-refresh-btn" type="button">Refresh</button>
+      <button onclick="closeModal('modal-dups')">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="dups-list" style="display:flex;flex-direction:column;gap:8px"></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let toastTimer = null;
+function toast(msg){
+  const el = $('toast'); el.textContent = msg; el.classList.remove('hidden');
+  clearTimeout(toastTimer); toastTimer = setTimeout(()=>el.classList.add('hidden'), 4200);
+}
+function esc(s){
+  return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function api(path, opts={}){
+  const r = await fetch(path, opts);
+  if(r.status === 401){ showLogin(); throw new Error('Session expired'); }
+  const ct = r.headers.get('content-type') || '';
+  if(!r.ok){
+    const txt = await r.text();
+    let msg = txt;
+    try{ const j = JSON.parse(txt); msg = j.detail || txt; }catch{}
+    throw new Error(msg || ('HTTP ' + r.status));
+  }
+  return ct.includes('application/json') ? r.json() : r.text();
+}
+function openModal(id){ $(id).classList.remove('hidden'); }
+window.closeModal = id => $(id).classList.add('hidden');
+document.querySelectorAll('.modal-bg').forEach(bg=>bg.addEventListener('click', e=>{ if(e.target===bg) bg.classList.add('hidden'); }));
+
+// Client prefs stored in localStorage
+function getSearchCap(){ return Math.max(1, Math.min(5000, Number(localStorage.getItem('marvinos_cap') || 50))); }
+function getWakeName(){ return localStorage.getItem('marvinos_wake') || 'Marvin'; }
+function syncClientPrefsUI(){
+  $('cap-val').textContent = getSearchCap();
+  $('pref-cap').value = getSearchCap();
+  $('pref-wake').value = getWakeName();
+  $('chat-wake-name').value = getWakeName();
+}
+$('chat-wake-name').addEventListener('change', ()=>{
+  localStorage.setItem('marvinos_wake', $('chat-wake-name').value.trim() || 'Marvin');
+  syncClientPrefsUI();
+});
+
+// --- Auth ---
+function showLogin(info){
+  $('app-shell').classList.add('hidden');
+  $('login-screen').classList.remove('hidden');
+  if(info) $('login-host-info').textContent = `Host: ${info.hostname || ''} (${info.mode || 'full'} mode) — sign in with your Linux account (PAM).`;
+  $('login-user').focus();
+}
+function showApp(info){
+  $('login-screen').classList.add('hidden');
+  $('app-shell').classList.remove('hidden');
+  $('host-badge').textContent = `${info.hostname || 'host'} · ${info.mode || 'full'}`;
+  $('user-badge').textContent = `${info.user} (uid ${info.uid})`;
+  syncClientPrefsUI();
+  startPolling();
+}
+async function checkAuth(){
+  try{
+    const info = await fetch('/auth/me').then(r=>r.json());
+    if(info.authenticated) showApp(info); else showLogin(info);
+  }catch{ showLogin(); }
+}
+$('login-form').addEventListener('submit', async e=>{
+  e.preventDefault(); $('login-err').textContent=''; $('login-btn').disabled=true;
+  try{
+    const res = await fetch('/auth/login', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({username:$('login-user').value.trim(), password:$('login-pass').value})
+    });
+    const data = await res.json();
+    if(!res.ok) throw new Error(data.detail || 'Login failed');
+    $('login-pass').value = '';
+    showApp(data);
+  }catch(err){ $('login-err').textContent = err.message; }
+  finally{ $('login-btn').disabled=false; }
+});
+async function doLogout(){
+  await fetch('/auth/logout', {method:'POST'});
+  stopPolling(); showLogin();
+}
+
+// --- View switch & Header Menu ---
+$('mode-switch').addEventListener('click', e=>{
+  const btn = e.target.closest('[data-view]');
+  if(!btn) return;
+  const v = btn.dataset.view;
+  $('mode-switch').querySelectorAll('button').forEach(b=>b.classList.toggle('active', b.dataset.view===v));
+  $('view-files').classList.toggle('hidden', v!=='files');
+  $('view-chat').classList.toggle('hidden', v!=='chat');
+});
+$('menu-btn').addEventListener('click', e=>{ e.stopPropagation(); $('menu-drop').classList.toggle('hidden'); });
+document.addEventListener('click', ()=>$('menu-drop').classList.add('hidden'));
+$('menu-drop').addEventListener('click', e=>{
+  const btn = e.target.closest('[data-act]');
+  if(!btn) return;
+  $('menu-drop').classList.add('hidden');
+  const a = btn.dataset.act;
+  if(a==='failed') openFailedModal();
+  else if(a==='ops') openOpsModal();
+  else if(a==='drives') openDrivesModal();
+  else if(a==='dups') openDupsModal();
+  else if(a==='speak') setSpeakReplies(!getSpeakReplies());
+  else if(a==='dirs') openDirsModal();
+  else if(a==='conn') openConnModal();
+  else if(a==='rebuild-fsi') runRebuild('fsi');
+  else if(a==='rebuild-rag') runRebuild('rag');
+  else if(a==='rebuild-both') runRebuild('both');
+  else if(a==='logout') doLogout();
+});
+$('failed-btn').onclick = openFailedModal;
+$('ops-btn').onclick = openOpsModal;
+$('drives-btn').onclick = openDrivesModal;
+
+// --- Status & Workers ---
+let pollTimer = null, indexingPaused = false;
+function fmtEta(s){
+  if(!s || s<=0) return '';
+  s = Math.round(s);
+  const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${sec}s` : `${sec}s`;
+}
+function fmtElapsed(s){
+  if(s==null) return '';
+  s = Math.max(0, Math.round(Number(s)));
+  const m = Math.floor(s/60), sec = s%60;
+  return m ? `${m}m ${sec}s` : `${sec}s`;
+}
+async function pollStatus(){
+  try{
+    const st = await api('/api/file-api/status');
+    indexingPaused = !!st.indexing_paused;
+    $('pause-btn').textContent = indexingPaused ? 'Resume indexing' : 'Pause indexing';
+    const pct = Number(st.progress_percent || 0);
+    $('progress-fill').style.width = Math.max(0, Math.min(100, pct)) + '%';
+    const total = Number(st.total_files||0), wait = Number(st.files_waiting||0);
+    const mon = st.monitor_status || '?';
+    $('header-status').textContent = `${total.toLocaleString()} files · ${wait.toLocaleString()} waiting · monitor ${mon}` + (indexingPaused ? ' · PAUSED' : '');
+    const eta = fmtEta(st.eta_seconds);
+    $('progress-label').textContent = indexingPaused
+      ? `Indexing paused${eta ? ' · ' + eta + ' when resumed' : ''}`
+      : (wait ? `Indexing ${pct.toFixed(1)}%${eta ? ' · ' + eta + ' left' : ''}` : `Up to date (${pct.toFixed(1)}%)`);
+    const errs = Number(st.errors || 0);
+    $('failed-btn').textContent = errs ? `Failed queue (${errs})` : 'Failed queue';
+    const qd = st.qdrant || {};
+    $('qdrant-line').textContent = `Qdrant · ${qd.state || 'unknown'}`;
+    $('queues-line').textContent = `Queues · Vision ${st.vision_waiting||0} · RAG ${st.rag_waiting||0} · Jobs ${st.pending_jobs||0}` + (errs ? ` · Errors ${errs}` : '');
+  }catch{}
+  try{
+    const ld = await api('/api/file-api/system/load');
+    const cpu = ld.cpu_percent != null ? `CPU ${Math.round(ld.cpu_percent)}%` : 'CPU —';
+    const gpus = (ld.gpus||[]).map(g=>`GPU ${g.util_percent??'?'}%`).join(' ');
+    $('load-line').textContent = [cpu, gpus || 'GPU —'].join(' · ');
+  }catch{}
+  try{
+    const wa = await api('/api/file-api/system/worker-activity');
+    const eps = wa.endpoints || [];
+    const rows = [];
+    for(const ep of eps){
+      const host = (ep.url||'').replace(/^https?:\/\//,'').replace(/\/$/,'');
+      const jobs = ep.jobs || [];
+      if(!jobs.length){
+        rows.push(`<div class="worker-line muted"><span>${esc(host)}</span><span>idle</span><span>idle</span><span></span><span></span></div>`);
+      }else{
+        for(const j of jobs){
+          const p = j.path || '';
+          const name = j.filename || p || '—';
+          const href = p ? `/api/open-by-path?path=${encodeURIComponent(p)}` : '#';
+          rows.push(`<div class="worker-line"><span>${esc(host)}</span><span>${esc(j.role||'?')}</span>` +
+            `<a href="${href}" target="_blank" title="Click to open: ${esc(p)}">${esc(name)}</a>` +
+            `<span class="muted"></span><span style="text-align:right">${esc(fmtElapsed(j.elapsed_sec))}</span></div>`);
+        }
+      }
+    }
+    $('workers-table').innerHTML = rows.join('');
+  }catch{}
+}
+function startPolling(){ stopPolling(); pollStatus(); pollTimer = setInterval(pollStatus, 4000); }
+function stopPolling(){ if(pollTimer){ clearInterval(pollTimer); pollTimer=null; } }
+$('pause-btn').addEventListener('click', async ()=>{
+  try{
+    await api('/api/file-api/ops/indexing', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({paused:!indexingPaused})});
+    toast(!indexingPaused ? 'Indexing paused' : 'Indexing resumed');
+    pollStatus();
+  }catch(e){ toast('Pause/resume failed: ' + e.message); }
+});
+
+// --- Shared Ask / Chat engine (serves both Files and Chat views) ---
+let askHistory = [], askPaths = [], askContext = '', askBusy = false;
+function appendConversation(role, text, sources){
+  for(const cid of ['files-conv', 'chat-conv']){
+    const box = $(cid);
+    if(box.firstElementChild && box.firstElementChild.classList.contains('muted')) box.innerHTML = '';
+    const div = document.createElement('div');
+    div.className = 'msg ' + role;
+    div.textContent = text;
+    if(sources && sources.length){
+      const sb = document.createElement('div'); sb.className = 'sources';
+      for(const s of sources){
+        const a = document.createElement('a');
+        a.className = 'source-chip';
+        a.textContent = s.filename || s.path || 'file';
+        a.title = s.path || '';
+        a.href = s.id ? `/api/file-api/files/${encodeURIComponent(s.id)}/content` : `/api/open-by-path?path=${encodeURIComponent(s.path||'')}`;
+        a.target = '_blank';
+        sb.appendChild(a);
+      }
+      div.appendChild(sb);
+    }
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+  }
+}
+// Speak replies + TTS voice (parity with desktop ☰ "Speak replies" and Preferences → Voice)
+function getSpeakReplies(){ return localStorage.getItem('marvinos_speak') === '1'; }
+function getVoiceId(){ return localStorage.getItem('marvinos_voice') || ''; }
+function setSpeakReplies(on){
+  localStorage.setItem('marvinos_speak', on ? '1' : '0');
+  syncSpeakUI();
+}
+function syncSpeakUI(){
+  const on = getSpeakReplies();
+  $('menu-speak').textContent = 'Speak replies: ' + (on ? 'on ✓' : 'off');
+  $('ask-speak').checked = on;
+  $('chat-speak').checked = on;
+}
+$('ask-speak').addEventListener('change', e=> setSpeakReplies(e.target.checked));
+$('chat-speak').addEventListener('change', e=> setSpeakReplies(e.target.checked));
+async function loadVoices(){
+  const sel = $('pref-voice'), status = $('pref-voice-status');
+  try{
+    const r = await fetch('/api/tts/v1/voices');
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    const voices = j.voices || [];
+    const current = getVoiceId();
+    sel.innerHTML = '';
+    const def = document.createElement('option');
+    def.value = ''; def.textContent = 'Default (' + (j.default || 'espeak') + ')';
+    sel.appendChild(def);
+    for(const v of voices){
+      const o = document.createElement('option');
+      o.value = v.id;
+      o.textContent = (v.label || v.id) + (v.available === false ? ' — not available' : '');
+      sel.appendChild(o);
+    }
+    sel.value = [...sel.options].some(o => o.value === current) ? current : '';
+    const piper = voices.filter(v => v.engine === 'piper').length;
+    status.textContent = voices.length + ' voice(s) installed (' + piper + ' Piper model(s)).';
+  }catch(e){
+    sel.innerHTML = '<option value="">(speech service unavailable)</option>';
+    status.textContent = 'Could not load voices: ' + e.message;
+  }
+}
+$('pref-voice-test').onclick = ()=> speakText("Hi, this is how I sound.", $('pref-voice').value || '');
+async function speakText(text, voice){
+  const v = voice === undefined ? getVoiceId() : voice;
+  try{
+    const r = await fetch('/api/tts/v1/audio/speech', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({input: text.slice(0, 1200), voice: v || 'alloy', response_format: 'mp3'})
+    });
+    if(!r.ok){
+      let detail = '';
+      try{ detail = (await r.json()).detail || ''; }catch{}
+      toast('Speech failed: ' + (detail || 'HTTP ' + r.status));
+      return;
+    }
+    const blob = await r.blob();
+    new Audio(URL.createObjectURL(blob)).play().catch(e=> toast('Playback blocked: ' + e.message));
+  }catch(e){ toast('Speech failed: ' + e.message); }
+}
+const voiceAsk = {};  // input id -> true when the question was dictated (always spoken)
+async function runAsk(fromChat){
+  if(askBusy) return;
+  const inputEl = fromChat ? $('chat-input') : $('ask-input');
+  const modeEl = fromChat ? $('chat-mode') : $('ask-mode');
+  const scopeEl = fromChat ? $('chat-scope') : $('ask-scope');
+  const againEl = fromChat ? $('chat-search-again') : $('ask-search-again');
+  const speakEl = fromChat ? $('chat-speak') : $('ask-speak');
+  const stepEl = fromChat ? $('chat-step') : $('ask-step');
+  const q = inputEl.value.trim();
+  if(!q) return;
+  // Dictated questions are voice requests: always spoken, like keyword requests on desktop.
+  const fromVoice = !!voiceAsk[inputEl.id];
+  voiceAsk[inputEl.id] = false;
+  askBusy = true;
+  $('ask-btn').disabled = $('chat-send-btn').disabled = true;
+  inputEl.value = '';
+  const searchAgain = againEl.checked; againEl.checked = false;
+  appendConversation('user', q);
+  stepEl.textContent = 'Searching files…';
+  try{
+    const resp = await fetch('/api/file-api/ask/stream', {
+      method:'POST',
+      headers:{'Content-Type':'application/json','Accept':'application/x-ndjson'},
+      body: JSON.stringify({
+        question: q, mode: modeEl.value, scope: (scopeEl && scopeEl.value) || 'local', limit: 12,
+        reuse_paths: searchAgain ? [] : askPaths,
+        reuse_context: searchAgain ? '' : askContext,
+        history: askHistory, search_again: searchAgain,
+        assistant_name: getWakeName()
+      })
+    });
+    if(resp.status===401){ showLogin(); return; }
+    const reader = resp.body.getReader(), dec = new TextDecoder();
+    let buf = '', finalData = null, errMsg = null;
+    while(true){
+      const {done, value} = await reader.read();
+      if(done) break;
+      buf += dec.decode(value, {stream:true});
+      const lines = buf.split('\n'); buf = lines.pop() || '';
+      for(const line of lines){
+        const t = line.trim(); if(!t) continue;
+        try{
+          const ev = JSON.parse(t);
+          if(ev.type==='status') stepEl.textContent = ev.label || ev.step || '';
+          else if(ev.type==='result') finalData = ev.data || {};
+          else if(ev.type==='error') errMsg = ev.detail || 'Ask failed';
+        }catch{}
+      }
+    }
+    if(errMsg) throw new Error(errMsg);
+    const answer = (finalData && finalData.answer) || '(no answer)';
+    const sources = (finalData && finalData.sources) || [];
+    appendConversation('assistant', answer, sources);
+    askHistory.push({role:'user', content:q}, {role:'assistant', content:answer});
+    if(finalData){
+      askPaths = sources.map(s=>s.path).filter(Boolean);
+      askContext = finalData.context || askContext;
+    }
+    if((speakEl.checked || fromVoice) && answer) speakText(answer);
+  }catch(e){ appendConversation('assistant', 'Error: ' + e.message); }
+  finally{
+    askBusy = false;
+    $('ask-btn').disabled = $('chat-send-btn').disabled = false;
+    stepEl.textContent = '';
+  }
+}
+$('ask-btn').onclick = ()=>runAsk(false);
+$('chat-send-btn').onclick = ()=>runAsk(true);
+$('ask-input').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.ctrlKey||e.metaKey)) runAsk(false); });
+$('chat-input').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.ctrlKey||e.metaKey)) runAsk(true); });
+function clearAskContext(){
+  askHistory=[]; askPaths=[]; askContext='';
+  $('files-conv').innerHTML = '<div class="muted small">Answers show up here.</div>';
+  $('chat-conv').innerHTML = '<div class="muted small">Conversation cleared.</div>';
+}
+$('ask-clear-btn').onclick = clearAskContext;
+$('chat-clear-btn').onclick = clearAskContext;
+$('ask-search-box-btn').onclick = ()=>{
+  const t = $('ask-input').value.trim();
+  if(!t) return;
+  $('search-q').value = t;
+  runSearch();
+};
+
+// Browser Voice -> Whisper
+let mediaRec = null, recChunks = [];
+function bindVoiceBtn(btnId, targetInputId, stepId){
+  $(btnId).addEventListener('click', async ()=>{
+    if(mediaRec && mediaRec.state==='recording'){ mediaRec.stop(); $(btnId).textContent='Voice'; return; }
+    if(!navigator.mediaDevices?.getUserMedia){ toast('Microphone unavailable in this browser'); return; }
+    try{
+      const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      recChunks = [];
+      mediaRec = new MediaRecorder(stream);
+      mediaRec.ondataavailable = e=>{ if(e.data.size) recChunks.push(e.data); };
+      mediaRec.onstop = async ()=>{
+        stream.getTracks().forEach(t=>t.stop());
+        const fd = new FormData(); fd.append('audio_file', new Blob(recChunks,{type:'audio/webm'}), 'voice.webm');
+        $(stepId).textContent = 'Transcribing…';
+        try{
+          const r = await fetch('/api/whisper/asr?task=transcribe&output=json', {method:'POST', body:fd});
+          if(!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status));
+          const j = await r.json();
+          if(j.text){
+            $(targetInputId).value = ($(targetInputId).value + ' ' + j.text.trim()).trim();
+            voiceAsk[targetInputId] = true;
+          }
+        }catch(e){ toast('Transcription failed: ' + e.message); }
+        $(stepId).textContent = '';
+      };
+      mediaRec.start(); $(btnId).textContent = 'Stop';
+    }catch(e){ toast('Mic error: ' + e.message); }
+  });
+}
+bindVoiceBtn('ask-voice-btn', 'ask-input', 'ask-step');
+bindVoiceBtn('chat-voice-btn', 'chat-input', 'chat-step');
+syncSpeakUI();
+
+// --- Files Search & Detail ---
+let lastResults = [];
+async function runSearch(){
+  const q = $('search-q').value.trim();
+  const mode = $('search-mode').value;
+  const scope = ($('search-scope') && $('search-scope').value) || 'local';
+  const limit = $('use-result-cap').checked ? getSearchCap() : 5000;
+  const types = [...document.querySelectorAll('#media-filters input[value]:checked')].map(i=>i.value);
+  const params = new URLSearchParams({q, mode, scope, limit: String(limit)});
+  for(const t of types) params.append('media_type', t);
+  $('search-meta').textContent = 'Searching…';
+  try{
+    const data = await api('/api/file-api/search?' + params.toString());
+    lastResults = data.results || data.items || [];
+    $('search-meta').textContent = `${lastResults.length} result(s)`;
+    renderResults();
+  }catch(e){ $('search-meta').textContent = 'Error: ' + e.message; }
+}
+$('search-form').addEventListener('submit', e=>{ e.preventDefault(); runSearch(); });
+function renderResults(){
+  const box = $('results-list');
+  if(!lastResults.length){ box.innerHTML = '<div class="muted small">No matches found.</div>'; return; }
+  box.innerHTML = lastResults.slice(0, 200).map((it, idx)=>`
+    <div class="result-item" data-idx="${idx}">
+      <div style="font-weight:600">${it.host_name ? `<span class="badge">${esc(it.host_name)}</span> ` : ''}${esc(it.filename || it.path)}</div>
+      <div class="small muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.path)}</div>
+      <div class="small muted">${esc(it.content_type||'')} ${it.score!=null ? '· score '+Number(it.score).toFixed(2) : ''}</div>
+    </div>
+  `).join('');
+  box.querySelectorAll('.result-item').forEach(el=>el.addEventListener('click', ()=>{
+    box.querySelectorAll('.result-item').forEach(x=>x.classList.remove('selected'));
+    el.classList.add('selected');
+    showDetail(lastResults[Number(el.dataset.idx)]);
+  }));
+}
+async function showDetail(item){
+  const pane = $('file-detail');
+  pane.innerHTML = '<div class="muted small">Loading detail…</div>';
+  try{
+    const full = item.id ? await api(`/api/file-api/files/${encodeURIComponent(item.id)}`) : item;
+    const isImg = full.content_type==='image' || /\.(png|jpe?g|webp|gif|bmp)$/i.test(full.filename||'');
+    const contentUrl = `/api/file-api/files/${encodeURIComponent(full.id)}/content`;
+    pane.innerHTML = `
+      <div style="font-size:16px;font-weight:700">${esc(full.filename || full.path)}</div>
+      <div class="small muted mono" style="word-break:break-all">${esc(full.path)}</div>
+      <div class="row">
+        <a href="${contentUrl}" target="_blank"><button class="primary" type="button">Open / Download</button></a>
+        <button type="button" id="d-copy-btn">Copy path</button>
+        <button type="button" id="d-refresh-btn">Refresh metadata</button>
+        <button type="button" id="d-reproc-btn">Reprocess</button>
+        <button type="button" id="d-sim-btn">Similar files</button>
+        <button type="button" id="d-text-btn">Extracted text</button>
+      </div>
+      ${isImg && full.id ? `<img class="detail-img" src="${contentUrl}" alt="">` : ''}
+      <div class="small muted">Type: ${esc(full.content_type)} · Size: ${(full.size||0).toLocaleString()} B · Modified: ${esc(full.modified_time||'')} · Status: ${esc(full.processing_status)} / RAG: ${esc(full.rag_status)}</div>
+      ${full.summary ? `<div><strong>Summary</strong><div class="small">${esc(full.summary)}</div></div>` : ''}
+      ${full.tags ? `<div><strong>Tags</strong><div class="small muted">${esc(full.tags)}</div></div>` : ''}
+      ${full.fact_card ? `<div><strong>Fact card</strong><pre class="codebox mono">${esc(full.fact_card)}</pre></div>` : ''}
+      <div id="d-extra"></div>
+    `;
+    $('d-copy-btn').onclick = ()=>{ navigator.clipboard?.writeText(full.path||''); toast('Path copied'); };
+    $('d-refresh-btn').onclick = ()=>showDetail(full);
+    $('d-reproc-btn').onclick = async ()=>{
+      await api('/api/file-api/ops/reprocess', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:full.path})});
+      toast('Queued for reprocessing');
+    };
+    $('d-text-btn').onclick = async ()=>{
+      const t = await api(`/api/file-api/files/${encodeURIComponent(full.id)}/text`);
+      $('d-extra').innerHTML = `<strong>Extracted text</strong><pre class="codebox mono">${esc(t.extracted_text || t.text || '(empty)')}</pre>`;
+    };
+    $('d-sim-btn').onclick = async ()=>{
+      const s = await api(`/api/file-api/files/${encodeURIComponent(full.id)}/similar-entities?limit=25`);
+      lastResults = s.results || s.items || [];
+      $('search-meta').textContent = `${lastResults.length} similar file(s)`;
+      renderResults();
+    };
+  }catch(e){ pane.innerHTML = `<div class="muted">Failed to load detail: ${esc(e.message)}</div>`; }
+}
+
+// --- MODAL: Connection & Preferences ---
+let loadedGpus = [];
+async function loadOllamaSettings(){
+  try{
+    const d = await api('/api/file-api/ops/ollama-endpoints');
+    $('ollama-cfg-dir').textContent = d.config_dir || '';
+    const ep = d.endpoints || {};
+    const local = ep.local || {text:true,rag:true,vision:true};
+    loadedGpus = d.gpus || [];
+    if(loadedGpus.length){
+      $('ollama-gpus-box').innerHTML = '<div class="small"><strong>Local NVIDIA GPUs</strong></div>' + loadedGpus.map((g, i)=>`
+        <div class="row" style="padding:6px;border:1px solid var(--border);border-radius:8px">
+          <label><input type="checkbox" class="gpu-en" data-i="${i}" ${g.enabled!==false?'checked':''}> <strong>[${esc(g.index??i)}] ${esc(g.name||'GPU')}</strong> (${esc(g.memory_total_mib||'?')} MiB)</label>
+          <input class="gpu-lbl" data-i="${i}" value="${esc(g.label||'')}" placeholder="Label" style="width:130px">
+          <label class="small"><input type="checkbox" class="gpu-text" data-i="${i}" ${g.text!==false?'checked':''}> Text</label>
+          <label class="small"><input type="checkbox" class="gpu-rag" data-i="${i}" ${g.rag!==false?'checked':''}> RAG</label>
+          <label class="small"><input type="checkbox" class="gpu-vision" data-i="${i}" ${g.vision!==false?'checked':''}> Vision</label>
+        </div>`).join('');
+      $('ollama-local-box').innerHTML = '';
+    }else{
+      $('ollama-gpus-box').innerHTML = '';
+      $('ollama-local-box').innerHTML = `<div class="row small"><strong>Local Ollama (:11434)</strong>
+        <input id="local-ep-name" value="${esc(ep.local_name||'')}" placeholder="Name (optional)" style="width:140px">
+        <label><input type="checkbox" id="local-ep-text" ${local.text!==false?'checked':''}> Text</label>
+        <label><input type="checkbox" id="local-ep-rag" ${local.rag!==false?'checked':''}> RAG</label>
+        <label><input type="checkbox" id="local-ep-vision" ${local.vision!==false?'checked':''}> Vision</label>
+      </div>`;
+    }
+    const extras = ep.extras || [];
+    const rows = [];
+    for(let i=0;i<5;i++){
+      const ex = extras[i] || {url:'',name:'',text:true,rag:true,vision:true};
+      rows.push(`<div class="row">
+        <input class="ex-url" data-i="${i}" value="${esc(ex.url||'')}" placeholder="https://host:11443" style="flex:1;min-width:190px">
+        <input class="ex-name" data-i="${i}" value="${esc(ex.name||'')}" placeholder="Name" style="width:110px">
+        <label class="small"><input type="checkbox" class="ex-text" data-i="${i}" ${ex.text!==false?'checked':''}> Text</label>
+        <label class="small"><input type="checkbox" class="ex-rag" data-i="${i}" ${ex.rag!==false?'checked':''}> RAG</label>
+        <label class="small"><input type="checkbox" class="ex-vision" data-i="${i}" ${ex.vision!==false?'checked':''}> Vision</label>
+      </div>`);
+    }
+    $('ollama-extras-box').innerHTML = rows.join('');
+  }catch(e){ $('ollama-extras-box').innerHTML = `<div class="small muted">Error: ${esc(e.message)}</div>`; }
+}
+async function loadPeers(){
+  try{
+    const d = await api('/api/file-api/ops/peer/status');
+    const fs = d.fair_share || {};
+    const roles = (fs.fair_share && fs.fair_share.roles) || fs.roles || {};
+    const fairBits = ['vision','rag','text'].filter(r=>roles[r]).map(r=>`${r} ${roles[r].slots_used||0}/${roles[r].slots_total||0}`);
+    $('peer-status-text').textContent = `Mode: ${d.mode} · Peer gateway: ${d.gateway_state} · Primary provider: ${d.paired_provider || 'none'}` + (d.paired_collection ? ` (${d.paired_collection})` : '') + (fairBits.length ? ` · Fair-share: ${fairBits.join(', ')}` : '');
+    $('peer-gpu-only-wrap').classList.toggle('hidden', d.mode !== 'thin');
+    const fg = d.fleet || {};
+    const fgInit = !!fg.initialized, fgCa = !!fg.has_ca_key;
+    $('fg-init-btn').classList.toggle('hidden', d.mode === 'thin' || fgInit);
+    $('fg-sync-btn').classList.toggle('hidden', !fgInit);
+    $('fg-invite-row').classList.toggle('hidden', !(fgInit && fgCa));
+    $('fg-join-my-url').classList.toggle('hidden', d.mode === 'thin');
+    $('fg-status-text').textContent = fgInit
+      ? `Group ${fg.fleet_id} · role=${fg.role} · roster v${fg.roster_version} · fleet-sync: ${fg.sync_service_state || 'inactive'} · local replicas: ${fg.replica_count || 0}`
+      : `Not in a Fleet Group yet (fleet-sync: ${fg.sync_service_state || 'inactive'}). ` + (d.mode !== 'thin' ? 'Click Initialize group or join an existing group.' : 'Enter an invite code from any thick host to join.');
+    const fgMembers = fg.members || [];
+    $('fg-members').innerHTML = fgMembers.length ? fgMembers.map(m=>{
+      const st = m.status || 'active';
+      const bits = [m.role || 'thin'];
+      if(m.is_self) bits.push('this host');
+      if(m.sql_rows != null) bits.push(`SQL ${m.sql_rows} rows`);
+      if(m.rag_seq != null) bits.push(`RAG seq ${m.rag_seq}`);
+      return `<div class="queue-row">
+        <div style="flex:1"><strong>${esc(m.name || m.node_id)}</strong> <span class="badge ${st==='active'?'ok':'err'}">${esc(st)}</span>
+          <div class="small muted mono">${esc(bits.join(' · '))}${m.url ? ' · ' + esc(m.url) : ''}</div></div>
+        ${(fgCa && st==='active' && !m.is_self) ? `<button class="danger" onclick="revokeFleetMember('${esc(m.node_id)}')">Revoke</button>` : ''}
+      </div>`;
+    }).join('') : '';
+    const links = d.links || [];
+    $('peer-links').innerHTML = links.length ? links.map(l=>{
+      const gpus = (l.gpus||[]).map(g=>g.name||'GPU').join(', ') || 'no GPU reported';
+      const free = l.slots_free ? ' · free slots ' + Object.entries(l.slots_free).map(([k,v])=>`${k} ${v}`).join(', ') : '';
+      const state = l.reachable ? `online · ${gpus}${free}` : `unreachable (${l.error || 'no answer'})`;
+      const on = l.use_gpu !== false && l.enabled !== false;
+      const tgt = esc(l.peer_id || l.name || l.url);
+      return `<div class="queue-row">
+        <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ${on?'checked':''} onchange="setLinkUse('${tgt}', this.checked)"> Use</label>
+        <div style="flex:1"><strong>${esc(l.name)}</strong> <span class="badge ${l.reachable?'ok':'err'}">${l.reachable?'online':'offline'}</span>
+          <div class="small muted mono">${esc(l.url)}</div>
+          <div class="small muted">${esc(state)}</div></div>
+        <button class="danger" onclick="unlinkPeer('${tgt}')">Unlink</button>
+      </div>`;
+    }).join('') : '<div class="small muted">Not linked to any other host: only this host\'s own GPUs are used.</div>';
+    const peers = d.peers || [];
+    $('peer-list').innerHTML = peers.length ? peers.map(p=>`
+      <div class="queue-row">
+        <div style="flex:1"><strong>${esc(p.name)}</strong> <span class="badge ${p.revoked?'err':'ok'}">${p.revoked?'REVOKED':'active'}</span>
+          <div class="small muted mono">${esc(p.peer_id)} · ${esc(p.collection)}</div></div>
+        ${p.revoked ? '' : `<button class="danger" onclick="revokePeer('${esc(p.peer_id)}')">Revoke</button>`}
+      </div>`).join('') : '<div class="small muted">No paired clients yet.</div>';
+  }catch(e){ $('peer-status-text').textContent = 'Peer status unavailable: ' + e.message; }
+}
+function openConnModal(){
+  syncClientPrefsUI();
+  openModal('modal-conn');
+  loadVoices();
+  loadOllamaSettings();
+  loadPeers();
+}
+$('ollama-reload-btn').onclick = loadOllamaSettings;
+$('peer-refresh-btn').onclick = loadPeers;
+$('conn-save-btn').onclick = async ()=>{
+  localStorage.setItem('marvinos_cap', String(Math.max(1, Math.min(5000, Number($('pref-cap').value||50)))));
+  localStorage.setItem('marvinos_wake', $('pref-wake').value.trim() || 'Marvin');
+  localStorage.setItem('marvinos_voice', $('pref-voice').value || '');
+  syncClientPrefsUI();
+  syncSpeakUI();
+  const extras = [];
+  for(let i=0;i<5;i++){
+    const u = document.querySelector(`.ex-url[data-i="${i}"]`)?.value.trim() || '';
+    if(!u) continue;
+    extras.push({
+      url: u,
+      name: document.querySelector(`.ex-name[data-i="${i}"]`)?.value.trim() || '',
+      text: !!document.querySelector(`.ex-text[data-i="${i}"]`)?.checked,
+      rag: !!document.querySelector(`.ex-rag[data-i="${i}"]`)?.checked,
+      vision: !!document.querySelector(`.ex-vision[data-i="${i}"]`)?.checked,
+    });
+  }
+  const gpus = loadedGpus.length ? loadedGpus.map((g, i)=>({
+    ...g,
+    enabled: !!document.querySelector(`.gpu-en[data-i="${i}"]`)?.checked,
+    label: document.querySelector(`.gpu-lbl[data-i="${i}"]`)?.value.trim() || '',
+    text: !!document.querySelector(`.gpu-text[data-i="${i}"]`)?.checked,
+    rag: !!document.querySelector(`.gpu-rag[data-i="${i}"]`)?.checked,
+    vision: !!document.querySelector(`.gpu-vision[data-i="${i}"]`)?.checked,
+  })) : null;
+  const local = {
+    text: $('local-ep-text') ? $('local-ep-text').checked : true,
+    rag: $('local-ep-rag') ? $('local-ep-rag').checked : true,
+    vision: $('local-ep-vision') ? $('local-ep-vision').checked : true,
+  };
+  const local_name = $('local-ep-name') ? $('local-ep-name').value.trim() : '';
+  $('conn-save-btn').disabled = true;
+  try{
+    await api('/api/file-api/ops/ollama-endpoints', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({local, local_name, extras, gpus, apply_and_restart: true})
+    });
+    toast('Connection & Ollama settings saved; indexers restarted');
+    closeModal('modal-conn');
+    pollStatus();
+  }catch(e){ toast('Save failed: ' + e.message); }
+  finally{ $('conn-save-btn').disabled = false; }
+};
+let lastJoinCmd = '';
+$('peer-allow-btn').onclick = async ()=>{
+  try{
+    const d = await api('/api/file-api/ops/peer/allow', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name:$('peer-allow-name').value.trim(), host:$('peer-allow-host').value.trim(), ttl:600})
+    });
+    lastJoinCmd = d.join_command || '';
+    $('peer-code-out').textContent = `Code (10 min): ${d.code}\n${lastJoinCmd}`;
+    $('peer-code-wrap').classList.remove('hidden');
+    toast('Pairing code generated: ' + d.code);
+  }catch(e){ toast('Generate code failed: ' + e.message); }
+};
+$('peer-copy-btn').onclick = ()=>{ navigator.clipboard?.writeText(lastJoinCmd); toast('Join command copied'); };
+$('peer-join-btn').onclick = async ()=>{
+  try{
+    const d = await api('/api/file-api/ops/peer/join', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        provider:$('peer-join-host').value.trim(),
+        code:$('peer-join-code').value.trim(),
+        gpu_only: !!$('peer-gpu-only').checked,
+        fingerprint: $('peer-join-fp').value.trim(),
+        trust_first_use: !!$('peer-join-tofu').checked,
+      })
+    });
+    toast(`Linked to ${d.provider_hostname} (${d.primary ? 'primary provider' : 'GPU link'}) · services restarting`);
+    $('peer-join-code').value = '';
+    setTimeout(loadPeers, 1500);
+  }catch(e){ toast('Join failed: ' + e.message); }
+};
+window.setLinkUse = async (target, on)=>{
+  try{
+    await api('/api/file-api/ops/peer/link/use', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target, use_gpu:!!on})});
+    toast(`${on ? 'Using' : 'Not using'} GPUs of ${target} · services restarting`);
+  }catch(e){ toast('Could not change link: ' + e.message); loadPeers(); }
+};
+window.unlinkPeer = async (target)=>{
+  try{
+    await api('/api/file-api/ops/peer/unlink', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target})});
+    toast('Unlinked ' + target + ' · services restarting'); setTimeout(loadPeers, 1500);
+  }catch(e){ toast('Unlink failed: ' + e.message); }
+};
+window.revokePeer = async (id)=>{
+  try{
+    await api('/api/file-api/ops/peer/revoke', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target:id})});
+    toast('Peer revoked'); loadPeers();
+  }catch(e){ toast('Revoke failed: ' + e.message); }
+};
+$('fg-init-btn').onclick = async ()=>{
+  try{
+    await api('/api/file-api/ops/fleet/init', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({host:$('peer-allow-host').value.trim()})});
+    toast('Fleet Group initialized · services restarting'); setTimeout(loadPeers, 1500);
+  }catch(e){ toast('Fleet init failed: ' + e.message); }
+};
+$('fg-sync-btn').onclick = async ()=>{
+  try{
+    const d = await api('/api/file-api/ops/fleet/sync', {method:'POST'});
+    toast('Roster v' + (d.version || '?') + ' synced'); loadPeers();
+  }catch(e){ toast('Roster sync failed: ' + e.message); }
+};
+$('fg-inv-btn').onclick = async ()=>{
+  try{
+    const d = await api('/api/file-api/ops/fleet/invite', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name:$('fg-inv-name').value.trim(), role:$('fg-inv-role').value, host:$('fg-inv-host').value.trim(), ttl:600})
+    });
+    lastJoinCmd = d.command || '';
+    $('peer-code-out').textContent = `Fleet Group invite (${d.role}, 10 min): ${d.code}\n${lastJoinCmd}`;
+    $('peer-code-wrap').classList.remove('hidden');
+    toast('Fleet Group invite code generated: ' + d.code);
+  }catch(e){ toast('Group invite failed: ' + e.message); }
+};
+$('fg-join-btn').onclick = async ()=>{
+  try{
+    const d = await api('/api/file-api/ops/fleet/join', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        provider:$('fg-join-prov').value.trim(),
+        code:$('fg-join-code').value.trim(),
+        url:$('fg-join-my-url').value.trim(),
+        fingerprint: $('fg-join-fp').value.trim(),
+        trust_first_use: !!$('fg-join-tofu').checked,
+      })
+    });
+    toast(`Joined Fleet Group ${d.fleet_id} (${d.role}) · services restarting`);
+    $('fg-join-code').value = '';
+    setTimeout(loadPeers, 1500);
+  }catch(e){ toast('Fleet Group join failed: ' + e.message); }
+};
+window.revokeFleetMember = async (id)=>{
+  try{
+    await api('/api/file-api/ops/fleet/revoke', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target:id})});
+    toast('Revoked ' + id + ' across Fleet Group'); loadPeers();
+  }catch(e){ toast('Revoke failed: ' + e.message); }
+};
+
+// --- MODAL: Directory Setup ---
+async function openDirsModal(){
+  openModal('modal-dirs');
+  $('dirs-vision-queues').textContent = 'Loading…';
+  try{
+    const ex = await api('/api/file-api/ops/exclusions');
+    $('dirs-textarea').value = (ex.paths || []).join('\n');
+    if(ex.config_file) $('dirs-hint').textContent = `One absolute path per line. Saved under ${ex.config_file}. Indexers restart on Save.`;
+  }catch(e){ toast('Exclusions load failed: ' + e.message); }
+  try{
+    const vq = await api('/api/file-api/ops/vision-queue-dirs?depth=5&limit=12');
+    const dirs = vq.directories || [];
+    $('dirs-vision-queues').textContent = dirs.length
+      ? dirs.map(d=>`${Number(d.count||0).toLocaleString().padStart(7)}  ${d.path}`).join('\n')
+      : '(none pending)';
+  }catch{ $('dirs-vision-queues').textContent = 'Unavailable'; }
+}
+$('dirs-save-btn').onclick = async ()=>{
+  const paths = $('dirs-textarea').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  $('dirs-save-btn').disabled = true;
+  try{
+    const r = await api('/api/file-api/ops/exclusions', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({paths, restart_indexers: true})
+    });
+    toast(`Saved ${r.count} excluded path(s) · indexers restarted`);
+    closeModal('modal-dirs'); pollStatus();
+  }catch(e){ toast('Directory setup save failed: ' + e.message); }
+  finally{ $('dirs-save-btn').disabled = false; }
+};
+
+// --- MODAL: Failed Queue ---
+let failedItems = [], failedSelected = new Set();
+function fKey(it){ return `${it.source}|${it.job_id||''}|${it.file_id||''}|${it.path||''}`; }
+function openFailedModal(){ openModal('modal-failed'); loadFailed(); }
+async function loadFailed(){
+  $('failed-summary').textContent = 'Loading…';
+  try{
+    const data = await api('/api/file-api/ops/failed-queue?limit=500');
+    failedItems = data.items || [];
+    const valid = new Set(failedItems.map(fKey));
+    failedSelected = new Set([...failedSelected].filter(k=>valid.has(k)));
+    renderFailed(data.counts || {});
+  }catch(e){ $('failed-summary').textContent = 'Error: ' + e.message; }
+}
+function filteredFailed(){
+  const q = ($('failed-filter').value||'').trim().toLowerCase();
+  if(!q) return failedItems;
+  return failedItems.filter(it=>`${it.filename} ${it.path} ${it.job_type} ${it.error}`.toLowerCase().includes(q));
+}
+function renderFailed(counts){
+  const list = filteredFailed();
+  const total = counts.total ?? failedItems.length;
+  $('failed-summary').textContent = `${total} failed · ${failedSelected.size} selected`;
+  $('failed-reprocess-sel').disabled = failedSelected.size === 0;
+  $('failed-reprocess-sel').textContent = failedSelected.size ? `Reprocess selected (${failedSelected.size})` : 'Reprocess selected';
+  $('failed-reprocess-all').disabled = failedItems.length === 0;
+  if(!list.length){ $('failed-list').innerHTML = '<div class="muted small">No failed items.</div>'; return; }
+  $('failed-list').innerHTML = list.map(it=>{
+    const k = fKey(it), chk = failedSelected.has(k) ? 'checked' : '';
+    const att = it.attempts != null ? ` · attempts ${it.attempts}/${it.max_attempts}` : '';
+    const href = it.path ? `/api/open-by-path?path=${encodeURIComponent(it.path)}` : '#';
+    return `<div class="queue-row">
+      <input type="checkbox" class="fq-cb" data-key="${esc(k)}" ${chk}>
+      <div style="flex:1;min-width:0">
+        <div class="row"><strong>${esc(it.filename||it.path)}</strong><span class="badge">${esc(it.job_type)}${esc(att)}</span></div>
+        <div class="small muted mono" style="word-break:break-all">${esc(it.path)}</div>
+        <div class="small" style="color:#ff9e9e">${esc(it.error||'')}</div>
+      </div>
+      ${it.path ? `<a href="${href}" target="_blank"><button type="button">Open</button></a>` : ''}
+    </div>`;
+  }).join('');
+  document.querySelectorAll('.fq-cb').forEach(cb=>cb.addEventListener('change', ()=>{
+    if(cb.checked) failedSelected.add(cb.dataset.key); else failedSelected.delete(cb.dataset.key);
+    renderFailed({total: failedItems.length});
+  }));
+}
+$('failed-filter').addEventListener('input', ()=>renderFailed({total: failedItems.length}));
+$('failed-refresh-btn').onclick = loadFailed;
+$('failed-select-all').onclick = ()=>{ filteredFailed().forEach(it=>failedSelected.add(fKey(it))); renderFailed({total:failedItems.length}); };
+$('failed-select-none').onclick = ()=>{ failedSelected.clear(); renderFailed({total:failedItems.length}); };
+async function reprocessFailed(allFlag){
+  const items = allFlag ? [] : failedItems.filter(it=>failedSelected.has(fKey(it))).map(it=>({source:it.source, job_id:it.job_id, file_id:it.file_id, path:it.path}));
+  try{
+    const r = await api('/api/file-api/ops/failed-queue/reprocess', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({all:allFlag, items})});
+    toast(`Requeued ${r.requeued_jobs||0} jobs and ${r.requeued_files||0} files`);
+    failedSelected.clear(); loadFailed(); pollStatus();
+  }catch(e){ toast('Reprocess failed: ' + e.message); }
+}
+$('failed-reprocess-sel').onclick = ()=>reprocessFailed(false);
+$('failed-reprocess-all').onclick = ()=>reprocessFailed(true);
+
+// --- MODAL: Ops Insights ---
+function openOpsModal(){ openModal('modal-ops'); loadOps(); }
+async function loadOps(){
+  $('ops-report').textContent = 'Loading…';
+  try{ $('ops-report').textContent = JSON.stringify(await api('/api/file-api/system/ops-insights'), null, 2); }
+  catch(e){ $('ops-report').textContent = 'Error: ' + e.message; }
+}
+$('ops-refresh-btn').onclick = loadOps;
+$('log-load-btn').onclick = async ()=>{
+  $('log-output').textContent = 'Loading…';
+  try{
+    const d = await api(`/api/file-api/system/logs?name=${encodeURIComponent($('log-name').value)}&lines=300`);
+    $('log-output').textContent = d.content || (d.lines||[]).join('\n') || '(empty)';
+  }catch(e){ $('log-output').textContent = 'Error: ' + e.message; }
+};
+
+// --- MODAL: Drive health ---
+function fmtBytes(n){
+  let v = Number(n||0);
+  if(!v) return '—';
+  const units = ['B','KB','MB','GB','TB'];
+  for(const u of units){
+    if(v < 1000 || u === 'TB') return u === 'B' ? `${v} B` : `${v.toFixed(1)} ${u}`;
+    v /= 1000;
+  }
+  return '—';
+}
+function driveBadge(assessment){
+  const a = assessment || 'unavailable';
+  const cls = a === 'passed' ? 'ok' : a === 'warning' ? 'warn' : 'err';
+  const label = a === 'passed' ? 'PASSED' : a === 'warning' ? 'WARNING' : a === 'failing' ? 'FAILING' : 'UNAVAILABLE';
+  return `<span class="badge ${cls}">${label}</span>`;
+}
+function openDrivesModal(){ openModal('modal-drives'); loadDrives(); }
+async function loadDrives(){
+  $('drives-meta').textContent = 'Checking…';
+  $('drives-list').textContent = 'Checking drives…';
+  $('drives-refresh-btn').disabled = true;
+  try{
+    const d = await api('/api/file-api/system/drive-health');
+    const drives = d.drives || [];
+    const failing = drives.filter(x=>x.assessment==='failing').length;
+    const warning = drives.filter(x=>x.assessment==='warning').length;
+    const unavailable = drives.filter(x=>x.assessment==='unavailable').length;
+    const bits = [`${drives.length} drive${drives.length===1?'':'s'}`];
+    if(failing) bits.push(`${failing} failing`);
+    if(warning) bits.push(`${warning} warning`);
+    if(unavailable) bits.push(`${unavailable} unavailable`);
+    if(!failing && !warning && !unavailable && drives.length) bits.push('no SMART errors');
+    if(d.smartctl === false) bits.push('smartctl is not installed');
+    $('drives-meta').textContent = bits.join(' · ');
+    if(!drives.length){
+      $('drives-list').textContent = d.error || 'No disks reported.';
+      return;
+    }
+    $('drives-list').innerHTML = drives.map(drive=>{
+      const kind = drive.rotational ? 'HDD' : (String(drive.name||'').startsWith('nvme') || drive.transport==='nvme' ? 'SSD' : '');
+      const meta = [drive.serial ? `serial ${drive.serial}` : '', drive.transport || '', kind].filter(Boolean).join(' · ');
+      const problems = (drive.problems||[]).map(p=>`<div class="${p.severity==='failing'?'drive-status failing':'drive-status warning'}">${esc(p.text)}</div>`).join('');
+      const attrs = (drive.attributes||[]).map(a=>`<div>${esc(a.label)}: ${esc(a.raw)}</div>`).join('');
+      const errors = drive.error_count === 0 ? '<div>SMART error log: none</div>' : (drive.recent_errors||[]).map(e=>`<div>${esc(e)}</div>`).join('');
+      const test = drive.self_test ? `<div>Last self-test: ${esc(drive.self_test)}</div>` : '';
+      return `<div class="drive-card">
+        <div class="row"><span class="drive-title">${esc(drive.name)} · ${esc((drive.model||'Unknown disk').trim())} · ${esc(fmtBytes(drive.size_bytes))}</span><div class="spacer"></div>${driveBadge(drive.assessment)}</div>
+        <div class="drive-status ${esc(drive.assessment)}">${esc(drive.summary||'')}</div>
+        <div class="small muted">${esc(meta)}</div>
+        ${problems}
+        <div class="attrs small muted">${attrs}${errors}${test}</div>
+      </div>`;
+    }).join('');
+  }catch(e){
+    $('drives-meta').textContent = 'Unavailable';
+    $('drives-list').textContent = 'Error: ' + e.message;
+  }finally{
+    $('drives-refresh-btn').disabled = false;
+  }
+}
+$('drives-refresh-btn').onclick = loadDrives;
+
+// --- MODAL: Duplicates ---
+let dupGroups = [];
+function openDupsModal(){ openModal('modal-dups'); loadDups(); }
+async function loadDups(){
+  $('dups-meta').textContent = 'Loading…';
+  try{
+    const d = await api('/api/file-api/duplicates?limit=100');
+    dupGroups = d.groups || [];
+    $('dups-meta').textContent = `${dupGroups.length} group(s)`;
+    $('dups-list').innerHTML = dupGroups.length ? dupGroups.map((g, i)=>`
+      <div class="result-item" data-gi="${i}">
+        <div><strong>${g.count} copies</strong> <span class="small muted mono">${esc((g.sha256||'').slice(0,12))}…</span></div>
+        <div class="small muted">${esc((g.files||[]).map(f=>f.filename||f.path).join(', '))}</div>
+      </div>`).join('') : '<div class="muted small">No duplicate groups.</div>';
+    $('dups-list').querySelectorAll('[data-gi]').forEach(el=>el.addEventListener('click', ()=>{
+      const files = dupGroups[Number(el.dataset.gi)].files || [];
+      lastResults = files;
+      $('search-meta').textContent = `${files.length} copies of the same content`;
+      renderResults();
+      closeModal('modal-dups');
+    }));
+  }catch(e){ $('dups-meta').textContent = 'Error: ' + e.message; }
+}
+$('dups-refresh-btn').onclick = loadDups;
+
+async function runRebuild(mode){
+  try{
+    await api('/api/file-api/ops/rebuild', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode})});
+    toast('Rebuild queued: ' + mode); pollStatus();
+  }catch(e){ toast('Rebuild failed: ' + e.message); }
+}
+
+checkAuth();
+</script>
+</body>
+</html>

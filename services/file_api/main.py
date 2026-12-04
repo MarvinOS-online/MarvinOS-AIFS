@@ -443,6 +443,8 @@ class PeerJoinRequest(BaseModel):
     # Thin client only: add this host's GPUs as an extra link without making it the
     # primary provider (Qdrant/Whisper/TTS stay with the current one).
     gpu_only: bool = False
+    fingerprint: str = ""
+    trust_first_use: bool = False
 
 
 class PeerLinkUseRequest(BaseModel):
@@ -4523,6 +4525,8 @@ class FleetJoinOpsRequest(BaseModel):
     role: str = ""
     url: str = ""
     name: str = ""
+    fingerprint: str = ""
+    trust_first_use: bool = False
 
 
 class FleetRevokeOpsRequest(BaseModel):
@@ -4587,16 +4591,27 @@ def ops_fleet_invite(req: FleetInviteOpsRequest) -> dict[str, Any]:
         if req.host.strip()
         else str(node.get("url") or f"https://{socket.getfqdn()}:{int(req.port)}")
     )
+    fp = ""
+    tls_cert = Path(os.environ.get("MARVINOS_PEER_TLS_CERT", "/etc/marvinos/peer-tls/cert.pem"))
+    try:
+        _pem, fp = fleet_roster.cert_pem_and_fingerprint(tls_cert)
+    except Exception:
+        fp = ""
+    fp_arg = f" --fingerprint {fp}" if fp else ""
     if req.role == "thick":
-        cmd = f"sudo marvinos-peer fleet join {join_url} --code {code} --role thick --url https://<joining-host>:8443"
+        cmd = (
+            f"sudo marvinos-peer fleet join {join_url} --code {code} "
+            f"--role thick --url https://<joining-host>:8443{fp_arg}"
+        )
     else:
-        cmd = f"sudo marvinos-peer fleet join {join_url} --code {code} --role thin"
+        cmd = f"sudo marvinos-peer fleet join {join_url} --code {code} --role thin{fp_arg}"
     return {
         "ok": True,
         "code": code,
         "role": req.role,
         "provider": join_url,
         "command": cmd,
+        "cert_sha256": fp,
         "ttl": ttl,
     }
 
@@ -4632,7 +4647,11 @@ def ops_fleet_join(req: FleetJoinOpsRequest) -> dict[str, Any]:
     from marvinos_common.peer_trust import PeerTrustError, tofu_pq_ssl_context
 
     try:
-        tofu_ctx = tofu_pq_ssl_context(provider)
+        tofu_ctx = tofu_pq_ssl_context(
+            provider,
+            expected_sha256=req.fingerprint,
+            require_fingerprint=not bool(req.trust_first_use),
+        )
     except PeerTrustError as exc:
         raise HTTPException(status_code=502, detail=f"Fleet join refused for {provider}: {exc}") from exc
 
@@ -4815,7 +4834,10 @@ def ops_peer_allow(req: PeerAllowRequest) -> dict[str, Any]:
         "ttl": ttl,
         "provider_url": provider_url,
         "cert_sha256": fp,
-        "join_command": f"sudo marvinos-peer join {provider_url} --code {code}",
+        "join_command": (
+            f"sudo marvinos-peer join {provider_url} --code {code}"
+            + (f" --fingerprint {fp}" if fp else "")
+        ),
     }
 
 
@@ -4833,7 +4855,11 @@ def ops_peer_join(req: PeerJoinRequest) -> dict[str, Any]:
     from marvinos_common.peer_trust import PeerTrustError, pin_provider_ca, tofu_pq_ssl_context, trust_env_lines
 
     try:
-        tofu_ctx = tofu_pq_ssl_context(provider)
+        tofu_ctx = tofu_pq_ssl_context(
+            provider,
+            expected_sha256=req.fingerprint,
+            require_fingerprint=not bool(req.trust_first_use),
+        )
     except PeerTrustError as exc:
         raise HTTPException(status_code=502, detail=f"Pairing refused for {provider}: {exc}") from exc
 
