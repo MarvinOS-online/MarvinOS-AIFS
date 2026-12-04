@@ -151,7 +151,7 @@ def ensure_gpus_config() -> dict:
     }
     GPUS_JSON.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     try:
-        GPUS_JSON.chmod(0o666)
+        GPUS_JSON.chmod(0o660)
     except OSError:
         pass
     return payload
@@ -306,7 +306,7 @@ def sync_endpoints(cfg: dict) -> dict:
     }
     ENDPOINTS_JSON.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     try:
-        ENDPOINTS_JSON.chmod(0o666)
+        ENDPOINTS_JSON.chmod(0o660)
     except OSError:
         pass
     return payload

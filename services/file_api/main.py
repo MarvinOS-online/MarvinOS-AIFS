@@ -1660,12 +1660,22 @@ def status() -> dict[str, Any]:
     return payload
 
 
+def _desktop_agent_headers() -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if _LOCAL_API_TOKEN:
+        headers["X-MarvinOS-Token"] = _LOCAL_API_TOKEN
+    return headers
+
+
 @app.get("/system/load")
 def system_load() -> dict[str, Any]:
     """Host CPU / RAM / GPU load via desktop agent (1s UI poll)."""
     try:
         with httpx.Client(timeout=2.0) as client:
-            resp = client.get(f"{settings.desktop_agent_url.rstrip('/')}/load")
+            resp = client.get(
+                f"{settings.desktop_agent_url.rstrip('/')}/load",
+                headers=_desktop_agent_headers(),
+            )
             if resp.status_code == 200:
                 data = resp.json()
                 data["source"] = "desktop_agent"
@@ -3352,6 +3362,7 @@ def _agent_open_host_path(host_path: str) -> dict[str, Any]:
         resp = client.post(
             f"{settings.desktop_agent_url.rstrip('/')}/open",
             json={"path": host_path},
+            headers=_desktop_agent_headers(),
         )
         try:
             body = resp.json()
@@ -5035,7 +5046,7 @@ def ops_save_exclusions(req: ExclusionsUpdateRequest) -> dict[str, Any]:
     ex_file.parent.mkdir(parents=True, exist_ok=True)
     ex_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     try:
-        ex_file.chmod(0o666)
+        ex_file.chmod(0o660)
     except OSError:
         pass
     units: dict[str, str] = {}
@@ -5135,7 +5146,7 @@ def ops_save_ollama_endpoints(req: OllamaEndpointsUpdateRequest) -> dict[str, An
     }
     ep_file.write_text(json.dumps(ep_payload, indent=2) + "\n", encoding="utf-8")
     try:
-        ep_file.chmod(0o666)
+        ep_file.chmod(0o660)
     except OSError:
         pass
 
@@ -5143,7 +5154,7 @@ def ops_save_ollama_endpoints(req: OllamaEndpointsUpdateRequest) -> dict[str, An
         gpu_payload = {"gpus": req.gpus}
         gpu_file.write_text(json.dumps(gpu_payload, indent=2) + "\n", encoding="utf-8")
         try:
-            gpu_file.chmod(0o666)
+            gpu_file.chmod(0o660)
         except OSError:
             pass
 
