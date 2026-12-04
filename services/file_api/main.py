@@ -51,19 +51,18 @@ ollama = OllamaClient(
     priority="interactive",
 )
 
-app = FastAPI(title="MarvinOS File API", version="0.1.0")
+app = FastAPI(title="MarvinOS File API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
+# Loopback-only API: browsers reach it via the PAM-authenticated Web Console proxy,
+# not cross-origin. Do not advertise CORS * (avoids casual browser abuse of the token).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=[],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
 _PUBLIC_PATHS = {
     "/health",
-    "/docs",
-    "/openapi.json",
-    "/redoc",
     "/config/public",
 }
 
