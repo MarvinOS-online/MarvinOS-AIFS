@@ -84,8 +84,15 @@ class Client:
         api_mode: str | None = None,
     ):
         self.token = token or None
-        self._ssl = ssl._create_unverified_context()
+        # Prefer system/peer CA verification for HTTPS. Local stack defaults to http://127.0.0.1.
+        self._ssl = ssl.create_default_context()
         self._ssl.minimum_version = ssl.TLSVersion.TLSv1_3
+        peer_ca = "/etc/marvinos/peer-ca.pem"
+        try:
+            if os.path.isfile(peer_ca):
+                self._ssl.load_verify_locations(cafile=peer_ca)
+        except OSError:
+            pass
         # api_mode is accepted for older desktop.json values; always native.
         _ = api_mode
         self.api_mode = "native"

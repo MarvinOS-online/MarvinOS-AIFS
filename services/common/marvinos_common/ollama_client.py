@@ -1,0 +1,541 @@
+from __future__ import annotations
+
+import json
+import os
+import socket
+import ssl
+import subprocess
+import threading
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+
+# Kept short and product-agnostic so indexing never inherits a brand persona.
+_INDEX_SYSTEM = (
+    "You are a stateless local file analyst. "
+    "You have no memory of previous documents or conversations. "
+    "Never invent product, brand, project, or system names that are not present "
+    "in the current prompt."
+)
+
+MAX_EXTRA_OLLAMA_URLS = 5
+# Linked fleet hosts (peer-links.json) are counted separately from manual servers.
+MAX_FLEET_LINKS = 8
+
+# Per-host SSL contexts for LAN HTTPS: trust the presented leaf (self-signed OK)
+# while still enforcing not-expired via OpenSSL CERT_REQUIRED against that leaf.
+_lan_https_ctx_lock = threading.Lock()
+_lan_https_ctx_by_netloc: dict[str, ssl.SSLContext] = {}
+
+
+def normalize_ollama_url(url: str) -> str:
+    value = (url or "").strip().rstrip("/")
+    if not value:
+        return ""
+    if "://" not in value:
+        value = f"http://{value}"
+    return value.rstrip("/")
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def dedupe_ollama_urls(urls: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in urls:
+        value = normalize_ollama_url(str(raw))
+        if not value:
+            continue
+        key = value.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(value)
+    return out
+
+
+def _fetch_peer_cert_der(url: str, *, timeout: float = 10.0) -> bytes:
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        raise ssl.SSLError(f"invalid https url: {url}")
+    port = int(parsed.port or 443)
+    raw = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    raw.check_hostname = False
+    raw.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        with raw.wrap_socket(sock, server_hostname=host) as ssock:
+            der = ssock.getpeercert(binary_form=True)
+    if not der:
+        raise ssl.SSLError(f"peer at {host}:{port} presented no certificate")
+    return der
+
+
+def _cert_not_after_utc(der: bytes) -> datetime:
+    """Parse leaf notAfter using openssl (always present on MarvinOS hosts)."""
+    try:
+        out = subprocess.check_output(
+            ["openssl", "x509", "-inform", "DER", "-noout", "-enddate"],
+            input=der,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ssl.SSLError(f"unable to parse peer certificate dates: {exc}") from exc
+    line = out.decode("utf-8", "replace").strip()
+    if not line.lower().startswith("notafter="):
+        raise ssl.SSLError(f"unexpected openssl enddate output: {line!r}")
+    raw = line.split("=", 1)[1].strip()
+    # e.g. Nov 18 12:00:00 2027 GMT
+    try:
+        return datetime.strptime(raw, "%b %d %H:%M:%S %Y %Z").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError as exc:
+        raise ssl.SSLError(f"unparseable certificate notAfter={raw!r}") from exc
+
+
+def assert_cert_not_expired(der: bytes, *, now: datetime | None = None) -> None:
+    not_after = _cert_not_after_utc(der)
+    current = now or datetime.now(timezone.utc)
+    if current > not_after:
+        raise ssl.SSLCertVerificationError(
+            f"certificate expired on {not_after.isoformat()}"
+        )
+
+
+def lan_https_ssl_context(
+    url: str, *, refresh: bool = False, enforce_expiry: bool = False
+) -> ssl.SSLContext:
+    """SSL context for remote HTTPS Ollama (self-signed / private CA OK).
+
+    Trusts the server's presented leaf as the only CA. Expiry checks are off by
+    default for LAN workers (``enforce_expiry=False``); callers can opt in.
+    """
+    parsed = urlparse(url)
+    netloc = (parsed.netloc or "").lower()
+    if not netloc or (parsed.scheme or "").lower() != "https":
+        raise ValueError(f"lan_https_ssl_context requires https URL, got {url!r}")
+    cache_key = f"{netloc}|expiry={int(enforce_expiry)}"
+    with _lan_https_ctx_lock:
+        if not refresh and cache_key in _lan_https_ctx_by_netloc:
+            return _lan_https_ctx_by_netloc[cache_key]
+        der = _fetch_peer_cert_der(url)
+        if enforce_expiry:
+            assert_cert_not_expired(der)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.check_hostname = False
+        # CERT_NONE: accept whatever leaf is presented (expired, mismatched, etc.).
+        ctx.verify_mode = ssl.CERT_NONE
+        if enforce_expiry:
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
+        _lan_https_ctx_by_netloc[cache_key] = ctx
+        # Keep legacy netloc key for cache clears.
+        _lan_https_ctx_by_netloc[netloc] = ctx
+        return ctx
+
+
+def clear_lan_https_ssl_cache(url: str | None = None) -> None:
+    with _lan_https_ctx_lock:
+        if url is None:
+            _lan_https_ctx_by_netloc.clear()
+            return
+        netloc = (urlparse(url).netloc or "").lower()
+        for key in list(_lan_https_ctx_by_netloc):
+            if key == netloc or key.startswith(f"{netloc}|"):
+                _lan_https_ctx_by_netloc.pop(key, None)
+
+
+class PeerRateLimited(RuntimeError):
+    """Provider fair-share rejected this request (HTTP 429). Requeue and try later."""
+
+    def __init__(self, message: str, *, retry_after: float = 5.0):
+        super().__init__(message)
+        self.retry_after = max(1.0, float(retry_after))
+
+
+class OllamaClient:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 120.0,
+        *,
+        insecure: bool | None = None,
+        role: str | None = None,
+        priority: str = "batch",
+    ):
+        self.base_url = normalize_ollama_url(base_url) or "http://127.0.0.1:11434"
+        self.timeout = timeout
+        # Default: verify TLS for HTTPS. Callers may opt into insecure=True for
+        # lab/self-signed remotes that are not fleet-pinned.
+        if insecure is None:
+            self.insecure = False
+        else:
+            self.insecure = bool(insecure)
+        self._insecure_explicit = insecure is not None
+        self.role = (role or "").strip().lower() or None
+        self.priority = (priority or "batch").strip().lower() or "batch"
+        self._http_fallback_tried = False
+
+    def _verify(self) -> bool | ssl.SSLContext:
+        if not self.base_url.lower().startswith("https://"):
+            return True
+        if not self.insecure and is_loopback_url(self.base_url):
+            return True
+        if not self._insecure_explicit and "/peer/" in self.base_url:
+            try:
+                from marvinos_common import fleet_roster
+
+                ctx = fleet_roster.peer_ssl_verify(self.base_url)
+                if isinstance(ctx, ssl.SSLContext):
+                    return ctx
+            except Exception:
+                pass
+        if self.insecure:
+            # Fully disable verification — do not pin/expiry-check the leaf.
+            return False
+        return lan_https_ssl_context(self.base_url, enforce_expiry=True)
+
+    def _http(
+        self,
+        timeout: float | None = None,
+        *,
+        refresh_tls: bool = False,
+        role: str | None = None,
+        priority: str | None = None,
+    ) -> httpx.Client:
+        if refresh_tls and self.base_url.lower().startswith("https://"):
+            clear_lan_https_ssl_cache(self.base_url)
+        verify = self._verify()
+        headers: dict[str, str] = {}
+        # Each linked gateway has its own bearer token (peer-links.json); the single
+        # MARVINOS_PEER_TOKEN env remains the fallback for a legacy pairing.
+        from marvinos_common.peer_links import token_for_url
+
+        peer_token = token_for_url(self.base_url)
+        if not peer_token:
+            env_token = os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
+            peer_url = os.environ.get("MARVINOS_PEER_URL", "").strip().rstrip("/")
+            if env_token and (
+                "/peer/ollama" in self.base_url
+                or (peer_url and self.base_url.startswith(peer_url))
+            ):
+                peer_token = env_token
+        if peer_token:
+            headers["Authorization"] = f"Bearer {peer_token}"
+        use_role = (role or self.role or "").strip().lower()
+        use_priority = (priority or self.priority or "batch").strip().lower()
+        if use_role:
+            headers["X-MarvinOS-Role"] = use_role
+        if use_priority:
+            headers["X-MarvinOS-Priority"] = use_priority
+        return httpx.Client(
+            timeout=self.timeout if timeout is None else timeout,
+            verify=verify,
+            headers=headers or None,
+        )
+
+    @staticmethod
+    def _is_wrong_version_number(exc: BaseException) -> bool:
+        text = f"{type(exc).__name__}: {exc}".lower()
+        return "wrong_version_number" in text or "wrong version number" in text
+
+    @staticmethod
+    def _raise_for_status(resp: httpx.Response) -> None:
+        if resp.status_code == 429:
+            retry_raw = resp.headers.get("retry-after") or "5"
+            try:
+                retry_after = float(retry_raw)
+            except ValueError:
+                retry_after = 5.0
+            detail = ""
+            try:
+                body = resp.json()
+                detail = str(body.get("detail") or body)[:300]
+            except Exception:
+                detail = (resp.text or "")[:300]
+            raise PeerRateLimited(
+                detail or "peer fair-share limit reached",
+                retry_after=retry_after,
+            )
+        resp.raise_for_status()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        role: str | None = None,
+        priority: str | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """HTTP call with TLS refresh / HTTP fallback for mislabeled https:// URLs."""
+        timeout = kwargs.pop("timeout", None)
+        try:
+            with self._http(
+                timeout=timeout, role=role, priority=priority
+            ) as client:
+                return getattr(client, method)(f"{self.base_url}{path}", **kwargs)
+        except (ssl.SSLError, httpx.ConnectError, httpx.TransportError) as exc:
+            if not self.base_url.lower().startswith("https://"):
+                raise
+            # Optional plain-HTTP fallback for mislabeled https:// URLs. Disabled by
+            # default — silent downgrade was a MitM risk on remote workers.
+            allow_http_fallback = (
+                self.insecure
+                and os.environ.get("MARVINOS_ALLOW_HTTP_DOWNGRADE", "").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
+            if (
+                allow_http_fallback
+                and self._is_wrong_version_number(exc)
+                and not self._http_fallback_tried
+            ):
+                self._http_fallback_tried = True
+                http_url = "http://" + self.base_url[len("https://") :]
+                self.base_url = http_url
+                clear_lan_https_ssl_cache()
+                with self._http(
+                    timeout=timeout, role=role, priority=priority
+                ) as client:
+                    return getattr(client, method)(f"{self.base_url}{path}", **kwargs)
+            # Cert rotated or first cached leaf mismatch — rebuild trust once.
+            try:
+                with self._http(
+                    timeout=timeout,
+                    refresh_tls=True,
+                    role=role,
+                    priority=priority,
+                ) as client:
+                    return getattr(client, method)(f"{self.base_url}{path}", **kwargs)
+            except Exception:
+                raise exc from None
+
+    def generate(
+        self,
+        model: str,
+        prompt: str,
+        options: dict[str, Any] | None = None,
+        *,
+        system: str | None = None,
+        isolate: bool = False,
+        role: str | None = None,
+        priority: str | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            # Never continue a prior /api/generate context window.
+            "context": [],
+            # Indexing should not pin large models in VRAM and shove chat onto CPU.
+            "keep_alive": "45s" if isolate else "15m",
+        }
+        if isolate:
+            payload["system"] = system or _INDEX_SYSTEM
+        elif system:
+            payload["system"] = system
+        if options:
+            payload["options"] = options
+        resp = self._request(
+            "post",
+            "/api/generate",
+            json=payload,
+            role=role or self.role or "text",
+            priority=priority or self.priority,
+        )
+        self._raise_for_status(resp)
+        data = resp.json()
+        return str(data.get("response", "")).strip()
+
+    def chat_with_images(
+        self,
+        model: str,
+        prompt: str,
+        images: list[str],
+        options: dict[str, Any] | None = None,
+        *,
+        system: str | None = None,
+        isolate: bool = True,
+        think: bool = False,
+        format: str | dict[str, Any] | None = None,
+        role: str | None = None,
+        priority: str | None = None,
+    ) -> str:
+        """Multimodal chat. ``images`` are base64 strings (no data-URI prefix)."""
+        message: dict[str, Any] = {"role": "user", "content": prompt}
+        if images:
+            message["images"] = images
+        # Keep VL resident across description/tags/objects and between images.
+        # Local sticky clients used to be capped at 300s timeout, which forced the
+        # old ">= 600 → 30m else 45s" branch into a 45s unload — so the 1080 sat
+        # on a tiny text model while vision jobs looked "busy".
+        if isolate and self.timeout >= 300:
+            keep_alive = "30m"
+        elif isolate:
+            keep_alive = "5m"
+        else:
+            keep_alive = "15m"
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [message],
+            "stream": False,
+            # Qwen3-VL otherwise often returns empty content with reasoning in "thinking".
+            "think": think,
+            "keep_alive": keep_alive,
+        }
+        if format is not None:
+            payload["format"] = format
+        if isolate:
+            payload["messages"] = [
+                {"role": "system", "content": system or _INDEX_SYSTEM},
+                message,
+            ]
+        elif system:
+            payload["messages"] = [
+                {"role": "system", "content": system},
+                message,
+            ]
+        if options:
+            payload["options"] = options
+        # Honor the client timeout fully (vision often sets 15–30 min for CPU hosts).
+        resp = self._request(
+            "post",
+            "/api/chat",
+            json=payload,
+            timeout=max(float(self.timeout), 180.0),
+            role=role or self.role or "vision",
+            priority=priority or self.priority,
+        )
+        self._raise_for_status(resp)
+        data = resp.json()
+        msg = data.get("message") or {}
+        content = str(msg.get("content", "") or "").strip()
+        if not content:
+            content = str(msg.get("thinking", "") or data.get("response", "")).strip()
+        return content
+
+    def embed(self, model: str, text: str, *, role: str | None = None, priority: str | None = None) -> list[float]:
+        resp = self._request(
+            "post",
+            "/api/embeddings",
+            json={"model": model, "prompt": text, "keep_alive": "2m"},
+            role=role or self.role or "rag",
+            priority=priority or self.priority,
+        )
+        self._raise_for_status(resp)
+        data = resp.json()
+        embedding = data.get("embedding")
+        if not embedding:
+            raise RuntimeError(f"No embedding returned: {json.dumps(data)[:200]}")
+        return list(embedding)
+
+    def healthy(self) -> bool:
+        try:
+            resp = self._request("get", "/api/tags", timeout=5.0)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+
+class StickyOllamaClient:
+    """One worker's preferred Ollama host (no cross-host failover).
+
+    Scheduling is pull-based: a free worker claims the next queue job and hits
+    only its sticky host. On failure the job is requeued so another free worker
+    can service it — we never block this worker waiting for remote timeouts.
+    """
+
+    def __init__(self, preferred: OllamaClient, fallbacks: Sequence[OllamaClient] | None = None):
+        self.preferred = preferred
+        self.base_url = preferred.base_url
+        # Keep peer URLs for introspection / health only — never call them here.
+        others = [c for c in (fallbacks or []) if c.base_url != preferred.base_url]
+        others.sort(key=lambda c: (0 if is_loopback_url(c.base_url) else 1, c.base_url))
+        self._peers = others
+        self._clients = [preferred]
+        self.last_url = preferred.base_url
+
+    @property
+    def urls(self) -> list[str]:
+        return [self.preferred.base_url, *[c.base_url for c in self._peers]]
+
+    def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = getattr(self.preferred, method)(*args, **kwargs)
+            self.last_url = self.preferred.base_url
+            return result
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"{self.preferred.base_url}: {exc}") from exc
+
+    def generate(self, *args: Any, **kwargs: Any) -> str:
+        return self._call("generate", *args, **kwargs)
+
+    def chat_with_images(self, *args: Any, **kwargs: Any) -> str:
+        return self._call("chat_with_images", *args, **kwargs)
+
+    def embed(self, *args: Any, **kwargs: Any) -> list[float]:
+        return self._call("embed", *args, **kwargs)
+
+    def healthy(self) -> bool:
+        return self.preferred.healthy()
+
+
+def sticky_timeout_for_url(url: str, timeout: float) -> float:
+    """Per-URL HTTP timeout for sticky vision/RAG workers.
+
+    Loopback/GPU hosts used to be hard-capped at 300s so a wedged local call
+    failed fast — but local ``qwen3-vl`` on a 1080 regularly exceeds that
+    (observed ~7 min/image), which aborted VL mid-flight and left only a small
+    text model resident. Allow the full configured vision timeout locally too.
+    """
+    timeout = max(30.0, float(timeout))
+    if is_loopback_url(url):
+        return max(120.0, min(timeout, 1800.0))
+    return timeout
+
+
+def make_sticky_ollama_clients(
+    urls: Sequence[str],
+    timeout: float = 120.0,
+    *,
+    role: str | None = None,
+    priority: str = "batch",
+) -> list[StickyOllamaClient]:
+    """One sticky client per URL so each free worker pulls the next job."""
+    normalized = dedupe_ollama_urls(urls)
+    if not normalized:
+        normalized = ["http://127.0.0.1:11434"]
+    base_clients = [
+        OllamaClient(
+            url,
+            timeout=sticky_timeout_for_url(url, timeout),
+            role=role,
+            priority=priority,
+        )
+        for url in normalized
+    ]
+    return [StickyOllamaClient(preferred, base_clients) for preferred in base_clients]
+
+
+def make_ollama_client(
+    urls: Sequence[str],
+    timeout: float = 120.0,
+    *,
+    refresh: Callable[[], Sequence[str]] | None = None,
+) -> OllamaClient | StickyOllamaClient:
+    """Compatibility helper: single URL → plain client; multi → first sticky."""
+    del refresh  # sticky workers re-read settings at process start / restart
+    clients = make_sticky_ollama_clients(urls, timeout=timeout)
+    return clients[0]

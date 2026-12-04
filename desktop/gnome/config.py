@@ -264,11 +264,11 @@ def save_ollama_endpoints(
         "local": local,
         "extra_urls": [item["url"] for item in cleaned],
         "endpoints": cleaned,
-        "insecure": True,
+        "insecure": False,
         "note": (
             "Supplemental Ollama servers. Free workers pull the next job. "
             "Per-endpoint flags: text (FS LLM), rag (embeddings), vision (VL). "
-            "Optional name is a display label in Files. Plain HTTP is OK."
+            "Optional name is a display label in Files. HTTPS is verified by default."
         ),
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

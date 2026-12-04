@@ -378,7 +378,7 @@ fi
 
 systemctl start marvinos.target
 systemctl enable marvinos-web.service marvinos-fleet-sync.service >/dev/null 2>&1 || true
-systemctl restart marvinos-whisper.service marvinos-file-api.service marvinos-web.service marvinos-ranker.service marvinos-context-builder.service marvinos-tts.service marvinos-indexer.service marvinos-rag-indexer.service marvinos-vision-indexer.service marvinos-peer-gateway.service marvinos-fleet-sync.service || true
+systemctl restart marvinos-whisper.service marvinos-file-api.service marvinos-web.service marvinos-ranker.service marvinos-context-builder.service marvinos-tts.service marvinos-indexer.service marvinos-rag-indexer.service marvinos-vision-indexer.service marvinos-desktop-agent.service marvinos-peer-gateway.service marvinos-fleet-sync.service || true
 
 sleep 2
 echo ""
