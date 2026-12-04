@@ -5,14 +5,20 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STACK_ROOT="${MARVINOS_STACK_ROOT:-/opt/marvinos}"
 DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
+# Databases live outside any /home (root:marvinos, 0750); see migrate-db-to-varlib.sh.
+DB_DIR="${MARVINOS_DB_DIR:-/var/lib/marvinos/indexer}"
+# Data must never live in a user's home directory. SRC_DATA is only an explicit one-time
+# migration source (MARVINOS_SRC_DATA=...), moved (not symlinked) into DATA_ROOT.
 SRC_DATA="${MARVINOS_SRC_DATA:-}"
-if [ -z "${SRC_DATA}" ]; then
-  SRC_DATA="/home/john/john's playland/MarvinOS_Data"
-fi
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Run as root: sudo $0" >&2
   exit 1
+fi
+
+if [ "${MARVINOS_LUKS_CHECKED:-0}" != "1" ] && [ -f "${ROOT}/native/bin/check-luks.sh" ]; then
+  bash "${ROOT}/native/bin/check-luks.sh" || true
+  export MARVINOS_LUKS_CHECKED=1
 fi
 
 echo "==> Installing stack to ${STACK_ROOT}"
@@ -30,27 +36,39 @@ if [ "$(realpath -m "${ROOT}")" != "$(realpath -m "${STACK_ROOT}")" ]; then
     "${ROOT}/" "${STACK_ROOT}/"
 fi
 
-# Data: prefer existing lab data dir via bind/symlink if /opt empty
-if [ ! -e "${DATA_ROOT}/indexer" ] && [ -d "${SRC_DATA}/indexer" ]; then
-  echo "==> Linking data ${SRC_DATA} -> ${DATA_ROOT}"
-  # Keep /opt/MarvinOS_Data as the canonical path; bind-mount style via symlink of contents
-  rm -rf "${DATA_ROOT}"
-  ln -s "${SRC_DATA}" "${DATA_ROOT}"
+# Data root must be a real directory outside any home. If an older install left a symlink
+# into a home directory, move the data out of the home directory (rename, no copy).
+if [ -L "${DATA_ROOT}" ]; then
+  _link_target="$(readlink -f "${DATA_ROOT}")"
+  echo "==> ${DATA_ROOT} is a symlink to ${_link_target}; moving data into place"
+  rm -f "${DATA_ROOT}"
+  case "${_link_target}" in
+    /home/*) mv "${_link_target}" "${DATA_ROOT}" ;;
+    *) ln -s "${_link_target}" "${DATA_ROOT}"; echo "    (non-home target kept as-is)" ;;
+  esac
+fi
+if [ ! -e "${DATA_ROOT}/indexer" ] && [ -n "${SRC_DATA}" ] && [ -d "${SRC_DATA}/indexer" ]; then
+  echo "==> Moving data ${SRC_DATA} -> ${DATA_ROOT} (explicit MARVINOS_SRC_DATA migration)"
+  mv "${SRC_DATA}" "${DATA_ROOT}"
 fi
 mkdir -p "${DATA_ROOT}/indexer/"{prompts,config,logs} \
   "${DATA_ROOT}/qdrant/storage" \
   "${DATA_ROOT}/whisper" \
-  "${DATA_ROOT}/ollama/models"
+  "${DATA_ROOT}/ollama/models" \
+  "${DATA_ROOT}/models/vision"
 
 # Copy prompts from stack if missing
 if [ -d "${STACK_ROOT}/prompts" ]; then
   rsync -a "${STACK_ROOT}/prompts/" "${DATA_ROOT}/indexer/prompts/"
 fi
 
-# Ensure Ollama is installed (native systemd unit + ollama system user)
-if ! command -v ollama >/dev/null 2>&1 || ! id ollama >/dev/null 2>&1; then
-  echo "==> Installing Ollama"
-  curl -fsSL https://ollama.com/install.sh | sh
+# Ensure Ollama is installed (full mode only)
+INSTALL_MODE="${MARVINOS_MODE:-full}"
+if [ "${INSTALL_MODE}" = "full" ]; then
+  if ! command -v ollama >/dev/null 2>&1 || ! id ollama >/dev/null 2>&1; then
+    echo "==> Installing Ollama"
+    curl -fsSL https://ollama.com/install.sh | sh
+  fi
 fi
 
 # System user for unprivileged services
@@ -59,10 +77,23 @@ if ! id marvinos >/dev/null 2>&1; then
 fi
 usermod -aG ollama marvinos 2>/dev/null || true
 chown -R marvinos:marvinos "${DATA_ROOT}/qdrant" "${DATA_ROOT}/whisper" 2>/dev/null || true
-# Indexer DB may be root-owned during reindex
+# Config/logs/prompts stay in the data root (desktop apps write the config as the user).
 mkdir -p "${DATA_ROOT}/indexer"
 chown -R root:marvinos "${DATA_ROOT}/indexer"
 chmod 775 "${DATA_ROOT}/indexer" || true
+# Config is private to root/marvinos; the desktop user who installed MarvinOS gets an ACL
+# (no group membership, so they still cannot read the databases under /var/lib).
+mkdir -p "${DATA_ROOT}/indexer/config" "${DATA_ROOT}/indexer/logs"
+chown root:marvinos "${DATA_ROOT}/indexer/config"
+find "${DATA_ROOT}/indexer/config" -type d -exec chmod 2770 {} +
+find "${DATA_ROOT}/indexer/config" -type f -exec chmod 0660 {} +
+if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && command -v setfacl >/dev/null 2>&1; then
+  setfacl -R -m "u:${SUDO_USER}:rwX" "${DATA_ROOT}/indexer/config"
+  setfacl -R -d -m "u:${SUDO_USER}:rwX" "${DATA_ROOT}/indexer/config"
+  setfacl -R -m "u:${SUDO_USER}:rX" "${DATA_ROOT}/indexer/logs"
+fi
+# Databases: root:marvinos 0750 under /var/lib (never inside a user's home).
+install -d -o root -g marvinos -m 0750 "${DB_DIR}"
 
 # Qdrant API key: reuse existing if present (never rotate on re-setup)
 QKEY=""
@@ -100,25 +131,54 @@ fi
 sed \
   -e "s|__STACK_ROOT__|${STACK_ROOT}|g" \
   -e "s|__DATA_ROOT__|${DATA_ROOT}|g" \
+  -e "s|__DB_DIR__|${DB_DIR}|g" \
   -e "s|__QDRANT_API_KEY__|${QKEY}|g" \
   -e "s|^MARVINOS_WHISPER_DEVICE=.*|MARVINOS_WHISPER_DEVICE=${WHISPER_DEVICE}|" \
   "${STACK_ROOT}/native/env/system.env.template" > /etc/marvinos/system.env
 chown root:marvinos /etc/marvinos/system.env
 chmod 640 /etc/marvinos/system.env
 
+# Host-local API token: required by file_api for every non-public loopback call.
+# Desktop apps read the copy under indexer/config (ACL'd to the installing user).
+LOCAL_API_TOKEN=""
+if [ -f /etc/marvinos/local-api.token ]; then
+  LOCAL_API_TOKEN="$(tr -d ' \t\r\n' </etc/marvinos/local-api.token || true)"
+fi
+if [ -z "${LOCAL_API_TOKEN}" ]; then
+  LOCAL_API_TOKEN="$(openssl rand -base64 32 | tr -d '=+/' | head -c 43)"
+fi
+umask 077
+printf '%s\n' "${LOCAL_API_TOKEN}" >/etc/marvinos/local-api.token
+chown root:marvinos /etc/marvinos/local-api.token
+chmod 640 /etc/marvinos/local-api.token
+printf '%s\n' "${LOCAL_API_TOKEN}" >"${DATA_ROOT}/indexer/config/local-api.token"
+chown root:marvinos "${DATA_ROOT}/indexer/config/local-api.token"
+chmod 640 "${DATA_ROOT}/indexer/config/local-api.token"
+if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && command -v setfacl >/dev/null 2>&1; then
+  setfacl -m "u:${SUDO_USER}:r" /etc/marvinos/local-api.token || true
+  setfacl -m "u:${SUDO_USER}:r" "${DATA_ROOT}/indexer/config/local-api.token" || true
+fi
+# Keep runtime env in sync for services that prefer the env var.
+if grep -q '^MARVINOS_LOCAL_API_TOKEN=' /etc/marvinos/system.env; then
+  sed -i "s|^MARVINOS_LOCAL_API_TOKEN=.*|MARVINOS_LOCAL_API_TOKEN=${LOCAL_API_TOKEN}|" /etc/marvinos/system.env
+else
+  echo "MARVINOS_LOCAL_API_TOKEN=${LOCAL_API_TOKEN}" >>/etc/marvinos/system.env
+fi
+
 # Also refresh native.env used by run-*.sh (quoted paths)
 cat > "${STACK_ROOT}/native/env/native.env" <<EOF
-INDEXER_DATA_DIR="${DATA_ROOT}/indexer"
+INDEXER_DATA_DIR="${DB_DIR}"
 PROMPTS_DIR="${DATA_ROOT}/indexer/prompts"
 INDEXER_CONFIG_DIR="${DATA_ROOT}/indexer/config"
 INDEXER_LOGS_DIR="${DATA_ROOT}/indexer/logs"
-FSI_DB_PATH="${DATA_ROOT}/indexer/fsi.db"
+FSI_DB_PATH="${DB_DIR}/fsi.db"
 HOST_HOME=/home
 HOST_HOME_MOUNT=/home
 SCAN_ROOTS=/home
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 QDRANT_URI=http://127.0.0.1:6333
 QDRANT_API_KEY=${QKEY}
+MARVINOS_LOCAL_API_TOKEN=${LOCAL_API_TOKEN}
 RANKER_URL=http://127.0.0.1:8091
 CONTEXT_BUILDER_URL=http://127.0.0.1:8092
 DESKTOP_AGENT_URL=http://127.0.0.1:8765
@@ -128,7 +188,14 @@ MARVINOS_ENFORCE_USER_ACCESS=true
 MARVINOS_PIPER_MODEL="${DATA_ROOT}/openedai-speech/en_US-libritts_r-medium.onnx"
 MARVINOS_WHISPER_MODEL=small
 MARVINOS_WHISPER_MODEL_PATH="${DATA_ROOT}/whisper/models--Systran--faster-whisper-small"
+MARVINOS_VISION_MODEL_DIR="${DATA_ROOT}/models/vision"
 EOF
+
+# Move any databases still sitting in the data root (e.g. under /home) to ${DB_DIR}.
+# Existing installs upgrade in place; the installer restarts the services afterwards.
+MARVINOS_DB_DIR="${DB_DIR}" MARVINOS_DATA_ROOT="${DATA_ROOT}" MARVINOS_STACK_ROOT="${STACK_ROOT}" \
+  MARVINOS_DB_MIGRATE_RESTART=0 \
+  bash "${STACK_ROOT}/native/bin/migrate-db-to-varlib.sh"
 
 # Point run scripts at /etc env first
 for s in run-tts.sh run-file-api.sh run-ranker.sh run-context-builder.sh; do
@@ -143,12 +210,22 @@ bash "${STACK_ROOT}/native/bin/bootstrap-venv.sh"
 "${STACK_ROOT}/native/.venv/bin/pip" install -q -r "${STACK_ROOT}/services/indexer/requirements.txt"
 "${STACK_ROOT}/native/.venv/bin/pip" install -q -r "${STACK_ROOT}/services/rag_indexer/requirements.txt"
 "${STACK_ROOT}/native/.venv/bin/pip" install -q -r "${STACK_ROOT}/services/vision_indexer/requirements.txt"
-"${STACK_ROOT}/native/.venv/bin/pip" install -q "faster-whisper>=1.0.0"
+if [ "${INSTALL_MODE}" = "full" ]; then
+  "${STACK_ROOT}/native/.venv/bin/pip" install -q "faster-whisper>=1.0.0"
+  if [ "${WHISPER_DEVICE}" = "cuda" ]; then
+    # ctranslate2 4.x is built for CUDA 12 + cuDNN 9. Ship those runtime libraries in the
+    # venv so Whisper does not depend on a system CUDA toolkit. The cu12 builds are also
+    # the right choice for Maxwell/Pascal/Volta: CUDA 13 libraries dropped those GPUs.
+    echo "==> Installing CUDA 12 runtime libraries for Whisper (cuBLAS + cuDNN 9)"
+    "${STACK_ROOT}/native/.venv/bin/pip" install -q nvidia-cublas-cu12 nvidia-cudnn-cu12 \
+      || echo "WARNING: could not install CUDA 12 runtime wheels; Whisper will fall back to CPU" >&2
+  fi
+fi
 chmod -R a+rX "${STACK_ROOT}/native/.venv"
 
-# Download qdrant binary if missing
+# Download qdrant binary if missing (full mode only)
 QBIN="${STACK_ROOT}/native/bin/qdrant"
-if [ ! -x "${QBIN}" ]; then
+if [ "${INSTALL_MODE}" = "full" ] && [ ! -x "${QBIN}" ]; then
   echo "==> Downloading Qdrant"
   tmp="$(mktemp -d)"
   ver="v1.13.4"
@@ -161,13 +238,124 @@ if [ ! -x "${QBIN}" ]; then
   rm -rf "${tmp}"
 fi
 
+# Resolve advertise host: use reverse-DNS / FQDN / search-domain FQDN only if it resolves
+# to this host's IP; else use the IP.
+_host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+if [ -z "${_host_ip}" ]; then
+  _host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+fi
+_hn="$(hostname -s 2>/dev/null || echo localhost)"
+_fqdn="$(hostname -f 2>/dev/null || echo "${_hn}")"
+_domain_fqdns=()
+if [ -n "${_host_ip}" ] && [ -r /etc/resolv.conf ]; then
+  while read -r _dom; do
+    [ -n "${_dom}" ] || continue
+    _cand="${_hn}.${_dom%.}"
+    if getent hosts "${_cand}" 2>/dev/null | awk '{print $1}' | grep -qx "${_host_ip}"; then
+      _domain_fqdns+=("${_cand}")
+    fi
+  done < <(awk '/^(domain|search)[[:space:]]/{for(i=2;i<=NF;i++) print $i}' /etc/resolv.conf 2>/dev/null || true)
+fi
+
+_adv_host="${_host_ip:-${_fqdn}}"
+if [ -n "${_host_ip}" ]; then
+  _ptr="$(getent hosts "${_host_ip}" 2>/dev/null | awk '{print $2; exit}' || true)"
+  if [[ "${_ptr}" == *.* ]] && getent hosts "${_ptr}" 2>/dev/null | awk '{print $1}' | grep -qx "${_host_ip}"; then
+    _adv_host="${_ptr}"
+  elif [[ "${_fqdn}" == *.* ]] && getent hosts "${_fqdn}" 2>/dev/null | awk '{print $1}' | grep -qx "${_host_ip}"; then
+    _adv_host="${_fqdn}"
+  elif [ "${#_domain_fqdns[@]}" -gt 0 ]; then
+    _adv_host="${_domain_fqdns[0]}"
+  else
+    _adv_host="${_host_ip}"
+  fi
+fi
+
+_san="DNS:${_fqdn},DNS:${_hn},DNS:localhost,IP:127.0.0.1"
+for _cand in "${_domain_fqdns[@]:-}"; do
+  [ -n "${_cand}" ] || continue
+  case ",${_san}," in
+    *",DNS:${_cand},"*) ;;
+    *) _san="${_san},DNS:${_cand}" ;;
+  esac
+done
+if [ -n "${_host_ip}" ]; then
+  _san="${_san},IP:${_host_ip}"
+fi
+if [ -n "${_adv_host}" ] && [ "${_adv_host}" != "${_host_ip}" ]; then
+  case ",${_san}," in
+    *",DNS:${_adv_host},"*) ;;
+    *) _san="DNS:${_adv_host},${_san}" ;;
+  esac
+fi
+if [ -n "${MARVINOS_TLS_EXTRA_SANS:-}" ]; then
+  _san="${_san},${MARVINOS_TLS_EXTRA_SANS}"
+fi
+
+# Post-quantum TLS certificates (NIST FIPS 204 ML-DSA-87 + TLS 1.3 ML-KEM key exchange).
+PQ_TLS_ALG="${MARVINOS_PQ_TLS_ALG:-mldsa87}"
+_cert_needs_regen() {
+  local cert="$1" key="$2"
+  [ -f "${cert}" ] && [ -f "${key}" ] || return 0
+  # Reject/replace any classical (RSA, ECDSA, Ed25519) certificate.
+  if ! openssl x509 -in "${cert}" -noout -text 2>/dev/null | grep -qE "Public Key Algorithm: (ML-DSA|SLH-DSA)"; then
+    return 0
+  fi
+  if [ -n "${_host_ip}" ] && ! openssl x509 -in "${cert}" -noout -text 2>/dev/null | grep -q "IP Address:${_host_ip}"; then
+    return 0
+  fi
+  if [ -n "${_adv_host}" ] && [ "${_adv_host}" != "${_host_ip}" ]; then
+    if ! openssl x509 -in "${cert}" -noout -text 2>/dev/null | grep -q "DNS:${_adv_host}"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Generate self-signed post-quantum TLS cert for Web Console (both full and thin modes)
+mkdir -p /etc/marvinos/web-tls
+if _cert_needs_regen /etc/marvinos/web-tls/cert.pem /etc/marvinos/web-tls/key.pem; then
+  echo "==> Generating post-quantum Web Console TLS certificate (${PQ_TLS_ALG}, CN=${_adv_host})"
+  rm -f /etc/marvinos/web-tls/cert.pem /etc/marvinos/web-tls/key.pem
+  openssl req -x509 -newkey "${PQ_TLS_ALG}" -nodes -days 3650 \
+    -keyout /etc/marvinos/web-tls/key.pem \
+    -out /etc/marvinos/web-tls/cert.pem \
+    -subj "/CN=${_adv_host}" \
+    -addext "subjectAltName=${_san}" \
+    >/dev/null 2>&1 || true
+  chmod 600 /etc/marvinos/web-tls/key.pem
+  chmod 644 /etc/marvinos/web-tls/cert.pem
+fi
+
+# Generate self-signed post-quantum TLS cert for Peer Gateway (full/provider mode)
+if [ "${INSTALL_MODE}" = "full" ]; then
+  mkdir -p /etc/marvinos/peer-tls
+  if _cert_needs_regen /etc/marvinos/peer-tls/cert.pem /etc/marvinos/peer-tls/key.pem; then
+    echo "==> Generating post-quantum Peer Gateway TLS certificate (${PQ_TLS_ALG}, CN=${_adv_host})"
+    rm -f /etc/marvinos/peer-tls/cert.pem /etc/marvinos/peer-tls/key.pem
+    openssl req -x509 -newkey "${PQ_TLS_ALG}" -nodes -days 3650 \
+      -keyout /etc/marvinos/peer-tls/key.pem \
+      -out /etc/marvinos/peer-tls/cert.pem \
+      -subj "/CN=${_adv_host}" \
+      -addext "subjectAltName=${_san}" \
+      >/dev/null 2>&1 || true
+    chmod 600 /etc/marvinos/peer-tls/key.pem
+    chmod 644 /etc/marvinos/peer-tls/cert.pem
+  fi
+fi
+
 # Runtime dirs outside /home (service users cannot traverse private homes)
 mkdir -p /var/lib/marvinos/qdrant/storage /var/lib/marvinos/ollama/models
-chown -R marvinos:marvinos /var/lib/marvinos
+# Per-service ownership. The indexer databases keep root:marvinos 0750 (never chown them
+# to the service user: the whole index must stay closed to every other account).
+chown marvinos:marvinos /var/lib/marvinos
+chown -R marvinos:marvinos /var/lib/marvinos/qdrant
 if [ -d "${DATA_ROOT}/ollama/models" ] && [ ! -d /var/lib/marvinos/ollama/models/blobs ]; then
   rsync -a "${DATA_ROOT}/ollama/models/" /var/lib/marvinos/ollama/models/ || true
 fi
-chown -R ollama:ollama /var/lib/marvinos/ollama
+if id -u ollama >/dev/null 2>&1; then
+  chown -R ollama:ollama /var/lib/marvinos/ollama
+fi
 
 # Qdrant config
 cat > /etc/marvinos/qdrant.yaml <<EOF
@@ -195,12 +383,23 @@ Environment=HOME=/usr/share/ollama
 Environment=OLLAMA_KEEP_ALIVE=15m
 EOF
 
+# Raise inotify watch limits so recursive /home watching doesn't hit ENOSPC.
+mkdir -p /etc/sysctl.d
+cat > /etc/sysctl.d/99-marvinos-inotify.conf <<EOF
+fs.inotify.max_user_watches = 1048576
+fs.inotify.max_user_instances = 1024
+EOF
+sysctl -p /etc/sysctl.d/99-marvinos-inotify.conf >/dev/null 2>&1 || true
+
 # Install units (includes marvinos-ollama-gpu@.service template)
-cp -a "${STACK_ROOT}/native/systemd/"*.service "${STACK_ROOT}/native/systemd/"*.target /etc/systemd/system/
+# --remove-destination replaces any thin-mode mask symlink (-> /dev/null) instead of writing through it.
+cp -a --remove-destination "${STACK_ROOT}/native/systemd/"*.service "${STACK_ROOT}/native/systemd/"*.target /etc/systemd/system/
 if [ "$(realpath -m "${STACK_ROOT}")" != "/opt/marvinos" ]; then
   install -m 0755 "${STACK_ROOT}/native/bin/apply-ollama-gpus.sh" /opt/marvinos/native/bin/apply-ollama-gpus.sh
+  install -m 0755 "${STACK_ROOT}/native/bin/bench-rag-parallel.py" /opt/marvinos/native/bin/bench-rag-parallel.py
 else
   chmod 0755 "${STACK_ROOT}/native/bin/apply-ollama-gpus.sh"
+  chmod 0755 "${STACK_ROOT}/native/bin/bench-rag-parallel.py"
 fi
 # Fix ExecStart paths already use /opt/marvinos — ensure STACK_ROOT is /opt/marvinos
 if [ "${STACK_ROOT}" != "/opt/marvinos" ]; then
@@ -208,12 +407,14 @@ if [ "${STACK_ROOT}" != "/opt/marvinos" ]; then
 fi
 
 systemctl daemon-reload
-systemctl enable ollama.service marvinos.target
-# Multi-GPU: pin CUDA devices + start extra Ollama workers when ≥2 cards are present.
-if command -v nvidia-smi >/dev/null 2>&1 && [ "$(nvidia-smi -L 2>/dev/null | wc -l)" -ge 1 ]; then
-  echo "==> Applying local Ollama GPU workers"
-  INDEXER_CONFIG_DIR="${DATA_ROOT}/indexer/config" \
-    bash "${STACK_ROOT}/native/bin/apply-ollama-gpus.sh" || true
+if [ "${INSTALL_MODE}" = "full" ]; then
+  systemctl enable ollama.service marvinos.target marvinos-peer-gateway.service
+  # Multi-GPU: pin CUDA devices + start extra Ollama workers when ≥2 cards are present.
+  if command -v nvidia-smi >/dev/null 2>&1 && [ "$(nvidia-smi -L 2>/dev/null | wc -l)" -ge 1 ]; then
+    echo "==> Applying local Ollama GPU workers"
+    INDEXER_CONFIG_DIR="${DATA_ROOT}/indexer/config" \
+      bash "${STACK_ROOT}/native/bin/apply-ollama-gpus.sh" || true
+  fi
 fi
 echo "==> install-systemd complete"
 echo "    system.env: /etc/marvinos/system.env"
