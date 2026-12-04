@@ -330,9 +330,16 @@ HISTORY_DIR="${OUT_DIR}/history"
 mkdir -p "${HISTORY_DIR}"
 shopt -s nullglob
 for old in "${OUT_DIR}/${PKG_NAME}_"*_"${ARCH}.deb"; do
-  [ "$(basename "${old}")" = "$(basename "${DEB_PATH}")" ] && continue
-  mv -f "${old}" "${HISTORY_DIR}/"
-  echo "Archived previous build -> ${HISTORY_DIR}/$(basename "${old}")" >&2
+  base="$(basename "${old}")"
+  if [ "${base}" = "$(basename "${DEB_PATH}")" ]; then
+    # Same version rebuilt in the same minute: keep the previous bytes under a unique name.
+    archived="${HISTORY_DIR}/${PKG_NAME}_${VERSION}.prev-$(date +%H%M%S)_${ARCH}.deb"
+    mv -f "${old}" "${archived}"
+    echo "Archived same-version previous build -> ${archived}" >&2
+  else
+    mv -f "${old}" "${HISTORY_DIR}/"
+    echo "Archived previous build -> ${HISTORY_DIR}/${base}" >&2
+  fi
 done
 shopt -u nullglob
 dpkg-deb --root-owner-group --build "${STAGE}" "${DEB_PATH}" >/dev/null
