@@ -325,8 +325,18 @@ EOF
 chmod 0755 "${DEBIAN_DIR}/postinst" "${DEBIAN_DIR}/postrm"
 
 DEB_PATH="${OUT_DIR}/${PKG_NAME}_${VERSION}_${ARCH}.deb"
-rm -f "${OUT_DIR}/${PKG_NAME}_"*_"${ARCH}.deb"
+# Keep prior packages for rollback installs (do not delete timestamped builds).
+HISTORY_DIR="${OUT_DIR}/history"
+mkdir -p "${HISTORY_DIR}"
+shopt -s nullglob
+for old in "${OUT_DIR}/${PKG_NAME}_"*_"${ARCH}.deb"; do
+  [ "$(basename "${old}")" = "$(basename "${DEB_PATH}")" ] && continue
+  mv -f "${old}" "${HISTORY_DIR}/"
+  echo "Archived previous build -> ${HISTORY_DIR}/$(basename "${old}")" >&2
+done
+shopt -u nullglob
 dpkg-deb --root-owner-group --build "${STAGE}" "${DEB_PATH}" >/dev/null
 dpkg-deb -I "${DEB_PATH}"
 echo "${DEB_PATH}"
 echo "Install / upgrade (resolves dependencies):  sudo apt install \"${DEB_PATH}\"" >&2
+echo "Prior builds (if any): ${HISTORY_DIR}/" >&2
