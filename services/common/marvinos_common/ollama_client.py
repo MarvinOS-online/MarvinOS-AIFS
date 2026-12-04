@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -30,6 +31,7 @@ MAX_FLEET_LINKS = 8
 # while still enforcing not-expired via OpenSSL CERT_REQUIRED against that leaf.
 _lan_https_ctx_lock = threading.Lock()
 _lan_https_ctx_by_netloc: dict[str, ssl.SSLContext] = {}
+_lan_https_der_by_netloc: dict[str, bytes] = {}
 
 
 def normalize_ollama_url(url: str) -> str:
@@ -130,7 +132,17 @@ def lan_https_ssl_context(
     with _lan_https_ctx_lock:
         if not refresh and cache_key in _lan_https_ctx_by_netloc:
             return _lan_https_ctx_by_netloc[cache_key]
+        prior_der = _lan_https_der_by_netloc.get(netloc)
         der = _fetch_peer_cert_der(url)
+        if prior_der is not None and der != prior_der:
+            # refresh_tls after a handshake error must not TOFU a replacement leaf
+            # (classic MitM: RST → new cert → re-pin). Require the same DER.
+            raise ssl.SSLCertVerificationError(
+                f"LAN HTTPS certificate changed for {netloc}: "
+                f"pinned {hashlib.sha256(prior_der).hexdigest()[:16]}…, "
+                f"got {hashlib.sha256(der).hexdigest()[:16]}… "
+                "(clear the pin only by restarting the service / clearing the TLS cache)"
+            )
         if enforce_expiry:
             assert_cert_not_expired(der)
         # Always pin the leaf we just observed. CERT_NONE here previously accepted
@@ -144,6 +156,7 @@ def lan_https_ssl_context(
         _lan_https_ctx_by_netloc[cache_key] = ctx
         # Keep legacy netloc key for cache clears.
         _lan_https_ctx_by_netloc[netloc] = ctx
+        _lan_https_der_by_netloc[netloc] = der
         return ctx
 
 
@@ -151,11 +164,13 @@ def clear_lan_https_ssl_cache(url: str | None = None) -> None:
     with _lan_https_ctx_lock:
         if url is None:
             _lan_https_ctx_by_netloc.clear()
+            _lan_https_der_by_netloc.clear()
             return
         netloc = (urlparse(url).netloc or "").lower()
         for key in list(_lan_https_ctx_by_netloc):
             if key == netloc or key.startswith(f"{netloc}|"):
                 _lan_https_ctx_by_netloc.pop(key, None)
+        _lan_https_der_by_netloc.pop(netloc, None)
 
 
 class PeerRateLimited(RuntimeError):
@@ -189,7 +204,7 @@ class OllamaClient:
         self.priority = (priority or "batch").strip().lower() or "batch"
         self._http_fallback_tried = False
 
-    def _verify(self) -> bool | ssl.SSLContext:
+    def _verify(self, *, refresh_tls: bool = False) -> bool | ssl.SSLContext:
         if not self.base_url.lower().startswith("https://"):
             return True
         if not self.insecure and is_loopback_url(self.base_url):
@@ -206,7 +221,9 @@ class OllamaClient:
         if self.insecure:
             # Fully disable verification — do not pin/expiry-check the leaf.
             return False
-        return lan_https_ssl_context(self.base_url, enforce_expiry=True)
+        return lan_https_ssl_context(
+            self.base_url, enforce_expiry=True, refresh=refresh_tls
+        )
 
     def _http(
         self,
@@ -217,8 +234,15 @@ class OllamaClient:
         priority: str | None = None,
     ) -> httpx.Client:
         if refresh_tls and self.base_url.lower().startswith("https://"):
-            clear_lan_https_ssl_cache(self.base_url)
-        verify = self._verify()
+            # Drop only the SSLContext objects so lan_https_ssl_context(refresh=True)
+            # re-fetches — but keep the pinned DER so a MitM cannot replace the leaf.
+            parsed = urlparse(self.base_url)
+            netloc = (parsed.netloc or "").lower()
+            with _lan_https_ctx_lock:
+                for key in list(_lan_https_ctx_by_netloc):
+                    if key == netloc or key.startswith(f"{netloc}|"):
+                        _lan_https_ctx_by_netloc.pop(key, None)
+        verify = self._verify(refresh_tls=refresh_tls)
         headers: dict[str, str] = {}
         # Each linked gateway has its own bearer token (peer-links.json); the single
         # MARVINOS_PEER_TOKEN env remains the fallback for a legacy pairing.

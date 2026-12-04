@@ -835,7 +835,9 @@ def get_fleet_roster(request: Request) -> dict[str, Any]:
 async def push_fleet_roster(request: Request) -> dict[str, Any]:
     if not _is_loopback_client(request):
         peer = _authenticate_peer(request)
-        if peer.get("fleet_auth") and str(peer.get("role") or "") != "thick":
+        # Same gate as fleet_revoke: only fleet-authenticated thick peers (not legacy
+        # pairwise peers that lack fleet_auth).
+        if not (peer.get("fleet_auth") and str(peer.get("role") or "") == "thick"):
             raise HTTPException(status_code=403, detail="Only thick nodes may push rosters")
     try:
         body = await request.json()
@@ -1056,9 +1058,16 @@ def _lookup_local_rag_vectors(conn: Any, digest: str) -> dict[str, Any] | None:
 
 
 @app.post("/peer/pair")
-def pair_peer(req: PairRequest) -> dict[str, Any]:
+def pair_peer(req: PairRequest, request: Request) -> dict[str, Any]:
+    client_key = _join_client_key(request)
+    if _join_rate_limited(client_key):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed pairing attempts; try again later",
+        )
     code = (req.code or "").strip().upper()
     if not code:
+        _record_join_failure(client_key)
         raise HTTPException(status_code=400, detail="Pairing code required")
     now_ts = time.time()
     with _LOCK:
@@ -1070,6 +1079,7 @@ def pair_peer(req: PairRequest) -> dict[str, Any]:
         entry = codes.pop(code, None)
         if not entry:
             _save_state(state)
+            _record_join_failure(client_key)
             raise HTTPException(status_code=403, detail="Invalid or expired pairing code")
 
         peer_id = str(entry.get("peer_id") or secrets.token_hex(6))
