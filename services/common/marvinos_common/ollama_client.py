@@ -118,8 +118,9 @@ def lan_https_ssl_context(
 ) -> ssl.SSLContext:
     """SSL context for remote HTTPS Ollama (self-signed / private CA OK).
 
-    Trusts the server's presented leaf as the only CA. Expiry checks are off by
-    default for LAN workers (``enforce_expiry=False``); callers can opt in.
+    First contact is TOFU (fetch leaf with verification off), then pin that leaf
+    with ``CERT_REQUIRED`` for all subsequent TLS handshakes to the same netloc.
+    Expiry checks are off by default (``enforce_expiry=False``); callers can opt in.
     """
     parsed = urlparse(url)
     netloc = (parsed.netloc or "").lower()
@@ -132,14 +133,14 @@ def lan_https_ssl_context(
         der = _fetch_peer_cert_der(url)
         if enforce_expiry:
             assert_cert_not_expired(der)
+        # Always pin the leaf we just observed. CERT_NONE here previously accepted
+        # any later cert (MitM after TOFU). Hostname checks stay off for IP SANs /
+        # self-signed LAN workers; authenticity is the pinned leaf only.
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.check_hostname = False
-        # CERT_NONE: accept whatever leaf is presented (expired, mismatched, etc.).
-        ctx.verify_mode = ssl.CERT_NONE
-        if enforce_expiry:
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
         _lan_https_ctx_by_netloc[cache_key] = ctx
         # Keep legacy netloc key for cache clears.
         _lan_https_ctx_by_netloc[netloc] = ctx
