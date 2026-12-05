@@ -748,10 +748,18 @@ def _record_join_failure(client_key: str) -> None:
 @app.post("/peer/fleet/join")
 def fleet_join(req: FleetJoinRequest, request: Request) -> dict[str, Any]:
     """Admit a thick or thin host into the Fleet Group using a one-time invite code."""
-    if not fleet_roster.is_fleet_member() or not fleet_roster.has_ca_key():
+    if not fleet_roster.is_fleet_member():
         raise HTTPException(
             status_code=400,
             detail="This host has not initialized a Fleet Group (run 'sudo marvinos-peer fleet init' first)",
+        )
+    if not fleet_roster.has_root_key():
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Cluster root key is sealed on this host; unlock it for enrollment "
+                "(sudo marvinos-peer fleet root unlock --key <backup>)"
+            ),
         )
     client_key = _join_client_key(request)
     if _join_rate_limited(client_key):
@@ -803,7 +811,6 @@ def fleet_join(req: FleetJoinRequest, request: Request) -> dict[str, Any]:
 
     _broadcast_roster(signed_roster)
     ca_pub = fleet_roster.ca_pub_file().read_text(encoding="utf-8")
-    ca_key = fleet_roster.ca_key_file().read_text(encoding="utf-8") if role == "thick" else ""
     fleet_id = str((signed_roster.get("payload") or {}).get("fleet_id") or "")
     return {
         "fleet_id": fleet_id,
@@ -813,7 +820,8 @@ def fleet_join(req: FleetJoinRequest, request: Request) -> dict[str, Any]:
         "collection": collection,
         "token": token,
         "ca_pub": ca_pub,
-        "ca_key": ca_key,
+        # Offline cluster root: never distribute the private key to joiners.
+        "ca_key": "",
         "roster": signed_roster,
         "provider_hostname": socket.gethostname(),
         "cert_sha256": _cert_fingerprint(),
@@ -855,8 +863,14 @@ def fleet_revoke(req: FleetRevokeRequest, request: Request) -> dict[str, Any]:
         peer = _authenticate_peer(request)
         if not (peer.get("fleet_auth") and str(peer.get("role") or "") == "thick"):
             raise HTTPException(status_code=403, detail="Only thick nodes may revoke members")
-    if not fleet_roster.has_ca_key():
-        raise HTTPException(status_code=400, detail="This node does not hold the Fleet CA key")
+    if not fleet_roster.has_root_key():
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Cluster root key is sealed; unlock to revoke "
+                "(sudo marvinos-peer fleet root unlock --key <backup>)"
+            ),
+        )
     signed, count = fleet_roster.revoke_member(req.target)
     if not count or not signed:
         raise HTTPException(status_code=404, detail=f"No active member matching '{req.target}'")

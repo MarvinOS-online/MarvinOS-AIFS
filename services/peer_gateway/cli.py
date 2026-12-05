@@ -423,6 +423,11 @@ def cmd_fleet_init(args: argparse.Namespace) -> int:
     print(f"  URL:        {node['url']}")
     print(f"  Collection: {node['collection']}")
     print("")
+    print("IMPORTANT: back up then seal the cluster root key (do not leave ca.key on this host):")
+    print("  sudo marvinos-peer fleet root export --to /root/marvinos-fleet-root.key")
+    print("  sudo marvinos-peer fleet root seal")
+    print("Unlock the backup only when inviting or revoking members.")
+    print("")
     print("Next: invite other thick or thin hosts with:")
     print(f"  sudo marvinos-peer fleet invite --name <host> --role thick|thin --host {host}")
     return 0
@@ -432,9 +437,16 @@ def cmd_fleet_invite(args: argparse.Namespace) -> int:
     if os.geteuid() != 0:
         print("Run as root: sudo marvinos-peer fleet invite ...", file=sys.stderr)
         return 1
-    if not fleet_roster.is_fleet_member() or not fleet_roster.has_ca_key():
+    if not fleet_roster.is_fleet_member():
         print(
-            "This host is not a thick Fleet Group member. Run 'sudo marvinos-peer fleet init' first.",
+            "This host is not a Fleet Group member. Run 'sudo marvinos-peer fleet init' first.",
+            file=sys.stderr,
+        )
+        return 1
+    if not fleet_roster.has_root_key():
+        print(
+            "Cluster root key is sealed. Unlock before inviting:\n"
+            "  sudo marvinos-peer fleet root unlock --key /path/to/marvinos-fleet-root.key",
             file=sys.stderr,
         )
         return 1
@@ -625,8 +637,12 @@ def cmd_fleet_status(_args: argparse.Namespace) -> int:
     payload = roster.get("payload") or {}
     print(f"Fleet ID:       {node.get('fleet_id')}")
     print(f"This node:      {node.get('name')} ({node.get('node_id')}, role={node.get('role')})")
-    print(f"Has CA key:     {fleet_roster.has_ca_key()}")
+    print(f"Root unlocked:  {fleet_roster.has_root_key()} (ceremony only; seal after enroll/revoke)")
+    print(f"Roster format:  {payload.get('format', 1)}")
     print(f"Roster version: {payload.get('version')} (updated {payload.get('updated_at')})")
+    blocked = sorted(fleet_roster.load_blocked_peers())
+    if blocked:
+        print(f"Local blocks:   {', '.join(blocked)}")
     print("Members:")
     for m in payload.get("members") or []:
         st = m.get("status", "active")
@@ -672,8 +688,14 @@ def cmd_fleet_revoke(args: argparse.Namespace) -> int:
     if os.geteuid() != 0:
         print("Run as root: sudo marvinos-peer fleet revoke <target>", file=sys.stderr)
         return 1
-    if not fleet_roster.has_ca_key():
-        print("Only thick Fleet Group members can revoke nodes.", file=sys.stderr)
+    if not fleet_roster.has_root_key():
+        print(
+            "Cluster root key is sealed. Unlock before revoking:\n"
+            "  sudo marvinos-peer fleet root unlock --key /path/to/marvinos-fleet-root.key\n"
+            "For an emergency local-only block without root:\n"
+            "  sudo marvinos-peer fleet trust block <target>",
+            file=sys.stderr,
+        )
         return 1
     signed, count = fleet_roster.revoke_member(args.target)
     if not count or not signed:
@@ -694,6 +716,95 @@ def cmd_fleet_revoke(args: argparse.Namespace) -> int:
     ver = (signed.get("payload") or {}).get("version")
     print(f"Revoked {count} fleet member(s) matching '{args.target}' (roster version {ver}).")
     return 0
+
+
+def cmd_fleet_root_status(_args: argparse.Namespace) -> int:
+    print(f"Root public key:  {fleet_roster.ca_pub_file()} ({'present' if fleet_roster.ca_pub_file().is_file() else 'missing'})")
+    print(f"Root private key: {'UNLOCKED (ceremony)' if fleet_roster.has_root_key() else 'sealed / absent'}")
+    print(f"Key path:         {fleet_roster.ca_key_file()}")
+    roster = fleet_roster.load_roster() or {}
+    print(f"Roster format:    {(roster.get('payload') or {}).get('format', 1)}")
+    return 0
+
+
+def cmd_fleet_root_export(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer fleet root export --to <path>", file=sys.stderr)
+        return 1
+    try:
+        path = fleet_roster.export_root_key(Path(args.to))
+    except fleet_roster.FleetRosterError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Exported cluster root key to {path} (mode 0600). Store offline, then seal.")
+    return 0
+
+
+def cmd_fleet_root_seal(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer fleet root seal", file=sys.stderr)
+        return 1
+    backup = Path(args.backup) if args.backup else None
+    try:
+        if backup:
+            fleet_roster.seal_root_key(require_backup=backup)
+        else:
+            if not fleet_roster.has_root_key():
+                print("No local root key to seal.")
+                return 0
+            fleet_roster.seal_root_key()
+    except fleet_roster.FleetRosterError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("Cluster root private key removed from this host. Unlock from backup to enroll/revoke.")
+    return 0
+
+
+def cmd_fleet_root_unlock(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer fleet root unlock --key <path>", file=sys.stderr)
+        return 1
+    try:
+        dest = fleet_roster.unlock_root_key(Path(args.key))
+        ok, reason = fleet_roster.migrate_roster_to_offline_root_format()
+        if ok:
+            print(f"Migrated roster: {reason}")
+    except fleet_roster.FleetRosterError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Root key unlocked at {dest} for ceremony use. Seal when finished.")
+    return 0
+
+
+def cmd_fleet_root_migrate(_args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer fleet root migrate", file=sys.stderr)
+        return 1
+    ok, reason = fleet_roster.migrate_roster_to_offline_root_format()
+    print(("OK: " if ok else "") + reason)
+    return 0 if ok or "already" in reason or "no roster" in reason else 1
+
+
+def cmd_fleet_trust_block(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer fleet trust block <target>", file=sys.stderr)
+        return 1
+    if fleet_roster.block_peer_locally(args.target):
+        print(f"Locally blocked '{args.target}' (emergency; not a fleet-wide revoke).")
+        return 0
+    print(f"Already blocked or empty target: '{args.target}'", file=sys.stderr)
+    return 1
+
+
+def cmd_fleet_trust_unblock(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer fleet trust unblock <target>", file=sys.stderr)
+        return 1
+    if fleet_roster.unblock_peer_locally(args.target):
+        print(f"Removed local block for '{args.target}'.")
+        return 0
+    print(f"No local block for '{args.target}'", file=sys.stderr)
+    return 1
 
 
 def main() -> int:
@@ -743,9 +854,34 @@ def main() -> int:
     pf_sync = fsub.add_parser("sync", help="Force immediate signed roster sync from thick peers")
     pf_sync.set_defaults(func=cmd_fleet_sync)
 
-    pf_rev = fsub.add_parser("revoke", help="Revoke a fleet member across all thick nodes")
+    pf_rev = fsub.add_parser("revoke", help="Revoke a fleet member across all thick nodes (requires unlocked root)")
     pf_rev.add_argument("target", help="Node ID, name, or URL")
     pf_rev.set_defaults(func=cmd_fleet_revoke)
+
+    pf_root = fsub.add_parser("root", help="Offline cluster root key ceremony (export / unlock / seal)")
+    root_sub = pf_root.add_subparsers(dest="root_cmd", required=True)
+    pr_st = root_sub.add_parser("status", help="Show whether the cluster root is unlocked on this host")
+    pr_st.set_defaults(func=cmd_fleet_root_status)
+    pr_ex = root_sub.add_parser("export", help="Copy the root private key to a backup path")
+    pr_ex.add_argument("--to", required=True, help="Backup file path (mode 0600)")
+    pr_ex.set_defaults(func=cmd_fleet_root_export)
+    pr_seal = root_sub.add_parser("seal", help="Remove the local root private key after backup")
+    pr_seal.add_argument("--backup", default="", help="Optional path to write a backup before sealing")
+    pr_seal.set_defaults(func=cmd_fleet_root_seal)
+    pr_un = root_sub.add_parser("unlock", help="Install a backup root key for enroll/revoke ceremony")
+    pr_un.add_argument("--key", required=True, help="Path to offline root key backup")
+    pr_un.set_defaults(func=cmd_fleet_root_unlock)
+    pr_mig = root_sub.add_parser("migrate", help="Re-sign roster as format=2 when root is unlocked")
+    pr_mig.set_defaults(func=cmd_fleet_root_migrate)
+
+    pf_trust = fsub.add_parser("trust", help="Local emergency trust overrides (no root required)")
+    trust_sub = pf_trust.add_subparsers(dest="trust_cmd", required=True)
+    pt_block = trust_sub.add_parser("block", help="Locally untrust a peer until fleet revoke propagates")
+    pt_block.add_argument("target", help="Node ID, name, or URL")
+    pt_block.set_defaults(func=cmd_fleet_trust_block)
+    pt_unb = trust_sub.add_parser("unblock", help="Remove a local emergency block")
+    pt_unb.add_argument("target", help="Node ID, name, or URL")
+    pt_unb.set_defaults(func=cmd_fleet_trust_unblock)
 
     p_allow = sub.add_parser("allow", help="Generate a one-time pairing code on a Provider host")
     p_allow.add_argument("--name", default="", help="Friendly name for the client machine")

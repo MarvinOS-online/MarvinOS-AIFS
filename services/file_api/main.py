@@ -4561,9 +4561,17 @@ def ops_fleet_invite(req: FleetInviteOpsRequest) -> dict[str, Any]:
     import socket
     from marvinos_common import fleet_roster
 
-    if not fleet_roster.is_fleet_member() or not fleet_roster.has_ca_key():
+    if not fleet_roster.is_fleet_member():
         raise HTTPException(
             status_code=400, detail="Initialize or join a Fleet Group as a thick host first"
+        )
+    if not fleet_roster.has_root_key():
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Cluster root key is sealed; unlock before inviting "
+                "(sudo marvinos-peer fleet root unlock --key <backup>)"
+            ),
         )
     state = _load_peers_state()
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -4742,8 +4750,14 @@ def ops_fleet_join(req: FleetJoinOpsRequest) -> dict[str, Any]:
 def ops_fleet_revoke(req: FleetRevokeOpsRequest) -> dict[str, Any]:
     from marvinos_common import fleet_roster
 
-    if not fleet_roster.has_ca_key():
-        raise HTTPException(status_code=400, detail="Only thick Fleet Group hosts can revoke members")
+    if not fleet_roster.has_root_key():
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Cluster root key is sealed; unlock before revoking "
+                "(sudo marvinos-peer fleet root unlock --key <backup>)"
+            ),
+        )
     signed, count = fleet_roster.revoke_member(req.target)
     if not count or not signed:
         raise HTTPException(status_code=404, detail=f"No active fleet member matching '{req.target}'")

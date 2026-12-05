@@ -39,6 +39,7 @@ def test_init_sign_verify_and_tamper_rejected():
     assert fr.has_ca_key()
     assert fr.verify_signed_roster(roster)
     assert roster["payload"]["version"] == 1
+    assert roster["payload"]["format"] == fr.ROSTER_FORMAT
     assert len(roster["payload"]["members"]) == 1
 
     # Hot-path authentication works for own token, rejects wrong token
@@ -150,7 +151,8 @@ def test_thin_join_merge_and_revocation(tmp_path, monkeypatch):
         signed_roster=r2,
     )
     assert fr.is_fleet_member()
-    assert not fr.has_ca_key()  # thin client never holds CA private key
+    assert not fr.has_ca_key()  # join never installs cluster root private key
+    assert not (Path(fr.fleet_dir()) / "ca.key").is_file()
     assert len(pl.load_links()) == 1
 
     # Merging stale version r2 is rejected
@@ -248,4 +250,62 @@ def test_pq_cert_enforcement_and_tls13_verify(tmp_path, monkeypatch):
     assert isinstance(oc_verify, ssl.SSLContext)
     assert oc_verify.minimum_version == ssl.TLSVersion.TLSv1_3
     assert oc_verify.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_offline_root_seal_keeps_solo_thick_serving(tmp_path):
+    res = fr.init_fleet(name="Blackbox", url="https://10.9.0.132:8443")
+    token = res["node"]["token"]
+    backup = tmp_path / "root.key"
+    fr.export_root_key(backup)
+    fr.seal_root_key()
+    assert not fr.has_root_key()
+    # Serving / auth still works with sealed root
+    assert fr.authenticate_fleet_token(token) is not None
+    assert fr.is_fleet_member()
+    with pytest.raises(fr.FleetRosterError):
+        fr.add_or_update_member(
+            node_id="x",
+            name="x",
+            role="thin",
+            token_sha256=fr.hash_token("t"),
+        )
+    # Unlock restores ceremony capability
+    fr.unlock_root_key(backup)
+    assert fr.has_root_key()
+    signed = fr.add_or_update_member(
+        node_id="mini",
+        name="minibox",
+        role="thin",
+        token_sha256=fr.hash_token("mini-tok"),
+    )
+    assert signed["payload"]["format"] == fr.ROSTER_FORMAT
+
+
+def test_join_ignores_distributed_ca_key_and_local_block(tmp_path, monkeypatch):
+    res = fr.init_fleet(name="Blackbox", url="https://10.9.0.132:8443")
+    ca_pub = fr.ca_pub_file().read_text(encoding="utf-8")
+    ca_key = fr.ca_key_file().read_text(encoding="utf-8")
+    roster = res["roster"]
+    monkeypatch.setenv("MARVINOS_FLEET_DIR", str(tmp_path / "joiner"))
+    fr._invalidate_caches()
+    fr.install_joined_fleet(
+        node={
+            "fleet_id": res["node"]["fleet_id"],
+            "node_id": "joiner1",
+            "name": "joiner",
+            "role": "thick",
+            "url": "https://10.9.0.199:8443",
+            "collection": "marvinos_joiner1",
+            "token": "join-tok",
+        },
+        ca_pub_pem=ca_pub,
+        ca_key_pem=ca_key,  # legacy servers may still send this; must be ignored
+        signed_roster=roster,
+    )
+    assert not (fr.fleet_dir() / "ca.key").is_file()
+    assert fr.authenticate_fleet_token(res["node"]["token"]) is not None
+    assert fr.block_peer_locally("Blackbox")
+    assert fr.authenticate_fleet_token(res["node"]["token"]) is None
+    assert fr.unblock_peer_locally("Blackbox")
+    assert fr.authenticate_fleet_token(res["node"]["token"]) is not None
 
