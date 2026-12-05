@@ -992,12 +992,21 @@ async function loadOllamaSettings(){
     const rows = [];
     for(let i=0;i<5;i++){
       const ex = extras[i] || {url:'',name:'',text:true,rag:true,vision:true};
-      rows.push(`<div class="row">
-        <input class="ex-url" data-i="${i}" value="${esc(ex.url||'')}" placeholder="https://host:11443" style="flex:1;min-width:190px">
-        <input class="ex-name" data-i="${i}" value="${esc(ex.name||'')}" placeholder="Name" style="width:110px">
-        <label class="small"><input type="checkbox" class="ex-text" data-i="${i}" ${ex.text!==false?'checked':''}> Text</label>
-        <label class="small"><input type="checkbox" class="ex-rag" data-i="${i}" ${ex.rag!==false?'checked':''}> RAG</label>
-        <label class="small"><input type="checkbox" class="ex-vision" data-i="${i}" ${ex.vision!==false?'checked':''}> Vision</label>
+      const url0 = ex.url || '';
+      const mtlsDef = (ex.mtls!=null) ? !!ex.mtls : (url0.startsWith('https://') && url0.includes(':11443'));
+      const attDef = (ex.require_attestation!=null) ? !!ex.require_attestation : mtlsDef;
+      rows.push(`<div style="display:flex;flex-direction:column;gap:4px;padding:6px 0;border-bottom:1px solid var(--border)">
+        <div class="row">
+          <input class="ex-url" data-i="${i}" value="${esc(ex.url||'')}" placeholder="https://192.168.5.31:11443" style="flex:1;min-width:190px" title="LLMWorker HTTPS gateway (usually :11443)">
+          <input class="ex-name" data-i="${i}" value="${esc(ex.name||'')}" placeholder="Name" style="width:110px">
+          <label class="small"><input type="checkbox" class="ex-text" data-i="${i}" ${ex.text!==false?'checked':''}> Text</label>
+          <label class="small"><input type="checkbox" class="ex-rag" data-i="${i}" ${ex.rag!==false?'checked':''}> RAG</label>
+          <label class="small"><input type="checkbox" class="ex-vision" data-i="${i}" ${ex.vision!==false?'checked':''}> Vision</label>
+        </div>
+        <div class="row small">
+          <label><input type="checkbox" class="ex-mtls" data-i="${i}" ${mtlsDef?'checked':''}> mTLS (LLMWorker)</label>
+          <label><input type="checkbox" class="ex-attest" data-i="${i}" ${attDef?'checked':''}> Require attestation</label>
+        </div>
       </div>`);
     }
     $('ollama-extras-box').innerHTML = rows.join('');
@@ -1103,6 +1112,8 @@ $('conn-save-btn').onclick = async ()=>{
       text: !!document.querySelector(`.ex-text[data-i="${i}"]`)?.checked,
       rag: !!document.querySelector(`.ex-rag[data-i="${i}"]`)?.checked,
       vision: !!document.querySelector(`.ex-vision[data-i="${i}"]`)?.checked,
+      mtls: !!document.querySelector(`.ex-mtls[data-i="${i}"]`)?.checked,
+      require_attestation: !!document.querySelector(`.ex-attest[data-i="${i}"]`)?.checked,
     });
   }
   const gpus = loadedGpus.length ? loadedGpus.map((g, i)=>({

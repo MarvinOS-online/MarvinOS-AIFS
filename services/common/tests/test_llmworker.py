@@ -34,9 +34,8 @@ def test_build_deploy_zip_includes_compose_excludes_private_key(tmp_path: Path):
     zf = zipfile.ZipFile(io.BytesIO(raw))
     names = set(zf.namelist())
     assert "LLMWorker/docker-compose.yml" in names
-    assert "LLMWorker/certs/clients/ca.crt" in names
-    # Injected fleet CA wins / is present
-    assert b"FLEET-CA" in zf.read("LLMWorker/certs/clients/ca.crt")
+    assert "LLMWorker/seed/clients/ca.crt" in names
+    assert b"FLEET-CA" in zf.read("LLMWorker/seed/clients/ca.crt")
     assert not any(n.endswith("private.key") for n in names)
     assert not any(n.endswith("ca.key") for n in names)
 

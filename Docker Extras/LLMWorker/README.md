@@ -1,51 +1,34 @@
 # MarvinOS LLMWorker
 
-GPU Ollama behind an HTTPS nginx gateway with **fleet mTLS** and a **continuous integrity watchdog**.
+Lean GPU Ollama stack: **always-on** `ollama` + `nginx`; **one-shot** model pull + integrity verify (exit 0 when OK). No host bind mounts for models or certs—named Docker volumes only. Configs are baked into images.
 
-## Quick deploy (from MarvinOS UI)
-
-On a MarvinOS host: **Files → Connection… → Download LLM worker deploy pack…** (same button in the Web Console Connection modal). Unzip on the GPU host and follow `DEPLOY.md`.
-
-## Security model
-
-1. **mTLS** — nginx requires a client certificate issued by the MarvinOS LLMWorker CA (`ssl_verify_client`). `/healthz` stays reachable without a client cert for liveness.
-2. **Integrity** — `integrity-watchdog` verifies a signed manifest of entrypoint/nginx scripts every minute. On failure it writes `status=insecure` and nginx stops proxying. Fleet clients poll `/fleet/attestation` before routing work.
-3. **Honest bound** — this detects swapped bind-mounted configs/scripts. A host root who replaces the whole stack (including the watchdog) can still lie. TPM attestation is out of scope.
-
-## Fleet enrollment (MarvinOS admin host)
-
-```bash
-sudo marvinos-peer llmworker init-ca
-sudo marvinos-peer llmworker export-ca > /path/to/worker/certs/clients/ca.crt
-# On each MarvinOS node that should call the worker:
-sudo marvinos-peer llmworker issue-client --name "$(hostname -s)"
-```
-
-Add `https://<worker-host>:11443` as a remote Ollama endpoint in Connection prefs.
-
-## Start on the worker host
+## Bring-up
 
 ```bash
 cp -n .env.example .env
-# Set LLMWORKER_PUBLISH and LLMWORKER_TLS_SANS to this host’s IP/DNS
-sudo docker compose up -d
+# Put fleet CA at seed/clients/ca.crt before build (deploy zip does this)
+sudo docker compose build && sudo docker compose up -d
 ```
 
-Requirements: Docker with the NVIDIA Container Toolkit. Place the fleet CA at `certs/clients/ca.crt` before start (nginx refuses to listen without it).
+| Service | Role |
+|---------|------|
+| `ollama` | Always on; models in volume `ollama-models` |
+| `nginx` | Always on; mTLS gateway on `:11443`; certs in `llmworker-certs` |
+| `pull-llm-ollama-models` | One-shot: pull missing models, exit 0 |
+| `integrity-verify` | One-shot: verify signed manifest, write attestation, exit 0/1 |
 
-## Integrity signing
+Nginx continuously re-checks baked file hashes; on failure it stops proxying.
+
+## Fleet
 
 ```bash
-openssl genpkey -algorithm mldsa87 -out integrity-signing.key   # or ED25519 for labs
-./scripts/sign-integrity-manifest.sh . integrity-signing.key
+sudo marvinos-peer llmworker init-ca
+sudo marvinos-peer llmworker export-ca > seed/clients/ca.crt
+sudo marvinos-peer llmworker issue-client --name "$(hostname -s)"
 ```
 
-Keep `integrity-signing.key` off the worker. Only `integrity/pubkey.pem`, `manifest.json`, and `manifest.sig` are mounted read-only.
+Register in MarvinOS Files/Web Connection as a remote Ollama URL: `https://<host>:11443`.
 
-## Endpoints
+## Download pack
 
-| Path | Client cert | Purpose |
-|------|-------------|---------|
-| `/healthz` | optional | Liveness |
-| `/fleet/attestation` | required | `{"status":"ok\|insecure",...}` |
-| `/api/*` (Ollama) | required | Model API |
+**Files → Connection… → Download LLM worker deploy pack…** (Web Console same button).

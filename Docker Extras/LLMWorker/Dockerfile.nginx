@@ -1,0 +1,24 @@
+FROM nginx:alpine
+RUN apk add --no-cache openssl bash
+COPY nginx/nginx.conf /opt/llmworker/nginx/nginx.conf
+COPY nginx/conf.d /opt/llmworker/nginx/conf.d
+COPY nginx/html /opt/llmworker/html
+COPY scripts/NginxConfig.sh /usr/local/bin/NginxConfig.sh
+COPY scripts/nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
+COPY scripts/verify-integrity.sh /usr/local/bin/verify-integrity.sh
+# Baked copies for continuous re-check inside nginx (no host binds).
+COPY scripts/nginx-entrypoint.sh /opt/llmworker/check/nginx-entrypoint.sh
+COPY scripts/NginxConfig.sh /opt/llmworker/check/NginxConfig.sh
+COPY nginx/nginx.conf /opt/llmworker/check/nginx.conf
+COPY nginx/conf.d/ollama.conf /opt/llmworker/check/ollama.conf
+COPY integrity /opt/llmworker/integrity
+# Optional fleet CA seed (deploy pack may overwrite with real ca.crt).
+COPY seed/clients /opt/llmworker/seed/clients
+RUN chmod +x /usr/local/bin/NginxConfig.sh /usr/local/bin/nginx-entrypoint.sh \
+      /usr/local/bin/verify-integrity.sh \
+ && mkdir -p /certs/clients /run/attestation
+ENV INTEGRITY_MANIFEST=/opt/llmworker/integrity/manifest.json \
+    INTEGRITY_SIG=/opt/llmworker/integrity/manifest.sig \
+    INTEGRITY_PUBKEY=/opt/llmworker/integrity/pubkey.pem \
+    INTEGRITY_CHECK_ROOT=/opt/llmworker/check
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/nginx-entrypoint.sh"]

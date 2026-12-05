@@ -1,25 +1,29 @@
-# Deploy MarvinOS LLMWorker
+# Deploy MarvinOS LLMWorker (lean compose)
 
-1. Unzip this pack on the GPU host (Docker + NVIDIA Container Toolkit required).
-2. Copy the fleet CA cert to `certs/clients/ca.crt` (included if the pack was built on a host with `marvinos-peer llmworker init-ca`).
-3. Edit `.env` from `.env.example`: set `LLMWORKER_PUBLISH` and `LLMWORKER_TLS_SANS` to this host’s IP/DNS.
-4. Place model weights under `OLLAMA_MODELS_HOST` (or let the pull job fill them).
-5. Sign integrity (on an admin machine) if `integrity/manifest.sig` is missing:
-   `./scripts/sign-integrity-manifest.sh . /path/to/integrity-signing.key`
-6. Start:
+1. Unzip this pack on the GPU host (Docker + NVIDIA Container Toolkit).
+2. Ensure `seed/clients/ca.crt` is the fleet CA (`sudo marvinos-peer llmworker export-ca`). The deploy zip from MarvinOS includes it when the CA exists.
+3. Copy `.env.example` → `.env` and set `LLMWORKER_PUBLISH` / `LLMWORKER_TLS_SANS` for this host.
+4. Build and start (models + certs live in **named Docker volumes**, not host binds):
 
 ```bash
 cp -n .env.example .env
+sudo docker compose build
 sudo docker compose up -d
 ```
 
-7. On each MarvinOS fleet node that should use this worker:
+One-shot jobs (exit 0 when done):
+
+- `pull-llm-ollama-models` — pulls missing models into volume `ollama-models`
+- `integrity-verify` — verifies baked hashes; nginx waits for success
+
+5. On each MarvinOS node:
 
 ```bash
 sudo marvinos-peer llmworker issue-client --name "$(hostname -s)"
 ```
 
-Then add `https://<host>:11443` as a remote Ollama endpoint (mTLS + attestation on).
+Then in **Files → Connection… → Remote Ollama servers**, add:
 
-Health (no client cert): `curl -k https://<host>:11443/healthz`  
-Attestation (mTLS): `curl --cert … --key … --cacert … https://<host>:11443/fleet/attestation`
+`https://<this-host>:11443`
+
+Enable mTLS / attestation (defaults on for `:11443`).

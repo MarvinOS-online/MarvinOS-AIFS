@@ -1,41 +1,13 @@
-# MarvinOS LLMWorker — fleet-only Ollama behind mTLS + integrity watchdog.
-# Publish bind defaults to all interfaces on :11443; override with LLMWORKER_PUBLISH
-# (e.g. LLMWORKER_PUBLISH=192.168.5.31:11443:443).
+# MarvinOS LLMWorker — lean always-on stack + one-shot pull/integrity jobs.
+# Named Docker volumes only (no host bind mounts for models/certs/configs).
+# Publish: LLMWORKER_PUBLISH=192.168.5.31:11443:443
 
 services:
-  nginx:
-    image: nginx:alpine
-    restart: unless-stopped
-    ports:
-      - "${LLMWORKER_PUBLISH:-11443:443}"
-    depends_on:
-      ollama:
-        condition: service_started
-      integrity-watchdog:
-        condition: service_started
-    entrypoint:
-      - /bin/sh
-      - /usr/local/bin/nginx-entrypoint.sh
-    environment:
-      LLMWORKER_INTEGRITY_INTERVAL: "${LLMWORKER_INTEGRITY_INTERVAL:-60}"
-      LLMWORKER_TLS_SANS: "${LLMWORKER_TLS_SANS:-DNS:localhost,DNS:ollama,IP:127.0.0.1}"
-      LLMWORKER_PQ_TLS_ALG: "${LLMWORKER_PQ_TLS_ALG:-mldsa87}"
-    volumes:
-      - ./certs:/certs:rw
-      - ./nginx:/nginx_repo_configs:ro
-      - ./nginx/html:/nginx_repo_html:ro
-      - ./scripts/NginxConfig.sh:/usr/local/bin/NginxConfig.sh:ro
-      - ./scripts/nginx-entrypoint.sh:/usr/local/bin/nginx-entrypoint.sh:ro
-      - ./integrity:/integrity:ro
-      - attestation:/run/attestation:rw
-    security_opt:
-      - no-new-privileges:true
-    networks:
-      - ollama-internal
-      - ollama-frontend
-
   ollama:
-    image: ollama/ollama:latest
+    build:
+      context: ./
+      dockerfile: Dockerfile.ollama
+    image: marvinos-llmworker-ollama:local
     restart: unless-stopped
     environment:
       OLLAMA_HOST: "0.0.0.0:11434"
@@ -55,12 +27,7 @@ services:
     cap_drop:
       - ALL
     volumes:
-      - type: bind
-        source: ${OLLAMA_MODELS_HOST:-./data/ollama/models}
-        target: /root/.ollama/models
-        bind:
-          create_host_path: true
-      - ./vulkan-icd/nvidia_icd.json:/etc/vulkan/icd.d/nvidia_icd.json:ro
+      - ollama-models:/root/.ollama/models
     healthcheck:
       test: ["CMD-SHELL", "pgrep ollama || exit 1"]
       interval: 30s
@@ -70,21 +37,27 @@ services:
       - ollama-internal
       - ollama-egress
 
-  integrity-watchdog:
-    image: alpine:3.20
-    restart: unless-stopped
-    entrypoint: ["/bin/sh", "/usr/local/bin/integrity-watchdog.sh"]
-    environment:
-      LLMWORKER_INTEGRITY_INTERVAL: "${LLMWORKER_INTEGRITY_INTERVAL:-60}"
+  pull-llm-ollama-models:
+    build:
+      context: ./
+      dockerfile: Dockerfile.pull-model
+    depends_on:
+      ollama:
+        condition: service_started
+    networks:
+      - ollama-internal
+    restart: "no"
+
+  integrity-verify:
+    build:
+      context: ./
+      dockerfile: Dockerfile.integrity
+    image: marvinos-llmworker-integrity:local
+    depends_on:
+      ollama:
+        condition: service_started
     volumes:
-      - ./scripts/integrity-watchdog.sh:/usr/local/bin/integrity-watchdog.sh:ro
-      - ./scripts/verify-integrity.sh:/usr/local/bin/verify-integrity.sh:ro
-      - ./scripts/NginxConfig.sh:/check/NginxConfig.sh:ro
-      - ./scripts/nginx-entrypoint.sh:/check/nginx-entrypoint.sh:ro
-      - ./nginx/nginx.conf:/check/nginx.conf:ro
-      - ./nginx/conf.d/ollama.conf:/check/ollama.conf:ro
-      - ./integrity:/integrity:ro
-      - attestation:/run/attestation:rw
+      - llmworker-attestation:/run/attestation
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -94,16 +67,33 @@ services:
       - /tmp
     networks:
       - ollama-internal
+    restart: "no"
 
-  pull-llm-ollama-models:
+  nginx:
     build:
       context: ./
-      dockerfile: Dockerfile.pull-model
+      dockerfile: Dockerfile.nginx
+    image: marvinos-llmworker-nginx:local
+    restart: unless-stopped
+    ports:
+      - "${LLMWORKER_PUBLISH:-11443:443}"
     depends_on:
-      - ollama
+      ollama:
+        condition: service_started
+      integrity-verify:
+        condition: service_completed_successfully
+    environment:
+      LLMWORKER_INTEGRITY_INTERVAL: "${LLMWORKER_INTEGRITY_INTERVAL:-60}"
+      LLMWORKER_TLS_SANS: "${LLMWORKER_TLS_SANS:-DNS:localhost,DNS:ollama,IP:127.0.0.1}"
+      LLMWORKER_PQ_TLS_ALG: "${LLMWORKER_PQ_TLS_ALG:-mldsa87}"
+    volumes:
+      - llmworker-certs:/certs
+      - llmworker-attestation:/run/attestation
+    security_opt:
+      - no-new-privileges:true
     networks:
       - ollama-internal
-    restart: "no"
+      - ollama-frontend
 
 networks:
   ollama-internal:
@@ -128,4 +118,6 @@ networks:
         - subnet: 172.30.45.0/24
 
 volumes:
-  attestation:
+  ollama-models:
+  llmworker-certs:
+  llmworker-attestation:

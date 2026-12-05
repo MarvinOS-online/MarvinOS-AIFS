@@ -350,11 +350,36 @@ class OllamaClient:
             )
         resp.raise_for_status()
 
+    def _endpoint_requires_attestation(self) -> bool:
+        """True when ollama_endpoints.json says require_attestation for this URL."""
+        try:
+            from marvinos_common.config import get_settings
+
+            path = get_settings().ollama_endpoints_path()
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            # Default: HTTPS :11443 workers require attestation when client certs exist.
+            return ":11443" in self.base_url
+        want = self.base_url.rstrip("/").lower()
+        for item in raw.get("endpoints") or raw.get("extras") or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").rstrip("/").lower()
+            if url == want:
+                if "require_attestation" in item:
+                    return bool(item.get("require_attestation"))
+                if "mtls" in item:
+                    return bool(item.get("mtls"))
+                return ":11443" in url
+        return ":11443" in self.base_url
+
     def _ensure_attestation(self) -> None:
-        """Skip LLMWorker remotes whose integrity watchdog is not ok."""
+        """Skip LLMWorker remotes whose integrity check is not ok."""
         if not self.base_url.lower().startswith("https://"):
             return
         if "/peer/" in self.base_url or is_loopback_url(self.base_url):
+            return
+        if not self._endpoint_requires_attestation():
             return
         try:
             from marvinos_common.llmworker import check_worker_attestation, client_cert_paths

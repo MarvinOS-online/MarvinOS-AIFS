@@ -178,6 +178,8 @@ def load_ollama_endpoints() -> dict:
         roles: dict[str, bool] | None = None,
         *,
         name: str = "",
+        mtls: bool | None = None,
+        require_attestation: bool | None = None,
     ) -> None:
         value = normalize_ollama_url(url)
         key = value.lower()
@@ -187,6 +189,15 @@ def load_ollama_endpoints() -> dict:
         label = _coerce_endpoint_name(name)
         if label:
             entry["name"] = label
+        # LLMWorker defaults: HTTPS :11443 → mTLS + attestation on.
+        if mtls is None:
+            mtls = value.startswith("https://") and (
+                ":11443" in value or value.rstrip("/").endswith(":11443")
+            )
+        entry["mtls"] = bool(mtls)
+        if require_attestation is None:
+            require_attestation = bool(entry["mtls"])
+        entry["require_attestation"] = bool(require_attestation)
         by_url[key] = entry
         ordered.append(value)
 
@@ -196,10 +207,14 @@ def load_ollama_endpoints() -> dict:
             if isinstance(item, str):
                 _add(item)
             elif isinstance(item, dict):
+                mtls_v = item.get("mtls")
+                att_v = item.get("require_attestation")
                 _add(
                     str(item.get("url") or ""),
                     _coerce_roles(item),
                     name=str(item.get("name") or ""),
+                    mtls=None if mtls_v is None else bool(mtls_v),
+                    require_attestation=None if att_v is None else bool(att_v),
                 )
 
     # Legacy extra_urls / urls — keep order, fill missing role defaults.
@@ -249,6 +264,14 @@ def save_ollama_endpoints(
         label = _coerce_endpoint_name(item.get("name"))
         if label:
             entry["name"] = label
+        if "mtls" in item:
+            entry["mtls"] = bool(item.get("mtls"))
+        else:
+            entry["mtls"] = value.startswith("https://") and ":11443" in value
+        if "require_attestation" in item:
+            entry["require_attestation"] = bool(item.get("require_attestation"))
+        else:
+            entry["require_attestation"] = bool(entry["mtls"])
         cleaned.append(entry)
         if len(cleaned) >= MAX_EXTRA_OLLAMA_URLS:
             break

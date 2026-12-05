@@ -58,6 +58,8 @@ class OllamaPrefsWidgets:
     entries: list[Gtk.Entry] = field(default_factory=list)
     name_entries: list[Gtk.Entry] = field(default_factory=list)
     extras: list[OllamaRoleChecks] = field(default_factory=list)
+    mtls_checks: list[Gtk.CheckButton] = field(default_factory=list)
+    attest_checks: list[Gtk.CheckButton] = field(default_factory=list)
     deploy_btn: Gtk.Button | None = None
 
 
@@ -187,6 +189,8 @@ def append_ollama_server_prefs(form: Gtk.Box) -> OllamaPrefsWidgets:
     entries: list[Gtk.Entry] = []
     name_entries: list[Gtk.Entry] = []
     extra_checks: list[OllamaRoleChecks] = []
+    mtls_checks: list[Gtk.CheckButton] = []
+    attest_checks: list[Gtk.CheckButton] = []
     # Skip managed local GPU extras (127.0.0.1) in the remote editor slots.
     extras = [
         item
@@ -211,17 +215,35 @@ def append_ollama_server_prefs(form: Gtk.Box) -> OllamaPrefsWidgets:
             text=str(prior.get("url") or ""),
             hexpand=True,
         )
-        entry.set_placeholder_text("https://192.168.1.20:11434")
+        entry.set_placeholder_text("https://192.168.5.31:11443")
         entry.set_tooltip_text(
-            "Leave blank to skip. http:// or https:// both work. "
-            "HTTPS skips certificate verification (self-signed/expired OK). "
-            "If the port is plain HTTP, MarvinOS will fall back automatically."
+            "Leave blank to skip. LLMWorker HTTPS gateway is usually :11443. "
+            "Use mTLS + attestation for fleet workers (issue-client on this host)."
         )
         form.append(entry)
         entries.append(entry)
         extra_checks.append(
             _role_checks(form, roles=prior or {"text": True, "rag": True, "vision": True})
         )
+        url0 = str(prior.get("url") or "")
+        default_mtls = bool(prior.get("mtls")) if "mtls" in prior else (
+            url0.startswith("https://") and ":11443" in url0
+        )
+        default_att = bool(prior.get("require_attestation")) if "require_attestation" in prior else default_mtls
+        mtls_cb = Gtk.CheckButton(label="mTLS (LLMWorker)", active=default_mtls)
+        mtls_cb.set_tooltip_text(
+            "Present /etc/marvinos/llmworker-client cert when calling this HTTPS worker."
+        )
+        att_cb = Gtk.CheckButton(label="Require attestation", active=default_att)
+        att_cb.set_tooltip_text(
+            "Skip this worker if GET /fleet/attestation is not status=ok."
+        )
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row.append(mtls_cb)
+        row.append(att_cb)
+        form.append(row)
+        mtls_checks.append(mtls_cb)
+        attest_checks.append(att_cb)
 
     return OllamaPrefsWidgets(
         local=local_checks,
@@ -230,6 +252,8 @@ def append_ollama_server_prefs(form: Gtk.Box) -> OllamaPrefsWidgets:
         entries=entries,
         name_entries=name_entries,
         extras=extra_checks,
+        mtls_checks=mtls_checks,
+        attest_checks=attest_checks,
         deploy_btn=deploy_btn,
     )
 
@@ -315,8 +339,8 @@ def save_ollama_server_prefs(widgets: OllamaPrefsWidgets | list) -> list[str]:
         save_ollama_gpus(payload)
 
     extras: list[dict] = []
-    for entry, name_entry, checks in zip(
-        widgets.entries, widgets.name_entries, widgets.extras
+    for idx, (entry, name_entry, checks) in enumerate(
+        zip(widgets.entries, widgets.name_entries, widgets.extras)
     ):
         raw = entry.get_text().strip()
         if not raw:
@@ -331,6 +355,10 @@ def save_ollama_server_prefs(widgets: OllamaPrefsWidgets | list) -> list[str]:
         label = name_entry.get_text().strip()
         if label:
             item["name"] = label
+        if idx < len(widgets.mtls_checks):
+            item["mtls"] = bool(widgets.mtls_checks[idx].get_active())
+        if idx < len(widgets.attest_checks):
+            item["require_attestation"] = bool(widgets.attest_checks[idx].get_active())
         extras.append(item)
 
     if widgets.gpu_rows:

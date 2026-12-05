@@ -5214,18 +5214,34 @@ def ops_get_ollama_endpoints() -> dict[str, Any]:
                 extras_out = []
                 for item in raw.get("endpoints") or raw.get("extras") or []:
                     if isinstance(item, dict) and item.get("url"):
+                        url = str(item.get("url") or "").strip()
+                        mtls_default = url.startswith("https://") and ":11443" in url
                         extras_out.append(
                             {
-                                "url": str(item.get("url") or "").strip(),
+                                "url": url,
                                 "name": str(item.get("name") or "").strip(),
                                 "text": bool(item.get("text", True)),
                                 "rag": bool(item.get("rag", True)),
                                 "vision": bool(item.get("vision", True)),
+                                "mtls": bool(item["mtls"]) if "mtls" in item else mtls_default,
+                                "require_attestation": bool(item["require_attestation"])
+                                if "require_attestation" in item
+                                else mtls_default,
                             }
                         )
                     elif isinstance(item, str) and item.strip():
+                        url = item.strip()
+                        mtls_default = url.startswith("https://") and ":11443" in url
                         extras_out.append(
-                            {"url": item.strip(), "name": "", "text": True, "rag": True, "vision": True}
+                            {
+                                "url": url,
+                                "name": "",
+                                "text": True,
+                                "rag": True,
+                                "vision": True,
+                                "mtls": mtls_default,
+                                "require_attestation": mtls_default,
+                            }
                         )
                 endpoints["extras"] = extras_out
         except Exception:
@@ -5260,6 +5276,7 @@ def ops_save_ollama_endpoints(req: OllamaEndpointsUpdateRequest) -> dict[str, An
         if not url:
             continue
         urls.append(url)
+        mtls_default = url.startswith("https://") and ":11443" in url
         clean_extras.append(
             {
                 "url": url,
@@ -5267,6 +5284,10 @@ def ops_save_ollama_endpoints(req: OllamaEndpointsUpdateRequest) -> dict[str, An
                 "text": bool(item.get("text", True)),
                 "rag": bool(item.get("rag", True)),
                 "vision": bool(item.get("vision", True)),
+                "mtls": bool(item["mtls"]) if "mtls" in item else mtls_default,
+                "require_attestation": bool(item["require_attestation"])
+                if "require_attestation" in item
+                else mtls_default,
             }
         )
     ep_payload = {

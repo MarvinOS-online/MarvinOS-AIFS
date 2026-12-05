@@ -1,0 +1,15 @@
+FROM alpine:3.20
+RUN apk add --no-cache openssl
+COPY scripts/verify-integrity.sh /usr/local/bin/verify-integrity.sh
+COPY scripts/integrity-verify.sh /usr/local/bin/integrity-verify.sh
+COPY scripts/nginx-entrypoint.sh /check/nginx-entrypoint.sh
+COPY scripts/NginxConfig.sh /check/NginxConfig.sh
+COPY nginx/nginx.conf /check/nginx.conf
+COPY nginx/conf.d/ollama.conf /check/ollama.conf
+COPY integrity /integrity
+RUN chmod +x /usr/local/bin/verify-integrity.sh /usr/local/bin/integrity-verify.sh
+ENV INTEGRITY_MANIFEST=/integrity/manifest.json \
+    INTEGRITY_SIG=/integrity/manifest.sig \
+    INTEGRITY_PUBKEY=/integrity/pubkey.pem \
+    INTEGRITY_CHECK_ROOT=/check
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/integrity-verify.sh"]

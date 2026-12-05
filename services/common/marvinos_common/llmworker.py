@@ -245,7 +245,8 @@ def build_deploy_zip(
                 continue
 
         if inject_ca:
-            zf.writestr("LLMWorker/certs/clients/ca.crt", ca_crt.read_bytes())
+            # Baked into nginx image at build time (no host ./certs mount).
+            zf.writestr("LLMWorker/seed/clients/ca.crt", ca_crt.read_bytes())
 
         if "LLMWorker/DEPLOY.md" not in zf.namelist():
             zf.writestr(
