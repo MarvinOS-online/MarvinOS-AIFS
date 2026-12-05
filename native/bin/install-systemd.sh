@@ -349,9 +349,19 @@ if [ -f "${STACK_ROOT}/native/env/openssl-pq.cnf" ]; then
   install -m 0644 "${STACK_ROOT}/native/env/openssl-pq.cnf" /etc/marvinos/openssl-pq.cnf
 fi
 if ! openssl list -tls-groups -tls1_3 2>/dev/null | grep -qiE 'MLKEM|ML-KEM'; then
-  echo "WARNING: OpenSSL on this host does not advertise ML-KEM TLS groups." >&2
-  echo "         Peer TLS will still use ML-DSA certificates + TLS 1.3, but hybrid" >&2
-  echo "         ML-KEM key exchange requires OpenSSL 3.5+ (Debian 13)." >&2
+  if [ "${INSTALL_MODE}" = "full" ]; then
+    if [ "${MARVINOS_TLS_ALLOW_CLASSICAL_KEX:-}" = "1" ]; then
+      echo "WARNING: OpenSSL lacks ML-KEM; proceeding because MARVINOS_TLS_ALLOW_CLASSICAL_KEX=1 (break-glass)." >&2
+    else
+      echo "ERROR: OpenSSL on this host does not advertise ML-KEM TLS groups." >&2
+      echo "       Hybrid ML-KEM is required on full nodes (OpenSSL 3.5+ / Debian 13)." >&2
+      echo "       Break-glass classical KEX: sudo MARVINOS_TLS_ALLOW_CLASSICAL_KEX=1 marvinos-setup" >&2
+      exit 1
+    fi
+  else
+    echo "WARNING: OpenSSL on this host does not advertise ML-KEM TLS groups." >&2
+    echo "         Thin clients may continue; pair to a provider with hybrid ML-KEM." >&2
+  fi
 fi
 _cert_needs_regen() {
   local cert="$1" key="$2"
@@ -377,18 +387,27 @@ mkdir -p /etc/marvinos/web-tls
 if _cert_needs_regen /etc/marvinos/web-tls/cert.pem /etc/marvinos/web-tls/key.pem; then
   echo "==> Generating post-quantum Web Console TLS certificate (${PQ_TLS_ALG}, CN=${_adv_host})"
   rm -f /etc/marvinos/web-tls/cert.pem /etc/marvinos/web-tls/key.pem
-  openssl req -x509 -newkey "${PQ_TLS_ALG}" -nodes -days 3650 \
+  if ! openssl req -x509 -newkey "${PQ_TLS_ALG}" -nodes -days 3650 \
     -keyout /etc/marvinos/web-tls/key.pem \
     -out /etc/marvinos/web-tls/cert.pem \
     -subj "/CN=${_adv_host}" \
     -addext "subjectAltName=${_san}" \
-    >/dev/null 2>&1 || true
+    >/dev/null 2>&1; then
+    echo "ERROR: failed to generate ${PQ_TLS_ALG} Web Console TLS certificate" >&2
+    exit 1
+  fi
 fi
-if [ -f /etc/marvinos/web-tls/key.pem ]; then
-  chown root:marvinos /etc/marvinos/web-tls/key.pem /etc/marvinos/web-tls/cert.pem
-  chmod 640 /etc/marvinos/web-tls/key.pem
-  chmod 644 /etc/marvinos/web-tls/cert.pem
+if [ ! -f /etc/marvinos/web-tls/cert.pem ] || [ ! -f /etc/marvinos/web-tls/key.pem ]; then
+  echo "ERROR: Web Console TLS cert/key missing after generation (${PQ_TLS_ALG})" >&2
+  exit 1
 fi
+if ! openssl x509 -in /etc/marvinos/web-tls/cert.pem -noout -text 2>/dev/null | grep -qE "Public Key Algorithm: (ML-DSA|SLH-DSA)"; then
+  echo "ERROR: Web Console cert is not post-quantum (${PQ_TLS_ALG} required)" >&2
+  exit 1
+fi
+chown root:marvinos /etc/marvinos/web-tls/key.pem /etc/marvinos/web-tls/cert.pem
+chmod 640 /etc/marvinos/web-tls/key.pem
+chmod 644 /etc/marvinos/web-tls/cert.pem
 
 # Generate self-signed post-quantum TLS cert for Peer Gateway (full/provider mode)
 if [ "${INSTALL_MODE}" = "full" ]; then
@@ -396,18 +415,27 @@ if [ "${INSTALL_MODE}" = "full" ]; then
   if _cert_needs_regen /etc/marvinos/peer-tls/cert.pem /etc/marvinos/peer-tls/key.pem; then
     echo "==> Generating post-quantum Peer Gateway TLS certificate (${PQ_TLS_ALG}, CN=${_adv_host})"
     rm -f /etc/marvinos/peer-tls/cert.pem /etc/marvinos/peer-tls/key.pem
-    openssl req -x509 -newkey "${PQ_TLS_ALG}" -nodes -days 3650 \
+    if ! openssl req -x509 -newkey "${PQ_TLS_ALG}" -nodes -days 3650 \
       -keyout /etc/marvinos/peer-tls/key.pem \
       -out /etc/marvinos/peer-tls/cert.pem \
       -subj "/CN=${_adv_host}" \
       -addext "subjectAltName=${_san}" \
-      >/dev/null 2>&1 || true
+      >/dev/null 2>&1; then
+      echo "ERROR: failed to generate ${PQ_TLS_ALG} Peer Gateway TLS certificate" >&2
+      exit 1
+    fi
   fi
-  if [ -f /etc/marvinos/peer-tls/key.pem ]; then
-    chown root:marvinos /etc/marvinos/peer-tls/key.pem /etc/marvinos/peer-tls/cert.pem
-    chmod 640 /etc/marvinos/peer-tls/key.pem
-    chmod 644 /etc/marvinos/peer-tls/cert.pem
+  if [ ! -f /etc/marvinos/peer-tls/cert.pem ] || [ ! -f /etc/marvinos/peer-tls/key.pem ]; then
+    echo "ERROR: Peer Gateway TLS cert/key missing after generation (${PQ_TLS_ALG})" >&2
+    exit 1
   fi
+  if ! openssl x509 -in /etc/marvinos/peer-tls/cert.pem -noout -text 2>/dev/null | grep -qE "Public Key Algorithm: (ML-DSA|SLH-DSA)"; then
+    echo "ERROR: Peer Gateway cert is not post-quantum (${PQ_TLS_ALG} required)" >&2
+    exit 1
+  fi
+  chown root:marvinos /etc/marvinos/peer-tls/key.pem /etc/marvinos/peer-tls/cert.pem
+  chmod 640 /etc/marvinos/peer-tls/key.pem
+  chmod 644 /etc/marvinos/peer-tls/cert.pem
 fi
 
 # Ensure marvinos can write peers/session state under /etc/marvinos and join shadow for PAM.

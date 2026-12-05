@@ -14,7 +14,9 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -45,7 +47,20 @@ PAM_SERVICE = os.environ.get("MARVINOS_PAM_SERVICE", "login")
 FILE_API_URL = os.environ.get("FILE_API_URL", "http://127.0.0.1:8090").rstrip("/")
 WHISPER_URL = os.environ.get("MARVINOS_WHISPER_URL", "http://127.0.0.1:9000").rstrip("/")
 TTS_URL = os.environ.get("MARVINOS_TTS_URL", "http://127.0.0.1:8000").rstrip("/")
-PEER_TOKEN = os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
+def _resolve_peer_token() -> str:
+    try:
+        from marvinos_common import secrets_store
+
+        return secrets_store.resolve_token(
+            inline=os.environ.get("MARVINOS_PEER_TOKEN"),
+            token_file=os.environ.get("MARVINOS_PEER_TOKEN_FILE"),
+            secret_name="peer-primary.token",
+        )
+    except Exception:
+        return os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
+
+
+PEER_TOKEN = _resolve_peer_token()
 PEER_URL = os.environ.get("MARVINOS_PEER_URL", "").strip().rstrip("/")
 HOST_MODE = os.environ.get("MARVINOS_MODE", "full").strip() or "full"
 _LOCAL_API_TOKEN = load_local_api_token()
@@ -441,14 +456,75 @@ async def proxy_tts(subpath: str, request: Request) -> Response:
     return await _proxy_ranked_service("tts", TTS_URL, subpath, request, timeout=120.0)
 
 
-if __name__ == "__main__":
-    import uvicorn
+class _TokenQueryRedactor(logging.Filter):
+    """Strip marvinos_token= values from uvicorn access logs (Referer/query leak)."""
 
-    uvicorn.run(
+    _re = re.compile(r"([?&]marvinos_token=)[^&\s\"]+", re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str) and "marvinos_token=" in record.msg.lower():
+                record.msg = self._re.sub(r"\1REDACTED", record.msg)
+            if record.args:
+                if isinstance(record.args, dict):
+                    record.args = {
+                        k: (
+                            self._re.sub(r"\1REDACTED", v)
+                            if isinstance(v, str) and "marvinos_token=" in v.lower()
+                            else v
+                        )
+                        for k, v in record.args.items()
+                    }
+                elif isinstance(record.args, tuple):
+                    record.args = tuple(
+                        self._re.sub(r"\1REDACTED", a)
+                        if isinstance(a, str) and "marvinos_token=" in a.lower()
+                        else a
+                        for a in record.args
+                    )
+        except Exception:
+            pass
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_TokenQueryRedactor())
+
+
+if __name__ == "__main__":
+    import sys
+
+    from uvicorn import Config, Server
+
+    from marvinos_common.peer_trust import (
+        PeerTrustError,
+        classical_kex_allowed,
+        ensure_openssl_pq_conf_env,
+        mlkem_groups_available,
+        server_tls_context,
+    )
+
+    ensure_openssl_pq_conf_env()
+    if not mlkem_groups_available() and classical_kex_allowed():
+        print(
+            "WARNING: MARVINOS_TLS_ALLOW_CLASSICAL_KEX=1 — starting without hybrid ML-KEM",
+            flush=True,
+        )
+    try:
+        ssl_ctx = server_tls_context(TLS_CERT_FILE, TLS_KEY_FILE, role="web")
+    except PeerTrustError as exc:
+        print(f"ERROR: {exc}", flush=True)
+        sys.exit(1)
+    except Exception as exc:
+        print(f"ERROR: PQ TLS server context failed ({exc})", flush=True)
+        sys.exit(1)
+
+    config = Config(
         app,
         host=WEB_BIND,
         port=WEB_PORT,
+        log_level="info",
         ssl_certfile=str(TLS_CERT_FILE),
         ssl_keyfile=str(TLS_KEY_FILE),
-        log_level="info",
     )
+    config.ssl = ssl_ctx
+    Server(config).run()

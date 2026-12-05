@@ -1837,45 +1837,40 @@ async def proxy_tts(subpath: str, request: Request) -> Response:
 
 
 if __name__ == "__main__":
-    import uvicorn
+    import sys
+
     from uvicorn import Config, Server
 
+    from marvinos_common.peer_trust import (
+        PeerTrustError,
+        classical_kex_allowed,
+        ensure_openssl_pq_conf_env,
+        mlkem_groups_available,
+        server_tls_context,
+    )
+
+    ensure_openssl_pq_conf_env()
+    if not mlkem_groups_available() and classical_kex_allowed():
+        print(
+            "WARNING: MARVINOS_TLS_ALLOW_CLASSICAL_KEX=1 — starting without hybrid ML-KEM",
+            flush=True,
+        )
     try:
-        from marvinos_common.peer_trust import (
-            ensure_openssl_pq_conf_env,
-            mlkem_groups_available,
-            server_tls_context,
-        )
-
-        conf = ensure_openssl_pq_conf_env()
-        if conf and not mlkem_groups_available():
-            print(
-                "WARNING: OPENSSL_CONF set but OpenSSL lacks ML-KEM TLS groups; "
-                "upgrade to OpenSSL 3.5+ for hybrid PQ key exchange",
-                flush=True,
-            )
-        ssl_ctx = server_tls_context(TLS_CERT_FILE, TLS_KEY_FILE)
+        ssl_ctx = server_tls_context(TLS_CERT_FILE, TLS_KEY_FILE, role="gateway")
+    except PeerTrustError as exc:
+        print(f"ERROR: {exc}", flush=True)
+        sys.exit(1)
     except Exception as exc:
-        print(f"WARNING: PQ TLS server context failed ({exc}); falling back to cert files", flush=True)
-        ssl_ctx = None
+        print(f"ERROR: PQ TLS server context failed ({exc})", flush=True)
+        sys.exit(1)
 
-    if ssl_ctx is not None:
-        config = Config(
-            app,
-            host=PEER_BIND,
-            port=PEER_PORT,
-            log_level="info",
-            ssl_certfile=str(TLS_CERT_FILE),
-            ssl_keyfile=str(TLS_KEY_FILE),
-        )
-        config.ssl = ssl_ctx
-        Server(config).run()
-    else:
-        uvicorn.run(
-            app,
-            host=PEER_BIND,
-            port=PEER_PORT,
-            ssl_certfile=str(TLS_CERT_FILE),
-            ssl_keyfile=str(TLS_KEY_FILE),
-            log_level="info",
-        )
+    config = Config(
+        app,
+        host=PEER_BIND,
+        port=PEER_PORT,
+        log_level="info",
+        ssl_certfile=str(TLS_CERT_FILE),
+        ssl_keyfile=str(TLS_KEY_FILE),
+    )
+    config.ssl = ssl_ctx
+    Server(config).run()

@@ -187,6 +187,12 @@ if [ -f /etc/marvinos/system.env ]; then
   if [ "${INSTALL_MODE}" = "thin" ]; then
     echo "MARVINOS_TTS_ESPEAK_ONLY=1" >> /etc/marvinos/system.env
   fi
+  # Persist classical-KEX break-glass so peer-gateway/web see it via EnvironmentFile.
+  sed -i '/^MARVINOS_TLS_ALLOW_CLASSICAL_KEX=/d' /etc/marvinos/system.env
+  if [ "${MARVINOS_TLS_ALLOW_CLASSICAL_KEX:-}" = "1" ]; then
+    echo "MARVINOS_TLS_ALLOW_CLASSICAL_KEX=1" >> /etc/marvinos/system.env
+    echo "    (break-glass: classical TLS KEX allowed — hybrid ML-KEM not enforced)"
+  fi
 fi
 
 systemctl daemon-reload
@@ -226,6 +232,13 @@ resolve_advertise_host() {
 }
 
 ADVERTISE_HOST="$(resolve_advertise_host)"
+
+# Externalize any leftover inline peer/fleet tokens into /etc/marvinos/secrets.
+if [ -x "${ROOT}/native/.venv/bin/python" ] && [ -f "${ROOT}/services/peer_gateway/cli.py" ]; then
+  echo "==> Migrating peer/fleet tokens into secrets store"
+  "${ROOT}/native/.venv/bin/python" "${ROOT}/services/peer_gateway/cli.py" secrets migrate >/dev/null 2>&1 \
+    || echo "    (secrets migrate skipped; run: sudo marvinos-peer secrets migrate)"
+fi
 
 write_unit_limit() {
   local unit="$1" high="$2" max="$3" swap="$4" tasks="$5"
@@ -270,15 +283,16 @@ apply_service_limits() {
 }
 
 if [ "${INSTALL_MODE}" = "thin" ]; then
-  echo "==> Configuring Thin Client mode (offloading GPU/Qdrant to a paired Provider)"
-  systemctl disable --now ollama.service marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service 2>/dev/null || true
+  echo "==> Configuring Thin Client mode (offloading GPU/Qdrant/vision to a paired Provider)"
+  systemctl disable --now ollama.service marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service marvinos-vision-indexer.service 2>/dev/null || true
   # Other units declare Wants= on these; mask so they are not pulled back in
   # (and crash-loop) on a thin client. Full mode unmasks them again.
   # (`systemctl mask` refuses while a real unit file exists in /etc/systemd/system.)
+  # Vision stays on the provider: thin hosts only run light FS + RAG workers.
   rm -f /etc/systemd/system/marvinos-qdrant.service /etc/systemd/system/marvinos-whisper.service \
-        /etc/systemd/system/marvinos-peer-gateway.service
+        /etc/systemd/system/marvinos-peer-gateway.service /etc/systemd/system/marvinos-vision-indexer.service
   systemctl daemon-reload
-  systemctl mask --now marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service >/dev/null 2>&1 || true
+  systemctl mask --now marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service marvinos-vision-indexer.service >/dev/null 2>&1 || true
   # Older thin installs masked TTS; thin clients now run a local espeak-ng TTS.
   systemctl unmask marvinos-tts.service >/dev/null 2>&1 || true
   systemctl reset-failed 'marvinos-*' >/dev/null 2>&1 || true
@@ -290,7 +304,6 @@ if [ "${INSTALL_MODE}" = "thin" ]; then
     marvinos-context-builder.service
     marvinos-indexer.service
     marvinos-rag-indexer.service
-    marvinos-vision-indexer.service
     marvinos-desktop-agent.service
     marvinos-fleet-sync.service
     marvinos-tts.service
@@ -299,7 +312,7 @@ if [ "${INSTALL_MODE}" = "thin" ]; then
   systemctl restart "${THIN_UNITS[@]}" || true
   sleep 2
   echo ""
-  echo "MarvinOS Thin Client is up (no local Ollama/Qdrant/Whisper; espeak-ng TTS runs locally)."
+  echo "MarvinOS Thin Client is up (no local Ollama/Qdrant/Whisper/vision; espeak-ng TTS runs locally)."
   echo "  File API:     http://127.0.0.1:8090/health"
   echo "  TTS:          http://127.0.0.1:8000/health (espeak-ng)"
   echo "  Web Console:  https://${ADVERTISE_HOST}:8444 (PAM login)"
@@ -320,8 +333,10 @@ if [ "${INSTALL_MODE}" = "thin" ]; then
 fi
 
 echo "==> Enabling and starting native services (Full + Provider mode)"
+# Undo thin-mode masks if this host is being promoted back to full.
+systemctl unmask marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service marvinos-vision-indexer.service >/dev/null 2>&1 || true
 apply_service_limits full
-systemctl enable ollama.service marvinos.target marvinos-peer-gateway.service >/dev/null
+systemctl enable ollama.service marvinos.target marvinos-peer-gateway.service marvinos-vision-indexer.service >/dev/null
 # apply-ollama-gpus (from install-systemd) already restarts primary + extras when GPUs exist.
 systemctl restart ollama.service || systemctl start ollama.service
 
