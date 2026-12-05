@@ -7,6 +7,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +33,9 @@ MAX_FLEET_LINKS = 8
 _lan_https_ctx_lock = threading.Lock()
 _lan_https_ctx_by_netloc: dict[str, ssl.SSLContext] = {}
 _lan_https_der_by_netloc: dict[str, bytes] = {}
+_attestation_ok_until: dict[str, float] = {}
+_attestation_lock = threading.Lock()
+_ATTESTATION_TTL_SEC = 60.0
 
 
 def normalize_ollama_url(url: str) -> str:
@@ -116,31 +120,44 @@ def assert_cert_not_expired(der: bytes, *, now: datetime | None = None) -> None:
 
 
 def lan_https_ssl_context(
-    url: str, *, refresh: bool = False, enforce_expiry: bool = False
+    url: str,
+    *,
+    refresh: bool = False,
+    enforce_expiry: bool = False,
+    expected_sha256: str | None = None,
 ) -> ssl.SSLContext:
-    """SSL context for remote HTTPS Ollama (self-signed / private CA OK).
+    """SSL context for remote HTTPS (self-signed / private CA OK).
 
     First contact is TOFU (fetch leaf with verification off), then pin that leaf
     with ``CERT_REQUIRED`` for all subsequent TLS handshakes to the same netloc.
+    Never returns a "verify disabled" mode — authenticity is the pinned leaf.
+    When ``expected_sha256`` is set, the fetched leaf must match (join/link pin).
     Expiry checks are off by default (``enforce_expiry=False``); callers can opt in.
     """
     parsed = urlparse(url)
     netloc = (parsed.netloc or "").lower()
     if not netloc or (parsed.scheme or "").lower() != "https":
         raise ValueError(f"lan_https_ssl_context requires https URL, got {url!r}")
-    cache_key = f"{netloc}|expiry={int(enforce_expiry)}"
+    want_fp = (expected_sha256 or "").strip().lower().replace(":", "")
+    cache_key = f"{netloc}|expiry={int(enforce_expiry)}|fp={want_fp[:16]}"
     with _lan_https_ctx_lock:
         if not refresh and cache_key in _lan_https_ctx_by_netloc:
             return _lan_https_ctx_by_netloc[cache_key]
         prior_der = _lan_https_der_by_netloc.get(netloc)
         der = _fetch_peer_cert_der(url)
+        got_fp = hashlib.sha256(der).hexdigest()
+        if want_fp and want_fp != got_fp:
+            raise ssl.SSLCertVerificationError(
+                f"LAN HTTPS certificate fingerprint mismatch for {netloc}: "
+                f"got {got_fp}, expected {want_fp}"
+            )
         if prior_der is not None and der != prior_der:
             # refresh_tls after a handshake error must not TOFU a replacement leaf
             # (classic MitM: RST → new cert → re-pin). Require the same DER.
             raise ssl.SSLCertVerificationError(
                 f"LAN HTTPS certificate changed for {netloc}: "
                 f"pinned {hashlib.sha256(prior_der).hexdigest()[:16]}…, "
-                f"got {hashlib.sha256(der).hexdigest()[:16]}… "
+                f"got {got_fp[:16]}… "
                 "(clear the pin only by restarting the service / clearing the TLS cache)"
             )
         if enforce_expiry:
@@ -153,6 +170,22 @@ def lan_https_ssl_context(
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_REQUIRED
         ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
+        # Fleet LLMWorker mTLS client cert (issued by marvinos-peer llmworker).
+        try:
+            from marvinos_common.llmworker import client_cert_paths
+
+            paths = client_cert_paths()
+            if paths is not None:
+                cert, key, _ca = paths
+                ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+        except Exception:
+            pass
+        try:
+            from marvinos_common.peer_trust import apply_pq_tls_groups
+
+            apply_pq_tls_groups(ctx)
+        except Exception:
+            pass
         _lan_https_ctx_by_netloc[cache_key] = ctx
         # Keep legacy netloc key for cache clears.
         _lan_https_ctx_by_netloc[netloc] = ctx
@@ -250,7 +283,16 @@ class OllamaClient:
 
         peer_token = token_for_url(self.base_url)
         if not peer_token:
-            env_token = os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
+            try:
+                from marvinos_common import secrets_store
+
+                env_token = secrets_store.resolve_token(
+                    inline=os.environ.get("MARVINOS_PEER_TOKEN"),
+                    token_file=os.environ.get("MARVINOS_PEER_TOKEN_FILE"),
+                    secret_name="peer-primary.token",
+                )
+            except Exception:
+                env_token = os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
             peer_url = os.environ.get("MARVINOS_PEER_URL", "").strip().rstrip("/")
             if env_token and (
                 "/peer/ollama" in self.base_url
@@ -265,10 +307,22 @@ class OllamaClient:
             headers["X-MarvinOS-Role"] = use_role
         if use_priority:
             headers["X-MarvinOS-Priority"] = use_priority
+        # Optional mTLS client cert for direct LLMWorker HTTPS (not peer/ollama path).
+        cert = None
+        if self.base_url.lower().startswith("https://") and "/peer/" not in self.base_url:
+            try:
+                from marvinos_common.llmworker import client_cert_paths
+
+                paths = client_cert_paths()
+                if paths is not None:
+                    cert = (str(paths[0]), str(paths[1]))
+            except Exception:
+                cert = None
         return httpx.Client(
             timeout=self.timeout if timeout is None else timeout,
             verify=verify,
             headers=headers or None,
+            cert=cert,
         )
 
     @staticmethod
@@ -296,6 +350,34 @@ class OllamaClient:
             )
         resp.raise_for_status()
 
+    def _ensure_attestation(self) -> None:
+        """Skip LLMWorker remotes whose integrity watchdog is not ok."""
+        if not self.base_url.lower().startswith("https://"):
+            return
+        if "/peer/" in self.base_url or is_loopback_url(self.base_url):
+            return
+        try:
+            from marvinos_common.llmworker import check_worker_attestation, client_cert_paths
+        except Exception:
+            return
+        if client_cert_paths() is None:
+            return
+        netloc = (urlparse(self.base_url).netloc or "").lower()
+        now = time.monotonic()
+        with _attestation_lock:
+            until = _attestation_ok_until.get(netloc, 0.0)
+            if until > now:
+                return
+        try:
+            verify = self._verify()
+            check_worker_attestation(self.base_url, timeout=5.0, verify=verify)
+        except Exception as exc:
+            raise RuntimeError(
+                f"LLMWorker attestation failed for {netloc}: {exc}"
+            ) from exc
+        with _attestation_lock:
+            _attestation_ok_until[netloc] = time.monotonic() + _ATTESTATION_TTL_SEC
+
     def _request(
         self,
         method: str,
@@ -307,6 +389,8 @@ class OllamaClient:
     ) -> httpx.Response:
         """HTTP call with TLS refresh / HTTP fallback for mislabeled https:// URLs."""
         timeout = kwargs.pop("timeout", None)
+        if path not in {"/healthz", "/fleet/attestation"}:
+            self._ensure_attestation()
         try:
             with self._http(
                 timeout=timeout, role=role, priority=priority

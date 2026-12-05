@@ -33,7 +33,11 @@ from net import Client
 from exclude_prefs import append_exclude_path_prefs, save_exclude_path_prefs
 from drive_health_dialog import show_drive_health_dialog
 from failed_queue_dialog import show_failed_queue_dialog
-from ollama_prefs import append_ollama_server_prefs, save_ollama_server_prefs
+from ollama_prefs import (
+    append_ollama_server_prefs,
+    save_ollama_server_prefs,
+    wire_llmworker_deploy_button,
+)
 from ops_dialog import show_ops_dialog
 from peer_prefs import append_peer_sharing_prefs
 
@@ -2230,6 +2234,9 @@ class FilesWindow(Adw.ApplicationWindow):
         )
         form.append(cap_spin)
         ollama_entries = append_ollama_server_prefs(form)
+        wire_llmworker_deploy_button(
+            ollama_entries, parent=self, client=self.client
+        )
         append_peer_sharing_prefs(
             form,
             client=self.client,
@@ -2247,8 +2254,8 @@ class FilesWindow(Adw.ApplicationWindow):
             whisper = whisper_entry.get_text().strip().rstrip("/")
             speech = speech_entry.get_text().strip().rstrip("/")
             check = file_api
-            if not check.startswith("https://") and not check.startswith("http://"):
-                self.notify("URL must start with http:// or https://")
+            if not check.startswith("https://") and not check.startswith("http://") and not check.startswith("unix://"):
+                self.notify("URL must start with http://, https://, or unix://")
                 return
             try:
                 search_cap = int(cap_spin.get_value())

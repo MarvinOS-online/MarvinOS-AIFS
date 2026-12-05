@@ -33,7 +33,11 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from config import default_wake_word
-from ollama_prefs import append_ollama_server_prefs, save_ollama_server_prefs
+from ollama_prefs import (
+    append_ollama_server_prefs,
+    save_ollama_server_prefs,
+    wire_llmworker_deploy_button,
+)
 from peer_prefs import append_peer_sharing_prefs
 from config import load as load_config
 from config import save as save_config
@@ -1903,6 +1907,9 @@ class ChatWindow(Adw.ApplicationWindow):
         speech_entry = Gtk.Entry(text=self.cfg.get("speech_url") or "http://127.0.0.1:8000")
         form.append(speech_entry)
         ollama_entries = append_ollama_server_prefs(form)
+        wire_llmworker_deploy_button(
+            ollama_entries, parent=self, client=self.client
+        )
         append_peer_sharing_prefs(
             form,
             client=self.client,

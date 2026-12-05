@@ -1,0 +1,131 @@
+# MarvinOS LLMWorker — fleet-only Ollama behind mTLS + integrity watchdog.
+# Publish bind defaults to all interfaces on :11443; override with LLMWORKER_PUBLISH
+# (e.g. LLMWORKER_PUBLISH=192.168.5.31:11443:443).
+
+services:
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "${LLMWORKER_PUBLISH:-11443:443}"
+    depends_on:
+      ollama:
+        condition: service_started
+      integrity-watchdog:
+        condition: service_started
+    entrypoint:
+      - /bin/sh
+      - /usr/local/bin/nginx-entrypoint.sh
+    environment:
+      LLMWORKER_INTEGRITY_INTERVAL: "${LLMWORKER_INTEGRITY_INTERVAL:-60}"
+      LLMWORKER_TLS_SANS: "${LLMWORKER_TLS_SANS:-DNS:localhost,DNS:ollama,IP:127.0.0.1}"
+      LLMWORKER_PQ_TLS_ALG: "${LLMWORKER_PQ_TLS_ALG:-mldsa87}"
+    volumes:
+      - ./certs:/certs:rw
+      - ./nginx:/nginx_repo_configs:ro
+      - ./nginx/html:/nginx_repo_html:ro
+      - ./scripts/NginxConfig.sh:/usr/local/bin/NginxConfig.sh:ro
+      - ./scripts/nginx-entrypoint.sh:/usr/local/bin/nginx-entrypoint.sh:ro
+      - ./integrity:/integrity:ro
+      - attestation:/run/attestation:rw
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - ollama-internal
+      - ollama-frontend
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_MODELS: "/root/.ollama/models"
+      OLLAMA_MAX_LOADED_MODELS: "${OLLAMA_MAX_LOADED_MODELS:-1}"
+      OLLAMA_NUM_PARALLEL: "${OLLAMA_NUM_PARALLEL:-1}"
+      OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-0}"
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_CONTEXT_LENGTH: "${OLLAMA_CONTEXT_LENGTH:-4096}"
+      OLLAMA_FLASH_ATTENTION: "1"
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics,video
+    gpus: all
+    mem_limit: "${OLLAMA_MEM_LIMIT:-16g}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - type: bind
+        source: ${OLLAMA_MODELS_HOST:-./data/ollama/models}
+        target: /root/.ollama/models
+        bind:
+          create_host_path: true
+      - ./vulkan-icd/nvidia_icd.json:/etc/vulkan/icd.d/nvidia_icd.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep ollama || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - ollama-internal
+      - ollama-egress
+
+  integrity-watchdog:
+    image: alpine:3.20
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/usr/local/bin/integrity-watchdog.sh"]
+    environment:
+      LLMWORKER_INTEGRITY_INTERVAL: "${LLMWORKER_INTEGRITY_INTERVAL:-60}"
+    volumes:
+      - ./scripts/integrity-watchdog.sh:/usr/local/bin/integrity-watchdog.sh:ro
+      - ./scripts/verify-integrity.sh:/usr/local/bin/verify-integrity.sh:ro
+      - ./scripts/NginxConfig.sh:/check/NginxConfig.sh:ro
+      - ./scripts/nginx-entrypoint.sh:/check/nginx-entrypoint.sh:ro
+      - ./nginx/nginx.conf:/check/nginx.conf:ro
+      - ./nginx/conf.d/ollama.conf:/check/ollama.conf:ro
+      - ./integrity:/integrity:ro
+      - attestation:/run/attestation:rw
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      - ollama-internal
+
+  pull-llm-ollama-models:
+    build:
+      context: ./
+      dockerfile: Dockerfile.pull-model
+    depends_on:
+      - ollama
+    networks:
+      - ollama-internal
+    restart: "no"
+
+networks:
+  ollama-internal:
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-ollama
+  ollama-frontend:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-ollama-front
+    ipam:
+      config:
+        - subnet: 172.30.44.0/24
+  ollama-egress:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-ollama-wan
+    ipam:
+      config:
+        - subnet: 172.30.45.0/24
+
+volumes:
+  attestation:

@@ -20,8 +20,7 @@ from typing import Any
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
-from marvinos_common import fleet_roster, peer_links  # noqa: E402
-from marvinos_common import desktop_users  # noqa: E402
+from marvinos_common import desktop_users, fleetworker, fleet_roster, peer_links  # noqa: E402
 from marvinos_common.peer_trust import (  # noqa: E402
     PeerTrustError,
     assert_join_target_allowed,
@@ -387,6 +386,43 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
     print("Give this one-time token to the peer host:")
     print(new_token)
     print("On that host: sudo marvinos-peer rotate-token --install '<token>'")
+    return 0
+
+
+def cmd_llmworker_init_ca(_args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer llmworker init-ca", file=sys.stderr)
+        return 1
+    try:
+        crt = llmworker.init_ca()
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"LLMWorker CA ready: {crt}")
+    print("Export for workers: sudo marvinos-peer llmworker export-ca > certs/clients/ca.crt")
+    return 0
+
+
+def cmd_llmworker_export_ca(_args: argparse.Namespace) -> int:
+    try:
+        sys.stdout.buffer.write(llmworker.export_ca())
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_llmworker_issue_client(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer llmworker issue-client --name <host>", file=sys.stderr)
+        return 1
+    try:
+        crt = llmworker.issue_client(args.name)
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Client certificate installed: {crt}")
+    print(f"Key + CA: {llmworker.CLIENT_DIR}")
     return 0
 
 
@@ -1035,6 +1071,16 @@ def main() -> int:
     p_allow.add_argument("--host", default="", help="Override advertised hostname/FQDN")
     p_allow.add_argument("--port", type=int, default=8443, help="Gateway port (default 8443)")
     p_allow.set_defaults(func=cmd_allow)
+
+    p_lw = sub.add_parser("llmworker", help="LLMWorker fleet mTLS CA / client enrollment")
+    lw_sub = p_lw.add_subparsers(dest="llmworker_cmd", required=True)
+    pl_init = lw_sub.add_parser("init-ca", help="Create the ML-DSA LLMWorker CA on this host")
+    pl_init.set_defaults(func=cmd_llmworker_init_ca)
+    pl_ex = lw_sub.add_parser("export-ca", help="Print the CA certificate (PEM) to stdout")
+    pl_ex.set_defaults(func=cmd_llmworker_export_ca)
+    pl_iss = lw_sub.add_parser("issue-client", help="Issue a client cert for this MarvinOS host")
+    pl_iss.add_argument("--name", required=True, help="Client CN (usually hostname -s)")
+    pl_iss.set_defaults(func=cmd_llmworker_issue_client)
 
     p_adu = sub.add_parser(
         "allow-desktop-user",

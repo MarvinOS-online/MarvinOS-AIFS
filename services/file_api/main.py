@@ -5169,6 +5169,27 @@ def ops_save_exclusions(req: ExclusionsUpdateRequest) -> dict[str, Any]:
     return {"status": "saved", "paths": cleaned, "count": len(cleaned), "units": units}
 
 
+@app.get("/ops/llmworker/deploy.zip")
+def ops_llmworker_deploy_zip() -> Response:
+    """Admin download: zip of Docker Extras/LLMWorker for deploying on another host."""
+    from marvinos_common import llmworker as _llmworker
+
+    try:
+        payload = _llmworker.build_deploy_zip()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"deploy zip failed: {exc}") from exc
+    return Response(
+        content=payload,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="marvinos-llmworker-deploy.zip"',
+            "Content-Length": str(len(payload)),
+        },
+    )
+
+
 @app.get("/ops/ollama-endpoints")
 def ops_get_ollama_endpoints() -> dict[str, Any]:
     """Read local GPU config + Ollama endpoints config (same files as desktop Connection)."""

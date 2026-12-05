@@ -310,6 +310,9 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
         <div id="ollama-gpus-box" style="display:flex;flex-direction:column;gap:6px"></div>
         <div id="ollama-local-box"></div>
         <div class="small"><strong>Remote Ollama servers (optional)</strong></div>
+        <div class="row" style="margin:4px 0">
+          <button id="llmworker-deploy-btn" type="button" title="Download compose/nginx/scripts zip to deploy on another GPU host">Download LLM worker deploy pack…</button>
+        </div>
         <div id="ollama-extras-box" style="display:flex;flex-direction:column;gap:6px"></div>
         <div class="row">
           <div class="spacer"></div>
@@ -1062,6 +1065,27 @@ function openConnModal(){
   loadPeers();
 }
 $('ollama-reload-btn').onclick = loadOllamaSettings;
+$('llmworker-deploy-btn').onclick = async ()=>{
+  try{
+    const r = await fetch('/api/file-api/ops/llmworker/deploy.zip');
+    if(r.status === 401){ showLogin(); throw new Error('Session expired'); }
+    if(!r.ok){
+      const txt = await r.text();
+      let msg = txt;
+      try{ const j = JSON.parse(txt); msg = j.detail || txt; }catch{}
+      throw new Error(msg || ('HTTP ' + r.status));
+    }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'marvinos-llmworker-deploy.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 5000);
+    toast('LLM worker deploy pack downloaded');
+  }catch(e){ toast('Deploy pack failed: '+e.message); }
+};
 $('peer-refresh-btn').onclick = loadPeers;
 $('conn-save-btn').onclick = async ()=>{
   localStorage.setItem('marvinos_cap', String(Math.max(1, Math.min(5000, Number($('pref-cap').value||50)))));
