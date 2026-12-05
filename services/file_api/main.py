@@ -34,7 +34,14 @@ from marvinos_common.access import (
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository, utc_now
 from marvinos_common import peer_links
-from marvinos_common.local_auth import TOKEN_HEADER, TOKEN_QUERY, load_local_api_token, token_matches
+from marvinos_common.local_auth import (
+    TOKEN_HEADER,
+    TOKEN_QUERY,
+    load_local_api_token,
+    query_token_allowed,
+    token_matches,
+    token_readable_by_user,
+)
 from marvinos_common.peer_trust import PeerTrustError, pin_provider_ca, trust_env_lines
 from marvinos_common.ollama_client import OllamaClient
 from marvinos_common.util import setup_logging
@@ -81,7 +88,10 @@ def _extract_local_token(request: Request) -> str:
     auth = (request.headers.get("authorization") or "").strip()
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.query_params.get(TOKEN_QUERY) or "").strip()
+    # Query tokens are only accepted on safe GET media paths (no /ops, no mutations).
+    if query_token_allowed(request.method, request.url.path):
+        return (request.query_params.get(TOKEN_QUERY) or "").strip()
+    return ""
 
 
 def _request_has_local_token(request: Request) -> bool:
@@ -104,6 +114,9 @@ def _parse_principal(request: Request) -> AccessPrincipal | None:
             uid = int(uid_raw)
         except ValueError:
             return None
+    # Never accept spoofed root via headers (ops bind to token-ACL users instead).
+    if uid == 0:
+        return None
     gids: list[int] = []
     if gids_raw:
         for part in gids_raw.split(","):
@@ -114,7 +127,8 @@ def _parse_principal(request: Request) -> AccessPrincipal | None:
                 gids.append(int(part))
             except ValueError:
                 return None
-    return AccessPrincipal.resolve(uid=uid, username=user_raw or None, gids=gids or None)
+    # For authorization, ignore client-supplied GIDs and resolve from the OS user.
+    return AccessPrincipal.resolve(uid=uid, username=user_raw or None, gids=None)
 
 
 def _path_is_public(path: str) -> bool:
@@ -166,7 +180,7 @@ async def user_access_middleware(request: Request, call_next) -> Response:
                 {
                     "detail": (
                         "Local API token required "
-                        f"(header {TOKEN_HEADER} or query {TOKEN_QUERY})"
+                        f"(header {TOKEN_HEADER}; query {TOKEN_QUERY} only on GET media)"
                     )
                 },
                 status_code=401,
@@ -194,17 +208,29 @@ async def user_access_middleware(request: Request, call_next) -> Response:
             settings.enforce_user_access
             and request.method.upper() != "OPTIONS"
             and _path_requires_admin(request.url.path)
-            and not principal_is_admin(principal)
         ):
-            return JSONResponse(
-                {
-                    "detail": (
-                        "Administrator privileges required "
-                        "(root or membership in sudo/marvinos-admin)"
-                    )
-                },
-                status_code=403,
-            )
+            if principal is None or not principal_is_admin(principal):
+                return JSONResponse(
+                    {
+                        "detail": (
+                            "Administrator privileges required "
+                            "(membership in sudo/marvinos-admin)"
+                        )
+                    },
+                    status_code=403,
+                )
+            # Token file ACL binds /ops to the desktop user setup authorized —
+            # prevents a stolen token + spoofed sudo identity from working.
+            if not token_readable_by_user(principal.username):
+                return JSONResponse(
+                    {
+                        "detail": (
+                            "Administrator identity is not authorized for the "
+                            "local API token (token ACL / owner mismatch)"
+                        )
+                    },
+                    status_code=403,
+                )
         return await call_next(request)
     finally:
         reset_current_principal(token)
@@ -3029,6 +3055,8 @@ class AskResponse(BaseModel):
     reused_context: bool = False
     local_intent: str | None = None
     opened_path: str | None = None
+    citations: list[dict[str, str]] = Field(default_factory=list)
+    grounded: bool = True
 
 
 AskStepCallback = Callable[[dict[str, Any]], None]
@@ -3870,11 +3898,19 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         ).strip()
         if not answer:
             answer = "I could not generate an answer from the available files."
+        from marvinos_common.ask_grounding import ask_citations, verify_ask_grounding
+
+        answer, grounded = verify_ask_grounding(
+            answer,
+            context or "",
+            selected_paths=selected,
+        )
+        citations = ask_citations(selected)
 
         log.info(
             f"ask retrieval_query={retrieval_query!r} mode={req.mode} "
             f"hits={len(search_result.results)} selected={len(selected)} "
-            f"reused={reused} sticky_context={use_sticky_context}"
+            f"reused={reused} sticky_context={use_sticky_context} grounded={grounded}"
         )
         result = AskResponse(
             question=req.question,
@@ -3886,6 +3922,8 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
             assembled_context=context or "",
             reused_sources=reused,
             reused_context=use_sticky_context,
+            citations=citations,
+            grounded=grounded,
         )
         yield {"type": "result", "data": result.model_dump()}
     except HTTPException as exc:
@@ -4398,15 +4436,18 @@ def ops_peer_status() -> dict[str, Any]:
         try:
             cert_p = Path(os.environ.get("MARVINOS_PEER_TLS_CERT", "/etc/marvinos/peer-tls/cert.pem"))
             local_verify: str | bool = str(cert_p) if cert_p.is_file() else False
+            admin_headers: dict[str, str] = {}
+            if _LOCAL_API_TOKEN:
+                admin_headers[TOKEN_HEADER] = _LOCAL_API_TOKEN
             with httpx.Client(verify=local_verify, timeout=3.0) as client:
                 # Prefer loopback HTTP if gateway also listens plain locally;
-                # otherwise hit the public HTTPS port with verify disabled.
+                # otherwise hit the public HTTPS port with local cert verify.
                 for url in (
                     "http://127.0.0.1:8443/peer/admin/status",
                     "https://127.0.0.1:8443/peer/admin/status",
                 ):
                     try:
-                        resp = client.get(url)
+                        resp = client.get(url, headers=admin_headers)
                         if resp.status_code == 200:
                             fair_share = resp.json()
                             break
@@ -4627,13 +4668,22 @@ def ops_fleet_invite(req: FleetInviteOpsRequest) -> dict[str, Any]:
 def ops_fleet_join(req: FleetJoinOpsRequest) -> dict[str, Any]:
     import socket
     from marvinos_common import fleet_roster
-    from marvinos_common.peer_trust import trust_env_lines
+    from marvinos_common.peer_trust import (
+        PeerTrustError,
+        assert_join_target_allowed,
+        tofu_pq_ssl_context,
+        trust_env_lines,
+    )
 
     provider = req.provider.strip().rstrip("/")
     if not provider:
         raise HTTPException(status_code=400, detail="Provider host or URL required")
     if not provider.startswith("http://") and not provider.startswith("https://"):
         provider = f"https://{provider}:8443"
+    try:
+        provider = assert_join_target_allowed(provider)
+    except PeerTrustError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     code = req.code.strip().upper()
     if not code:
         raise HTTPException(status_code=400, detail="Invite code required")
@@ -4650,8 +4700,6 @@ def ops_fleet_join(req: FleetJoinOpsRequest) -> dict[str, Any]:
             my_url = f"https://{my_url}:8443"
         tls_cert = Path(os.environ.get("MARVINOS_PEER_TLS_CERT", "/etc/marvinos/peer-tls/cert.pem"))
         cert_pem, cert_fp = fleet_roster.cert_pem_and_fingerprint(tls_cert)
-
-    from marvinos_common.peer_trust import PeerTrustError, tofu_pq_ssl_context
 
     try:
         tofu_ctx = tofu_pq_ssl_context(
@@ -4701,39 +4749,34 @@ def ops_fleet_join(req: FleetJoinOpsRequest) -> dict[str, Any]:
     except fleet_roster.FleetRosterError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Keep peer.env aligned for env-only consumers
+    # Keep peer.env aligned for env-only consumers (tokens live in secrets store).
+    from marvinos_common import secrets_store
+
     peer_env = Path(os.environ.get("MARVINOS_PEER_ENV", "/etc/marvinos/peer.env"))
     ca_path = fleet_roster.peer_ca_bundle_file()
     token = node["token"]
     collection = node["collection"]
-    lines = [
+    header = [
         f"# Fleet Group {node['fleet_id']} joined via {provider}",
         f"MARVINOS_PEER_ID={node['node_id']}",
         f"MARVINOS_PEER_URL={provider}",
-        f"MARVINOS_PEER_TOKEN={token}",
     ]
+    extra: list[str] = []
     if node["role"] == "thin":
-        lines.extend(
+        extra.extend(
             [
                 f"OLLAMA_BASE_URL={provider}/peer/ollama",
                 f"QDRANT_URI={provider}/peer/qdrant",
-                f"QDRANT_API_KEY={token}",
                 f"QDRANT_COLLECTION={collection}",
                 f"MARVINOS_WHISPER_URL={provider}/peer/whisper",
                 f"MARVINOS_TTS_URL={provider}/peer/tts",
             ]
         )
     if ca_path.is_file():
-        lines.extend(trust_env_lines(ca_path))
-    peer_env.parent.mkdir(parents=True, exist_ok=True)
-    peer_env.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(peer_env, 0o640)
-    try:
-        import grp
-
-        os.chown(peer_env, 0, grp.getgrnam("marvinos").gr_gid)
-    except Exception:
-        pass
+        extra.extend(trust_env_lines(ca_path))
+    secrets_store.write_peer_env(
+        peer_env, header_lines=header, token=token, extra_lines=extra
+    )
 
     _restart_fleet_dependents_later(include_gateway=(node["role"] == "thick"))
     return {
@@ -4858,14 +4901,24 @@ def ops_peer_allow(req: PeerAllowRequest) -> dict[str, Any]:
 def ops_peer_join(req: PeerJoinRequest) -> dict[str, Any]:
     import socket
 
+    from marvinos_common.peer_trust import (
+        PeerTrustError,
+        assert_join_target_allowed,
+        pin_provider_ca,
+        tofu_pq_ssl_context,
+        trust_env_lines,
+    )
+
     provider = (req.provider or "").strip().rstrip("/")
     code = (req.code or "").strip().upper()
     if not provider or not code:
         raise HTTPException(status_code=400, detail="Provider URL/host and pairing code required")
     if not provider.startswith("http://") and not provider.startswith("https://"):
         provider = f"https://{provider}:8443"
-
-    from marvinos_common.peer_trust import PeerTrustError, pin_provider_ca, tofu_pq_ssl_context, trust_env_lines
+    try:
+        provider = assert_join_target_allowed(provider)
+    except PeerTrustError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
         tofu_ctx = tofu_pq_ssl_context(
@@ -4917,18 +4970,19 @@ def ops_peer_join(req: PeerJoinRequest) -> dict[str, Any]:
         use_gpu=True,
     )
     if primary:
-        lines = [
+        from marvinos_common import secrets_store
+
+        header = [
             f"# Paired with {prov_host} ({provider}) at {utc_now()}",
             f"MARVINOS_PEER_ID={peer_id}",
             f"MARVINOS_PEER_URL={provider}",
-            f"MARVINOS_PEER_TOKEN={token}",
         ]
+        extra: list[str] = []
         if thin:
-            lines.extend(
+            extra.extend(
                 [
                     f"OLLAMA_BASE_URL={ollama_url}",
                     f"QDRANT_URI={provider}/peer/qdrant",
-                    f"QDRANT_API_KEY={token}",
                     f"QDRANT_COLLECTION={collection}",
                     f"MARVINOS_WHISPER_URL={provider}/peer/whisper",
                     f"MARVINOS_TTS_URL={provider}/peer/tts",
@@ -4939,17 +4993,18 @@ def ops_peer_join(req: PeerJoinRequest) -> dict[str, Any]:
                 ca_path, _fp = pin_provider_ca(provider, data.get("cert_sha256"))
             except PeerTrustError as exc:
                 raise HTTPException(status_code=502, detail=f"Pairing aborted: {exc}") from exc
-            lines.extend(trust_env_lines(ca_path))
+            extra.extend(trust_env_lines(ca_path))
         else:
-            lines.extend(
+            extra.extend(
                 [
                     f"# Full mode: local GPU kept; peer Ollama available at {ollama_url}",
                     f"MARVINOS_PEER_OLLAMA_URL={ollama_url}",
                     f"MARVINOS_PEER_COLLECTION={collection}",
                 ]
             )
-        peer_env.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.chmod(peer_env, 0o640)
+        secrets_store.write_peer_env(
+            peer_env, header_lines=header, token=token, extra_lines=extra
+        )
         try:
             import grp
 
