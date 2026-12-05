@@ -36,3 +36,7 @@ def test_file_api_stays_root_for_dac():
     """Loopback file API keeps root + CAP_DAC_READ_SEARCH — not a LAN TLS surface."""
     text = _unit_text("marvinos-file-api.service")
     assert "User=root" in text
+    assert "Group=marvinos" in text
+    assert "RuntimeDirectory=marvinos" in text
+    assert "MARVINOS_FILE_API_SOCK=/run/marvinos/file-api.sock" in text
+    assert "run-file-api.sh" in text

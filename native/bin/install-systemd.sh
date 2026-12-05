@@ -115,10 +115,46 @@ mkdir -p "${DATA_ROOT}/indexer/config" "${DATA_ROOT}/indexer/logs"
 chown root:marvinos "${DATA_ROOT}/indexer/config"
 find "${DATA_ROOT}/indexer/config" -type d -exec chmod 2770 {} +
 find "${DATA_ROOT}/indexer/config" -type f -exec chmod 0660 {} +
-if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && command -v setfacl >/dev/null 2>&1; then
-  setfacl -R -m "u:${SUDO_USER}:rwX" "${DATA_ROOT}/indexer/config"
-  setfacl -R -d -m "u:${SUDO_USER}:rwX" "${DATA_ROOT}/indexer/config"
-  setfacl -R -m "u:${SUDO_USER}:rX" "${DATA_ROOT}/indexer/logs"
+# Desktop users who may hold the local API token / connect to file-api.sock.
+# Always include SUDO_USER; also MARVINOS_DESKTOP_USERS=alice,bob (comma-separated).
+_DESKTOP_USERS=()
+if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+  _DESKTOP_USERS+=("${SUDO_USER}")
+fi
+if [ -n "${MARVINOS_DESKTOP_USERS:-}" ]; then
+  IFS=',' read -r -a _extra_users <<<"${MARVINOS_DESKTOP_USERS}"
+  for _u in "${_extra_users[@]}"; do
+    _u="$(echo "${_u}" | tr -d '[:space:]')"
+    [ -n "${_u}" ] || continue
+    _DESKTOP_USERS+=("${_u}")
+  done
+fi
+# de-dupe
+_DESKTOP_UNIQUE=()
+for _u in "${_DESKTOP_USERS[@]+"${_DESKTOP_USERS[@]}"}"; do
+  _seen=0
+  for _e in "${_DESKTOP_UNIQUE[@]+"${_DESKTOP_UNIQUE[@]}"}"; do
+    [ "${_e}" = "${_u}" ] && _seen=1 && break
+  done
+  [ "${_seen}" = 0 ] && _DESKTOP_UNIQUE+=("${_u}")
+done
+_DESKTOP_USERS=("${_DESKTOP_UNIQUE[@]+"${_DESKTOP_UNIQUE[@]}"}")
+
+if command -v setfacl >/dev/null 2>&1; then
+  for _u in "${_DESKTOP_USERS[@]+"${_DESKTOP_USERS[@]}"}"; do
+    if id "${_u}" >/dev/null 2>&1; then
+      setfacl -R -m "u:${_u}:rwX" "${DATA_ROOT}/indexer/config" || true
+      setfacl -R -d -m "u:${_u}:rwX" "${DATA_ROOT}/indexer/config" || true
+      setfacl -R -m "u:${_u}:rX" "${DATA_ROOT}/indexer/logs" || true
+      usermod -aG marvinos "${_u}" 2>/dev/null || true
+    fi
+  done
+fi
+# Remember setup user so revoke-desktop-user refuses to drop them without --force.
+if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+  mkdir -p /etc/marvinos
+  printf '%s\n' "${SUDO_USER}" >/etc/marvinos/setup-user
+  chmod 644 /etc/marvinos/setup-user
 fi
 # Databases: root:marvinos 0750 under /var/lib (never inside a user's home).
 install -d -o root -g marvinos -m 0750 "${DB_DIR}"
@@ -184,6 +220,14 @@ fi
 if ! grep -q '^MARVINOS_LOCAL_API_TOKEN_FILE=' /etc/marvinos/system.env; then
   echo "MARVINOS_LOCAL_API_TOKEN_FILE=/etc/marvinos/local-api.token" >>/etc/marvinos/system.env
 fi
+if ! grep -q '^MARVINOS_FILE_API_SOCK=' /etc/marvinos/system.env; then
+  echo "MARVINOS_FILE_API_SOCK=/run/marvinos/file-api.sock" >>/etc/marvinos/system.env
+fi
+if ! grep -q '^FILE_API_URL=' /etc/marvinos/system.env; then
+  echo "FILE_API_URL=http://localhost" >>/etc/marvinos/system.env
+fi
+# Drop legacy TCP file-api URL after UDS migration.
+sed -i 's|^FILE_API_URL=http://127.0.0.1:8090|FILE_API_URL=http://localhost|' /etc/marvinos/system.env || true
 chown root:marvinos /etc/marvinos/system.env
 chmod 640 /etc/marvinos/system.env
 
@@ -204,9 +248,13 @@ chmod 640 /etc/marvinos/local-api.token
 printf '%s\n' "${LOCAL_API_TOKEN}" >"${DATA_ROOT}/indexer/config/local-api.token"
 chown root:marvinos "${DATA_ROOT}/indexer/config/local-api.token"
 chmod 640 "${DATA_ROOT}/indexer/config/local-api.token"
-if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && command -v setfacl >/dev/null 2>&1; then
-  setfacl -m "u:${SUDO_USER}:r" /etc/marvinos/local-api.token || true
-  setfacl -m "u:${SUDO_USER}:r" "${DATA_ROOT}/indexer/config/local-api.token" || true
+if command -v setfacl >/dev/null 2>&1; then
+  for _u in "${_DESKTOP_USERS[@]+"${_DESKTOP_USERS[@]}"}"; do
+    if id "${_u}" >/dev/null 2>&1; then
+      setfacl -m "u:${_u}:r" /etc/marvinos/local-api.token || true
+      setfacl -m "u:${_u}:r" "${DATA_ROOT}/indexer/config/local-api.token" || true
+    fi
+  done
 fi
 
 # Also refresh native.env used by run-*.sh (quoted paths; secrets via FILE refs)
@@ -223,6 +271,8 @@ OLLAMA_BASE_URL=http://127.0.0.1:11434
 QDRANT_URI=http://127.0.0.1:6333
 QDRANT_API_KEY_FILE=/etc/marvinos/secrets/qdrant.api-key
 MARVINOS_LOCAL_API_TOKEN_FILE=/etc/marvinos/local-api.token
+MARVINOS_FILE_API_SOCK=/run/marvinos/file-api.sock
+FILE_API_URL=http://localhost
 RANKER_URL=http://127.0.0.1:8091
 CONTEXT_BUILDER_URL=http://127.0.0.1:8092
 DESKTOP_AGENT_URL=http://127.0.0.1:8765

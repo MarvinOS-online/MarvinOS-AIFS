@@ -1,0 +1,3692 @@
+#!/usr/bin/env python3
+"""MarvinOS Chat — independent copy of the Files client.
+
+Same search, ask, and file actions. This file does not import files_app,
+so edits here do not change MarvinOS Files.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import html
+import re
+import signal
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+import uuid
+import wave
+from difflib import SequenceMatcher
+from urllib.parse import quote
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Pango", "1.0")
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+from config import default_wake_word
+from ollama_prefs import append_ollama_server_prefs, save_ollama_server_prefs
+from peer_prefs import append_peer_sharing_prefs
+from config import load as load_config
+from config import save as save_config
+from context_dialog import show_context_dialog
+from markdown import to_pango
+from net import Client
+from wake_audio import (
+    RING_SECONDS,
+    KeywordSpotter,
+    MicRingBuffer,
+    completed_burst,
+    echo_cancel_active,
+    echo_cancel_routing_changed,
+    echo_cancel_source,
+    echo_cancel_start,
+    echo_cancel_stop,
+    echo_playback_args,
+    gate_abs_min,
+    write_wav_s16,
+)
+
+APP_ID = "com.marvinos.Chat"
+MODES = ("filesystem", "rag", "both")
+ASK_STEPS = ("search", "select", "context", "answer")
+
+
+def format_bytes(n) -> str:
+    if n is None:
+        return "—"
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "—"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def format_eta(seconds) -> str | None:
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    if seconds < 45:
+        return "under a minute"
+    if seconds < 3600:
+        return f"~{max(1, round(seconds / 60))} min"
+    if seconds < 86400:
+        hours = int(seconds // 3600)
+        minutes = round((seconds % 3600) / 60)
+        return f"~{hours}h {minutes}m" if minutes else f"~{hours}h"
+    days = int(seconds // 86400)
+    hours = round((seconds % 86400) / 3600)
+    return f"~{days}d {hours}h" if hours else f"~{days}d"
+
+
+def short_gpu(name: str) -> str:
+    text = (name or "").replace("NVIDIA ", "").replace("GeForce ", "").strip()
+    return text or "GPU"
+
+
+def format_gib(value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{number:.0f}G" if number >= 10 else f"{number:.1f}G"
+
+
+def format_host_load(data: dict) -> str:
+    cpu = data.get("cpu_model") or "CPU"
+    cpu_pct = data.get("cpu_percent")
+    cpu_bit = f"{float(cpu_pct):.0f}%" if cpu_pct is not None else "—"
+    ram = "—"
+    if data.get("ram_used_gib") is not None and data.get("ram_total_gib") is not None:
+        ram = f"{format_gib(data['ram_used_gib'])}/{format_gib(data['ram_total_gib'])} RAM"
+    gpu = data.get("gpu") or {}
+    if gpu.get("available"):
+        model = short_gpu(gpu.get("model") or gpu.get("name") or "")
+        util = f"{float(gpu.get('util_percent') or 0):.0f}%"
+        used = gpu.get("mem_used_mib")
+        total = gpu.get("mem_total_mib")
+        vram = "—"
+        if used is not None and total is not None:
+            vram = f"{float(used) / 1024:.1f}/{float(total) / 1024:.1f}G VRAM"
+        gpu_bit = f"{model} · {util} · {vram}"
+    else:
+        gpu_bit = "GPU —"
+    return f"{cpu} · {cpu_bit} · {ram} · {gpu_bit}"
+
+
+def is_image(item: dict) -> bool:
+    mime = str(item.get("mime_type") or "").lower()
+    return str(item.get("content_type") or "").lower() == "image" or mime.startswith("image/")
+
+
+def visible_tags(tags) -> list[str]:
+    if not isinstance(tags, list):
+        return []
+    return [tag for tag in tags if isinstance(tag, str) and not tag.startswith("meta:")]
+
+
+def access_bits(fs: dict) -> str:
+    bits = []
+    if fs.get("exists") is False:
+        bits.append("missing")
+    if fs.get("readable") is True:
+        bits.append("readable")
+    elif fs.get("readable") is False:
+        bits.append("not-readable")
+    if fs.get("mode_writable") is True:
+        bits.append("mode-writable")
+    elif fs.get("mode_writable") is False:
+        bits.append("mode-read-only")
+    if fs.get("writable") is True:
+        bits.append("container-writable")
+    elif fs.get("writable") is False:
+        bits.append("container-read-only")
+    text = ", ".join(bits) or "—"
+    if fs.get("error"):
+        text = f"{text} · {fs['error']}" if bits else str(fs["error"])
+    return text
+
+
+def filenames_in_text(text: str, sources: list[dict]) -> list[dict]:
+    blob = text or ""
+    hits = []
+    seen: set[str] = set()
+    ranked = sorted(
+        [row for row in sources if row.get("filename") and row.get("path")],
+        key=lambda row: len(str(row.get("filename"))),
+        reverse=True,
+    )
+    for src in ranked:
+        name = str(src["filename"])
+        key = name.lower()
+        if key in seen:
+            continue
+        if re.search(rf"(?:^|[^\w.-]){re.escape(name)}(?=$|[^\w.-])", blob, re.IGNORECASE):
+            seen.add(key)
+            hits.append(src)
+    return hits
+
+
+def selected_sources(data: dict) -> list[dict]:
+    results = data.get("results") or []
+    chosen = set(data.get("selected_paths") or [])
+    used = [row for row in results if row.get("path") in chosen or row.get("selected")]
+    if not used:
+        used = results[:5]
+    return [{**row, "selected": True} for row in used]
+
+
+def speakable(text: str) -> str:
+    """Plain text for the speech engine. The screen still shows the original answer."""
+    cleaned = re.sub(r"```.*?```", " ", text, flags=re.S)
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+    cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.M)
+    cleaned = cleaned.replace("**", "").replace("__", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+
+def normalize_spoken(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def flex_keyword_pattern(keyword: str) -> str:
+    """Match a wake word even when Whisper splits it ("Blackbox" ≈ "black box")."""
+    key = (keyword or "").strip()
+    compact = normalize_spoken(key)
+    if len(compact) >= 2:
+        return r"[\s\-']*".join(re.escape(ch) for ch in compact)
+    return re.escape(key).replace(r"\ ", r"[\s\-]*")
+
+
+def content_words(text: str) -> list[str]:
+    return [word for word in (text or "").split() if normalize_spoken(word)]
+
+
+def keyword_heard(transcript: str, keyword: str) -> bool:
+    words = (transcript or "").strip()
+    key = (keyword or "").strip()
+    if not words or not key:
+        return False
+    pattern = flex_keyword_pattern(key)
+    if re.search(rf"(?:^|[^\w]){pattern}(?:$|[^\w])", words, re.IGNORECASE):
+        return True
+    spoken = normalize_spoken(words)
+    target = normalize_spoken(key)
+    if not spoken or not target:
+        return False
+    if target in spoken:
+        return True
+    # Short utterances that are almost the wake word ("blackjack" ≈ "blackbox").
+    if len(spoken) <= max(len(target) + 5, 16):
+        if SequenceMatcher(None, spoken, target).ratio() >= 0.78:
+            return True
+    return False
+
+
+def any_keyword_heard(transcript: str, keywords: list[str]) -> str | None:
+    """Return the matched keyword/alias, preferring the longest match."""
+    ranked = sorted(
+        {str(item).strip() for item in keywords if str(item).strip()},
+        key=lambda item: len(normalize_spoken(item)),
+        reverse=True,
+    )
+    for key in ranked:
+        if keyword_heard(transcript, key):
+            return key
+    return None
+
+
+def strip_wake_word(transcript: str, keyword: str) -> str:
+    words = (transcript or "").strip()
+    key = (keyword or "").strip()
+    if not words or not key:
+        return words
+    pattern = flex_keyword_pattern(key)
+    cleaned = re.sub(rf"(?:^|[^\w]){pattern}(?:$|[^\w])", " ", words, count=1, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^[\s,.:;\-]+", "", cleaned)
+    cleaned = re.sub(r"[\s,.:;\-]+$", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned and normalize_spoken(cleaned) != normalize_spoken(words):
+        return cleaned
+    if cleaned and normalize_spoken(key) not in normalize_spoken(cleaned):
+        return cleaned
+    collapsed = normalize_spoken(words)
+    needle = normalize_spoken(key)
+    if needle and needle in collapsed:
+        # Wake word still present as a glued token — drop one flex occurrence.
+        cleaned = re.sub(rf"(?:^|[^\w]){pattern}(?:$|[^\w])", " ", words, count=1, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.:;-")
+        return cleaned
+    return words
+
+
+def strip_any_wake_word(transcript: str, keywords: list[str]) -> str:
+    matched = any_keyword_heard(transcript, keywords)
+    if not matched:
+        return (transcript or "").strip()
+    return strip_wake_word(transcript, matched)
+
+
+def merge_spoken_commands(*parts: str) -> str:
+    merged: list[str] = []
+    seen = ""
+    for part in parts:
+        text = re.sub(r"\s+", " ", (part or "").strip())
+        if not text:
+            continue
+        norm = normalize_spoken(text)
+        if not norm:
+            continue
+        if seen and (norm in seen or seen in norm):
+            if len(norm) > len(seen):
+                merged = [text]
+                seen = norm
+            continue
+        merged.append(text)
+        seen += norm
+    return " ".join(merged).strip()
+
+
+def _cache_dir() -> str:
+    path = os.path.join(os.path.expanduser("~"), ".cache", "marvinos")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def ensure_wake_beep() -> str:
+    path = os.path.join(_cache_dir(), "wake-ack.wav")
+    if os.path.isfile(path) and os.path.getsize(path) > 1000:
+        return path
+    # Two rising beeps — clear “I heard my name” cue.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=740:duration=0.09",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1175:duration=0.14",
+            "-filter_complex",
+            "[0][1]concat=n=2:v=0:a=1,volume=0.9",
+            path,
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return path
+
+
+def ensure_thinking_loop() -> str:
+    path = os.path.join(_cache_dir(), "thinking-computer.wav")
+    if os.path.isfile(path) and os.path.getsize(path) > 5000:
+        return path
+    # Soft 1960s computer bed: tremolo drone + tick beeps.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=180:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=980:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1480:duration=6",
+            "-filter_complex",
+            (
+                "[0]tremolo=f=7:d=0.8,volume=0.22[a];"
+                "[1]volume=0.09,afade=t=in:st=0:d=0.01,afade=t=out:st=0.05:d=0.02,"
+                "aloop=loop=20:size=2205,volume=0.55[b];"
+                "[2]volume=0.06,afade=t=in:st=0:d=0.01,afade=t=out:st=0.04:d=0.02,"
+                "aloop=loop=15:size=2940,volume=0.45[c];"
+                "[a][b][c]amix=inputs=3:duration=first:dropout_transition=0,volume=0.85"
+            ),
+            path,
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return path
+
+
+def play_wav(path: str) -> subprocess.Popen | None:
+    if not path or not os.path.isfile(path):
+        return None
+    for cmd in (
+        ["paplay", path],
+        ["pw-play", path],
+        ["mpv", "--no-video", "--really-quiet", path],
+    ):
+        try:
+            return subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            continue
+    return None
+
+
+def play_wake_ack() -> None:
+    """Audible acknowledgment that the wake word was recognized."""
+    path = ensure_wake_beep()
+    if play_wav(path) is not None:
+        return
+    sounds = [
+        "/usr/share/sounds/freedesktop/stereo/message.oga",
+        "/usr/share/sounds/freedesktop/stereo/bell.oga",
+        "/usr/share/sounds/freedesktop/stereo/complete.oga",
+    ]
+    for sound in sounds:
+        if os.path.isfile(sound) and play_wav(sound) is not None:
+            return
+
+
+def wav_rms(path: str) -> float:
+    try:
+        samples = _read_wav_mono_s16(path)[1]
+    except (OSError, wave.Error, struct.error, ValueError):
+        return 0.0
+    return _samples_rms(samples)
+
+
+def _samples_rms(samples: list[int] | list[float]) -> float:
+    if not samples:
+        return 0.0
+    total = 0.0
+    for sample in samples:
+        value = float(sample)
+        total += value * value
+    return (total / len(samples)) ** 0.5
+
+
+def _read_wav_mono_s16(path: str) -> tuple[int, list[int]]:
+    with wave.open(path, "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        if channels < 1 or width != 2:
+            raise ValueError("expected s16 wav")
+        frames = handle.readframes(handle.getnframes())
+    values = list(struct.unpack("<" + "h" * (len(frames) // 2), frames))
+    if channels == 1:
+        return rate, values
+    mono = [values[index] for index in range(0, len(values), channels)]
+    return rate, mono
+
+
+def _write_wav_mono_s16(path: str, samples: list[float] | list[int], rate: int = 16000) -> None:
+    clamped: list[int] = []
+    for sample in samples:
+        value = int(sample)
+        if value > 32767:
+            value = 32767
+        elif value < -32767:
+            value = -32767
+        clamped.append(value)
+    with wave.open(path, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(struct.pack("<" + "h" * len(clamped), *clamped))
+
+
+def default_sink_monitor_target() -> str:
+    return "@DEFAULT_AUDIO_SINK@.monitor"
+
+
+def estimate_echo_delay(mic: list[int], ref: list[int], max_delay: int = 5600, step: int = 4) -> int:
+    """Estimate how many samples later the speaker signal appears on the mic."""
+    import math
+
+    limit = min(len(mic), len(ref), 12000)
+    best_delay = 0
+    best_score: float | None = None
+    for delay in range(0, max_delay + 1, step):
+        chunk = mic[delay:limit]
+        ref_chunk = ref[: len(chunk)]
+        if len(chunk) < 200:
+            continue
+        mic_ds = chunk[::step]
+        ref_ds = ref_chunk[::step]
+        length = min(len(mic_ds), len(ref_ds))
+        if length < 50:
+            continue
+        mic_ds = mic_ds[:length]
+        ref_ds = ref_ds[:length]
+        dot = 0.0
+        mic_norm = 0.0
+        ref_norm = 0.0
+        for left, right in zip(mic_ds, ref_ds):
+            a = float(left)
+            b = float(right)
+            dot += a * b
+            mic_norm += a * a
+            ref_norm += b * b
+        score = dot / ((math.sqrt(mic_norm) + 1e-9) * (math.sqrt(ref_norm) + 1e-9))
+        if best_score is None or score > best_score:
+            best_score = score
+            best_delay = delay
+    return best_delay
+
+
+def nlms_echo_cancel(
+    mic: list[int],
+    ref: list[int],
+    filter_len: int = 256,
+    mu: float = 0.55,
+    delta: float = 1e-3,
+) -> list[float]:
+    """Normalized LMS acoustic echo cancellation using the speaker monitor as reference."""
+    count = min(len(mic), len(ref))
+    weights = [0.0] * filter_len
+    x_hist = [0.0] * filter_len
+    residual = [0.0] * count
+    cursor = 0
+    for index in range(count):
+        x_hist[cursor] = ref[index] / 32768.0
+        estimate = 0.0
+        power = 0.0
+        tap = cursor
+        for coeff in range(filter_len):
+            sample = x_hist[tap]
+            estimate += weights[coeff] * sample
+            power += sample * sample
+            tap -= 1
+            if tap < 0:
+                tap = filter_len - 1
+        desired = mic[index] / 32768.0
+        error = desired - estimate
+        residual[index] = error * 32768.0
+        scale = (mu * error) / (power + delta)
+        tap = cursor
+        for coeff in range(filter_len):
+            weights[coeff] += scale * x_hist[tap]
+            tap -= 1
+            if tap < 0:
+                tap = filter_len - 1
+        cursor = (cursor + 1) % filter_len
+    return residual
+
+
+def cancel_playback_echo(mic_path: str, ref_path: str, out_path: str) -> dict:
+    """Remove our own speaker playback from a mic capture using the sink monitor."""
+    rate, mic = _read_wav_mono_s16(mic_path)
+    _rate_ref, ref = _read_wav_mono_s16(ref_path)
+    if not mic:
+        _write_wav_mono_s16(out_path, [], rate)
+        return {"delay": 0, "mic_rms": 0.0, "ref_rms": 0.0, "res_rms": 0.0, "cancelled": True}
+    delay = estimate_echo_delay(mic, ref) if ref else 0
+    aligned = [0] * delay + list(ref)
+    if len(aligned) < len(mic):
+        aligned.extend([0] * (len(mic) - len(aligned)))
+    else:
+        aligned = aligned[: len(mic)]
+    residual = nlms_echo_cancel(mic, aligned) if any(aligned) else [float(v) for v in mic]
+    _write_wav_mono_s16(out_path, residual, rate)
+    return {
+        "delay": delay,
+        "mic_rms": _samples_rms(mic),
+        "ref_rms": _samples_rms(ref),
+        "res_rms": _samples_rms(residual),
+        "cancelled": True,
+    }
+
+
+def _stop_process(proc: subprocess.Popen | None, grace: float = 1.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=1.5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def kill_orphaned_recorders() -> int:
+    """Kill leftover pw-record jobs that can monopolize the microphone."""
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return 0
+    markers = (
+        "/tmp/marvinos-wake-",
+        "/tmp/marvinos-cmd-",
+        "/tmp/marvinos-voice-",
+        "/tmp/marvinos-barge-",
+        "/tmp/marvinos-aec-",
+        "/tmp/marvinos-spot-",
+        "marvinos-wake-",
+        "marvinos-cmd-",
+        "marvinos-voice-",
+        "marvinos-barge-",
+        "marvinos-aec-",
+        "marvinos-spot-",
+    )
+    pids: list[int] = []
+    for line in out.splitlines():
+        text = line.strip()
+        if "pw-record" not in text:
+            continue
+        if not any(marker in text for marker in markers):
+            continue
+        try:
+            pid = int(text.split(None, 1)[0])
+        except ValueError:
+            continue
+        if pid <= 0 or pid == os.getpid():
+            continue
+        pids.append(pid)
+    killed = 0
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed += 1
+        except OSError:
+            pass
+    if pids:
+        time.sleep(0.25)
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return killed
+
+
+def _pw_record_cmd(path: str, duration: float, *, target: str | None = None) -> list[str]:
+    cmd = ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16"]
+    target = target or echo_cancel_source()
+    if target:
+        cmd.extend(["--target", target])
+    cmd.append(path)
+    timeout_bin = "/usr/bin/timeout"
+    if os.path.isfile(timeout_bin):
+        cmd = [
+            timeout_bin,
+            "--signal=TERM",
+            "--kill-after=2",
+            f"{duration + 1.5:.1f}",
+            *cmd,
+        ]
+    return cmd
+
+
+def record_wav(
+    seconds: float,
+    path: str,
+    stop_event: threading.Event | None = None,
+    *,
+    cancel_echo: bool = False,
+) -> dict:
+    """Capture mic audio. Optionally cancel speaker playback via the sink monitor.
+
+    Always hard-stops recorders so orphans cannot hold the mic. Returns RMS stats;
+    when cancel_echo is True, `path` contains the echo-cancelled residual.
+    """
+    duration = max(0.2, float(seconds))
+    mic_path = path
+    ref_path = None
+    procs: list[subprocess.Popen] = []
+    if cancel_echo:
+        mic_path = f"{path}.mic.wav"
+        ref_path = f"{path}.ref.wav"
+        procs.append(
+            subprocess.Popen(
+                _pw_record_cmd(mic_path, duration),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        )
+        procs.append(
+            subprocess.Popen(
+                _pw_record_cmd(ref_path, duration, target=default_sink_monitor_target()),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        )
+    else:
+        procs.append(
+            subprocess.Popen(
+                _pw_record_cmd(mic_path, duration),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        )
+    try:
+        deadline = time.time() + duration
+        while time.time() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if all(proc.poll() is not None for proc in procs):
+                break
+            time.sleep(0.05)
+    finally:
+        for proc in procs:
+            _stop_process(proc, grace=0.8)
+
+    if cancel_echo and ref_path is not None:
+        if not os.path.isfile(mic_path) or os.path.getsize(mic_path) < 44:
+            for temp in (mic_path, ref_path):
+                try:
+                    os.remove(temp)
+                except OSError:
+                    pass
+            raise RuntimeError("Microphone capture failed")
+        if not os.path.isfile(ref_path) or os.path.getsize(ref_path) < 44:
+            # Monitor unavailable — fall back to raw mic rather than failing listen.
+            try:
+                with open(mic_path, "rb") as src, open(path, "wb") as dst:
+                    dst.write(src.read())
+            finally:
+                for temp in (mic_path, ref_path):
+                    try:
+                        os.remove(temp)
+                    except OSError:
+                        pass
+            level = wav_rms(path)
+            return {
+                "delay": 0,
+                "mic_rms": level,
+                "ref_rms": 0.0,
+                "res_rms": level,
+                "cancelled": False,
+            }
+        try:
+            stats = cancel_playback_echo(mic_path, ref_path, path)
+        finally:
+            for temp in (mic_path, ref_path):
+                try:
+                    os.remove(temp)
+                except OSError:
+                    pass
+        return stats
+
+    if not os.path.isfile(path) or os.path.getsize(path) < 44:
+        raise RuntimeError("Microphone capture failed")
+    level = wav_rms(path)
+    return {
+        "delay": 0,
+        "mic_rms": level,
+        "ref_rms": 0.0,
+        "res_rms": level,
+        "cancelled": False,
+    }
+
+
+def concat_wavs(paths: list[str], out_path: str) -> None:
+    if not paths:
+        raise RuntimeError("No audio to join")
+    if len(paths) == 1:
+        with open(paths[0], "rb") as src, open(out_path, "wb") as dst:
+            dst.write(src.read())
+        return
+    frames = []
+    params = None
+    for path in paths:
+        with wave.open(path, "rb") as handle:
+            if params is None:
+                params = handle.getparams()
+            frames.append(handle.readframes(handle.getnframes()))
+    with wave.open(out_path, "wb") as handle:
+        handle.setparams(params)
+        for chunk in frames:
+            handle.writeframes(chunk)
+
+
+def sink_is_muted() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["pactl", "get-sink-mute", "@DEFAULT_SINK@"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return "yes" in out.lower()
+
+
+def set_sink_mute(muted: bool) -> None:
+    value = "1" if muted else "0"
+    try:
+        subprocess.run(
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", value],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    except OSError:
+        pass
+    subprocess.run(
+        ["pactl", "set-sink-mute", "@DEFAULT_SINK@", value],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def run_bg(work, done):
+    def worker():
+        try:
+            result = work()
+        except Exception as exc:  # noqa: BLE001 — surface any API/network failure
+            GLib.idle_add(done, None, exc)
+            return
+        GLib.idle_add(done, result, None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+class ChatText(Gtk.TextView):
+    """Read-only conversation text: select, right-click Copy, but nothing can be pasted in."""
+
+    _TAG_RE = re.compile(r"(<[^>]+>)")
+
+    def __init__(self) -> None:
+        super().__init__(
+            editable=False,
+            cursor_visible=False,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            hexpand=True,
+        )
+        self.set_top_margin(4)
+        self.set_bottom_margin(4)
+        self.set_left_margin(8)
+        self.set_right_margin(8)
+        buf = self.get_buffer()
+        self._tags = {
+            "b": buf.create_tag("chat-bold", weight=Pango.Weight.BOLD),
+            "i": buf.create_tag("chat-italic", style=Pango.Style.ITALIC),
+            "tt": buf.create_tag("chat-mono", family="monospace"),
+        }
+
+    def set_text(self, text: str) -> None:
+        self.get_buffer().set_text(text or "")
+
+    def set_use_markup(self, _flag: bool) -> None:  # API parity with Gtk.Label
+        return
+
+    def set_markup(self, markup: str) -> None:
+        """Insert the Pango-style markup produced by markdown.to_pango, as formatted text."""
+        buf = self.get_buffer()
+        buf.set_text("")
+        open_tags: list = []
+        for piece in self._TAG_RE.split(markup or ""):
+            if not piece:
+                continue
+            if piece.startswith("<"):
+                name = piece.strip("<>/ ").split(None, 1)[0].lower() if piece.strip("<>/ ") else ""
+                closing = piece.startswith("</")
+                if name in ("br", "br/"):
+                    buf.insert(buf.get_end_iter(), "\n")
+                elif name in self._tags:
+                    if closing:
+                        if self._tags[name] in open_tags:
+                            open_tags.remove(self._tags[name])
+                    else:
+                        open_tags.append(self._tags[name])
+                continue
+            buf.insert_with_tags(buf.get_end_iter(), html.unescape(piece), *open_tags)
+
+class ChatWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="MarvinOS Chat")
+        self.set_default_size(1180, 780)
+        self.cfg = load_config()
+        self.client = Client.from_config(self.cfg)
+        self.results: list[dict] = []
+        self.ask_history: list[dict] = []
+        self.ask_paths: list[str] = []
+        self.ask_context = ""
+        self.search_context = ""
+        self._last_search_query = ""
+        self._ask_busy = False
+        self._voice_hold = False
+        self._record_proc = None
+        self._record_path = None
+        self._speech_proc = None
+        self._thinking_proc = None
+        self._ask_pending = None
+        self._source_rows: list[dict] = []
+        self._ask_from_voice = False
+        self._voice_input_pending = False
+        self._wake_stop = threading.Event()
+        self._wake_busy = False
+        self._wake_train = False
+        self._wake_muted_by_us = False
+        self._last_burst_wall = 0.0
+        self._ignore_bursts_before = 0.0
+        self._wake_thread = None
+        self._wake_ring: MicRingBuffer | None = None
+        self._wake_spotter = KeywordSpotter()
+        self._echo_follow_id = 0
+        # While True, wake listening ignores the mic (covers TTS synth + playback).
+        self._speaking = False
+        # Extra silence after our own audio so room echo cannot re-trigger the wake word.
+        self._wake_deaf_until = 0.0
+        # Free the mic if a previous Chat session left pw-record running.
+        kill_orphaned_recorders()
+        # Warm audio assets in the background so the first wake beep is instant.
+        threading.Thread(target=lambda: (ensure_wake_beep(), ensure_thinking_loop()), daemon=True).start()
+
+        self.toast = Adw.ToastOverlay()
+        self.set_content(self.toast)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.toast.set_child(root)
+
+        header = Adw.HeaderBar()
+        self.status_label = Gtk.Label(label="checking…")
+        self.status_label.add_css_class("dim-label")
+        header.pack_start(self.status_label)
+        self.wake_label = Gtk.Label(xalign=1)
+        self.wake_label.set_tooltip_text("Wake-word listener status")
+        header.pack_end(self.wake_label)
+        prefs_btn = Gtk.Button(label="Preferences")
+        prefs_btn.set_tooltip_text("Connection URL and wake-word settings")
+        prefs_btn.connect("clicked", lambda *_: self.show_prefs())
+        header.pack_end(prefs_btn)
+        menu = Gio.Menu()
+        menu.append("Rebuild filesystem index", "win.rebuild::fsi")
+        menu.append("Rebuild RAG embeddings", "win.rebuild::rag")
+        menu.append("Rebuild both", "win.rebuild::both")
+        menu.append("Find duplicates", "win.duplicates")
+        menu.append("Speak replies", "win.speak-replies")
+        menu.append("Preferences…", "win.prefs")
+        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic")
+        menu_btn.set_menu_model(menu)
+        header.pack_end(menu_btn)
+        root.append(header)
+        self.connect("close-request", self._on_close_request)
+
+        progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        progress_box.set_margin_start(16)
+        progress_box.set_margin_end(16)
+        progress_box.set_margin_top(8)
+        meta = Gtk.Box(spacing=12)
+        self.progress_label = Gtk.Label(label="Indexing…", xalign=0, hexpand=True)
+        self.host_label = Gtk.Label(label="CPU — · GPU — · RAM —", xalign=1)
+        self.host_label.add_css_class("caption")
+        self.host_label.add_css_class("dim-label")
+        meta.append(self.progress_label)
+        meta.append(self.host_label)
+        self.progress = Gtk.ProgressBar()
+        self.progress_detail = Gtk.Label(xalign=0)
+        self.progress_detail.add_css_class("caption")
+        self.progress_detail.add_css_class("dim-label")
+        self.progress_detail.set_wrap(True)
+        progress_box.append(meta)
+        progress_box.append(self.progress)
+        progress_box.append(self.progress_detail)
+        root.append(progress_box)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
+        paned.set_position(720)
+        self._build_conversation()
+        split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
+        split.set_position(280)
+        split.set_shrink_start_child(False)
+        split.set_start_child(self.ask_chat_block)
+        split.set_end_child(paned)
+        root.append(split)
+
+        left_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        self.left_scroll = left_scroll
+        left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        left.set_margin_start(16)
+        left.set_margin_end(12)
+        left.set_margin_top(12)
+        left.set_margin_bottom(16)
+        left_scroll.set_child(left)
+        paned.set_start_child(left_scroll)
+        paned.set_shrink_start_child(False)
+
+        left.append(self._build_ask())
+        left.append(self._build_search())
+        self.results_meta = Gtk.Label(xalign=0)
+        self.results_meta.add_css_class("dim-label")
+        left.append(self.results_meta)
+        self.results_box = Gtk.ListBox()
+        self.results_box.add_css_class("boxed-list")
+        self.results_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.results_box.connect("row-selected", self._on_result_selected)
+        left.append(self.results_box)
+
+        self.detail_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        self.detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.detail.set_margin_start(12)
+        self.detail.set_margin_end(16)
+        self.detail.set_margin_top(12)
+        self.detail.set_margin_bottom(16)
+        self.detail_scroll.set_child(self.detail)
+        paned.set_end_child(self.detail_scroll)
+        self._show_empty_detail()
+
+        self._speak_action = Gio.SimpleAction.new_stateful(
+            "speak-replies", None, GLib.Variant.new_boolean(bool(self.cfg.get("speak_replies")))
+        )
+        self._speak_action.connect("activate", self._on_speak_menu)
+        self.add_action(self._speak_action)
+        for name in ("rebuild", "duplicates", "prefs"):
+            action = Gio.SimpleAction.new(name, GLib.VariantType.new("s") if name == "rebuild" else None)
+            if name == "rebuild":
+                action.connect("activate", self._on_rebuild_action)
+            elif name == "duplicates":
+                action.connect("activate", lambda *_: self.show_duplicates())
+            else:
+                action.connect("activate", lambda *_: self.show_prefs())
+            self.add_action(action)
+
+        GLib.timeout_add_seconds(5, self._poll_status)
+        GLib.timeout_add_seconds(1, self._poll_load)
+        self._poll_status()
+        self._poll_load()
+        self._refresh_wake_label()
+        self._start_wake_listen()
+
+    def _build_conversation(self) -> None:
+        block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        block.set_margin_start(16)
+        block.set_margin_end(16)
+        block.set_margin_top(8)
+        heading = Gtk.Label(label="Conversation", xalign=0)
+        heading.add_css_class("heading")
+        scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(180)
+        chat = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        chat.set_margin_top(8)
+        chat.set_margin_bottom(8)
+        chat.set_margin_start(10)
+        chat.set_margin_end(10)
+        scroll.set_child(chat)
+        scroll.add_css_class("card")
+        block.append(heading)
+        block.append(scroll)
+        self.ask_chat_block = block
+        self.ask_chat_scroll = scroll
+        self.ask_chat = chat
+        self._show_chat_placeholder()
+
+    def _show_chat_placeholder(self) -> None:
+        self.ask_placeholder = Gtk.Label(label="Answers show up here.", xalign=0, wrap=True)
+        self.ask_placeholder.add_css_class("dim-label")
+        self.ask_chat.append(self.ask_placeholder)
+
+    def _build_ask(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        title = Gtk.Label(label="Ask your files", xalign=0)
+        title.add_css_class("heading")
+        box.append(title)
+
+        wake_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        wake_box.add_css_class("card")
+        wake_box.set_margin_top(4)
+        wake_box.set_margin_bottom(4)
+        wake_box.set_margin_start(8)
+        wake_box.set_margin_end(8)
+        wake_title = Gtk.Label(label="Always listen", xalign=0)
+        wake_title.add_css_class("heading")
+        wake_box.append(wake_title)
+        wake_row = Gtk.Box(spacing=8)
+        self.wake_listen_btn = Gtk.CheckButton(
+            label="Listen for wake word",
+            active=bool(self.cfg.get("wake_listen", True)),
+        )
+        self.wake_listen_btn.set_tooltip_text(
+            "Default: fuzzy-match your trained voice samples on a rolling mic buffer. "
+            "Whisper is only a fallback when no voice templates are enrolled."
+        )
+        self.wake_listen_btn.connect("toggled", self._on_wake_listen_toggled)
+        wake_row.append(self.wake_listen_btn)
+        wake_row.append(Gtk.Label(label="Wake word", xalign=0))
+        self.wake_word_entry = Gtk.Entry(text=self._wake_word(), hexpand=True)
+        self.wake_word_entry.set_placeholder_text(default_wake_word())
+        self.wake_word_entry.set_tooltip_text(
+            f"First-run default was this machine’s hostname at install "
+            f"({default_wake_word()}). It stays fixed unless you change it here."
+        )
+        wake_row.append(self.wake_word_entry)
+        wake_apply = Gtk.Button(label="Apply")
+        wake_apply.connect("clicked", lambda *_: self._apply_wake_settings())
+        wake_row.append(wake_apply)
+        train_btn = Gtk.Button(label="Train voice…")
+        train_btn.set_tooltip_text(
+            "Record your voice saying the wake word. Those samples are the primary trigger "
+            "(fuzzy audio match). Optional Whisper aliases are a fallback."
+        )
+        train_btn.connect("clicked", lambda *_: self.show_wake_train())
+        wake_row.append(train_btn)
+        test_btn = Gtk.Button(label="Hear once")
+        test_btn.set_tooltip_text("Record a short sample and show exactly what Whisper heard.")
+        test_btn.connect("clicked", lambda *_: self.test_wake_once())
+        wake_row.append(test_btn)
+        wake_box.append(wake_row)
+        self.wake_aliases_label = Gtk.Label(xalign=0, wrap=True)
+        self.wake_aliases_label.add_css_class("caption")
+        self.wake_aliases_label.add_css_class("dim-label")
+        wake_box.append(self.wake_aliases_label)
+        self.wake_status_main = Gtk.Label(xalign=0, wrap=True)
+        self.wake_status_main.add_css_class("dim-label")
+        wake_box.append(self.wake_status_main)
+        box.append(wake_box)
+
+        self.ask_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+        self.ask_view.set_left_margin(8)
+        self.ask_view.set_right_margin(8)
+        self.ask_view.set_top_margin(6)
+        self.ask_view.set_bottom_margin(6)
+        ask_scroll = Gtk.ScrolledWindow(min_content_height=72, max_content_height=120)
+        ask_scroll.set_child(self.ask_view)
+        ask_scroll.set_hexpand(True)
+        ask_scroll.add_css_class("card")
+        composer = Gtk.Box(spacing=8)
+        composer.append(ask_scroll)
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        side.set_valign(Gtk.Align.CENTER)
+        self.voice_button = Gtk.ToggleButton(label="Voice")
+        self.voice_button.set_tooltip_text("Record speech and put the words in this box")
+        self.voice_button.connect("toggled", self._on_voice_toggled)
+        self.voice_search = Gtk.Button(label="Search")
+        self.voice_search.add_css_class("suggested-action")
+        self.voice_search.set_tooltip_text("Search files for the text in this box")
+        self.voice_search.connect("clicked", lambda *_: self.search_from_voice())
+        self.speak_answer = Gtk.CheckButton(label="Speak", active=bool(self.cfg.get("speak_replies")))
+        self.speak_answer.set_tooltip_text(
+            "Show every answer and also play it with text-to-speech. "
+            "Keyword (voice) requests are always spoken. Same as the ☰ menu's Speak replies."
+        )
+        self.speak_answer.connect("toggled", self._on_speak_toggled)
+        side.append(self.voice_button)
+        side.append(self.voice_search)
+        side.append(self.speak_answer)
+        composer.append(side)
+        box.append(composer)
+
+        controls = Gtk.Box(spacing=8)
+        self.ask_mode = Gtk.DropDown.new_from_strings(["Both (filesystem + RAG)", "Filesystem", "RAG"])
+        self.ask_mode.set_selected(0)
+        self.ask_scope = Gtk.DropDown.new_from_strings(["This machine", "All fleet hosts"])
+        self.ask_scope.set_selected(0)
+        self.search_again = Gtk.CheckButton(label="Search again")
+        ask_btn = Gtk.Button(label="Ask")
+        ask_btn.add_css_class("suggested-action")
+        ask_btn.connect("clicked", lambda *_: self.submit_ask())
+        clear_btn = Gtk.Button(label="Clear context")
+        clear_btn.connect("clicked", lambda *_: self.clear_ask())
+        controls.append(self.ask_mode)
+        controls.append(self.ask_scope)
+        controls.append(self.search_again)
+        controls.append(ask_btn)
+        controls.append(clear_btn)
+        self.ask_button = ask_btn
+        box.append(controls)
+
+        self.ask_steps = Gtk.Box(spacing=8)
+        self.step_labels = {}
+        for step in ASK_STEPS:
+            label = Gtk.Label(label=step.capitalize())
+            label.add_css_class("caption")
+            label.add_css_class("dim-label")
+            self.step_labels[step] = label
+            self.ask_steps.append(label)
+        self.ask_step_text = Gtk.Label(xalign=0, hexpand=True)
+        self.ask_step_text.add_css_class("caption")
+        self.ask_steps.append(self.ask_step_text)
+        self.ask_steps.set_visible(False)
+        box.append(self.ask_steps)
+
+        self.ask_status = Gtk.Label(xalign=0)
+        self.ask_status.add_css_class("dim-label")
+        self.ask_status.set_wrap(True)
+        box.append(self.ask_status)
+
+        self.context_expander = Gtk.Expander(label="Context sent to model (0 chars)")
+        self.context_view = Gtk.TextView(
+            editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True
+        )
+        ctx_scroll = Gtk.ScrolledWindow(min_content_height=120, max_content_height=220)
+        ctx_scroll.set_child(self.context_view)
+        ctx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        copy_btn = Gtk.Button(label="Copy context")
+        copy_btn.set_halign(Gtk.Align.START)
+        copy_btn.connect("clicked", self._copy_context)
+        ctx_box.append(copy_btn)
+        ctx_box.append(ctx_scroll)
+        self.context_expander.set_child(ctx_box)
+        self.context_expander.set_visible(False)
+        box.append(self.context_expander)
+
+        self.sources_meta = Gtk.Label(xalign=0)
+        self.sources_meta.add_css_class("dim-label")
+        self.sources_box = Gtk.ListBox()
+        self.sources_box.add_css_class("boxed-list")
+        self.sources_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.sources_box.connect("row-selected", self._on_source_selected)
+        box.append(self.sources_meta)
+        box.append(self.sources_box)
+        return box
+
+    def _build_search(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        title = Gtk.Label(label="Search", xalign=0)
+        title.add_css_class("heading")
+        row = Gtk.Box(spacing=8)
+        self.query = Gtk.SearchEntry(placeholder_text="Search your files…", hexpand=True)
+        self.query.connect("activate", lambda *_: self.submit_search())
+        self.search_mode = Gtk.DropDown.new_from_strings(["Filesystem", "RAG", "Both"])
+        self.search_scope = Gtk.DropDown.new_from_strings(["This machine", "All fleet hosts"])
+        self.search_scope.set_selected(0)
+        self.rank = Gtk.CheckButton(label="Rank", active=True)
+        button = Gtk.Button(label="Search")
+        button.connect("clicked", lambda *_: self.submit_search())
+        self.view_search_context_btn = Gtk.Button(label="View context")
+        self.view_search_context_btn.set_tooltip_text(
+            "Show the exact context text that would be packed for this search"
+        )
+        self.view_search_context_btn.set_sensitive(False)
+        self.view_search_context_btn.connect("clicked", lambda *_: self.view_search_context())
+        row.append(self.query)
+        row.append(self.search_mode)
+        row.append(self.search_scope)
+        row.append(self.rank)
+        row.append(button)
+        row.append(self.view_search_context_btn)
+        box.append(title)
+        box.append(row)
+        return box
+
+    def notify(self, message: str) -> None:
+        self.toast.add_toast(Adw.Toast.new(message))
+
+    def _mode_value(self, dropdown: Gtk.DropDown, ask: bool) -> str:
+        labels = ["both", "filesystem", "rag"] if ask else ["filesystem", "rag", "both"]
+        return labels[dropdown.get_selected()]
+
+    def _poll_status(self) -> bool:
+        run_bg(lambda: self.client.request("GET", "/file-api/status", timeout=20), self._apply_status)
+        return True
+
+    def _poll_load(self) -> bool:
+        run_bg(lambda: self.client.request("GET", "/file-api/system/load", timeout=4), self._apply_load)
+        return True
+
+    def _apply_load(self, data, err) -> bool:
+        self.host_label.set_text("CPU — · GPU —" if err or not data else format_host_load(data))
+        return False
+
+    def _apply_status(self, status, err) -> bool:
+        if err or not status:
+            self.status_label.set_text("API offline")
+            self.progress_label.set_text("Status unavailable")
+            self.progress.set_fraction(0)
+            self.progress_detail.set_text(str(err) if err else "")
+            return False
+        waiting = int(status.get("files_waiting") or status.get("pending_jobs") or 0)
+        done = int(status.get("files_done") or 0)
+        total = int(status.get("total_files") or 0)
+        progress = float(status.get("progress_percent") or (100 if waiting == 0 else 0))
+        rag_waiting = int(status.get("rag_waiting") or 0)
+        vision_waiting = int(status.get("vision_waiting") or 0)
+        self.status_label.set_text(
+            f"{total} files · {waiting} waiting · monitor {status.get('monitor_status') or '?'}"
+        )
+        self.progress.set_fraction(max(0.0, min(1.0, progress / 100.0)))
+        eta = format_eta(status.get("eta_seconds"))
+        rate = status.get("index_rate_per_minute")
+        waiting_pct = float(status.get("waiting_percent") or 0)
+        pending_jobs = int(status.get("pending_jobs") or 0)
+        stages = status.get("progress_stages") or {}
+        if waiting > 0:
+            started = int(stages.get("index_started") or 0)
+            vision_started = int(stages.get("vision_started") or 0)
+            if vision_started > 0:
+                self.progress_label.set_text("Vision in progress")
+            elif started > 0:
+                self.progress_label.set_text("Indexing in progress")
+            elif vision_waiting > 0:
+                self.progress_label.set_text("Waiting for vision")
+            else:
+                self.progress_label.set_text("Indexing in progress")
+            self.progress.set_text(f"{progress:.1f}%" + (f" · {eta} left" if eta else " · estimating…"))
+            bits = [
+                f"{waiting} waiting ({waiting_pct:.1f}%)",
+                f"{done} complete",
+                f"{total} in index",
+            ]
+            if started + vision_started:
+                bits.append(f"{started + vision_started} started")
+            if vision_waiting:
+                bits.append(f"{vision_waiting} vision")
+            if rag_waiting:
+                bits.append(f"{rag_waiting} RAG")
+            if pending_jobs:
+                bits.append(f"{pending_jobs} jobs")
+            if rate:
+                bits.append(f"{float(rate):.1f}/min")
+            self.progress_detail.set_text(" · ".join(bits))
+        elif rag_waiting > 0:
+            self.progress_label.set_text("RAG embedding in progress")
+            self.progress.set_text(f"{progress:.1f}% indexed · {rag_waiting} RAG left")
+            self.progress_detail.set_text(
+                f"0 file waiting · {done} processed · {total} in index · {rag_waiting} RAG embedding (GPU)"
+            )
+        else:
+            self.progress_label.set_text("Index idle")
+            self.progress.set_text(f"{progress:.1f}% done")
+            self.progress_detail.set_text(f"0 waiting · {done} processed · {total} in index")
+        return False
+
+    def submit_search(self) -> None:
+        query = self.query.get_text().strip()
+        if not query:
+            return
+        self.results_meta.set_text("Searching…")
+        self.view_search_context_btn.set_sensitive(False)
+        self.search_context = ""
+        self._last_search_query = query
+        mode = self._mode_value(self.search_mode, ask=False)
+        scope = "fleet" if self.search_scope.get_selected() == 1 else "local"
+        rank = self.rank.get_active()
+
+        def work():
+            return self.client.request(
+                "GET",
+                "/file-api/search",
+                query={
+                    "q": query,
+                    "mode": mode,
+                    "scope": scope,
+                    "rank": str(rank).lower(),
+                    "limit": 25,
+                    "build_context": "true",
+                },
+                timeout=90,
+            )
+
+        run_bg(work, self._show_search)
+
+    def _show_search(self, data, err) -> bool:
+        if err or not data:
+            self.results_meta.set_text(f"Search failed: {err}")
+            self.view_search_context_btn.set_sensitive(False)
+            return False
+        rows = data.get("results") or []
+        self.search_context = data.get("context") or data.get("assembled_context") or ""
+        ctx_note = f" · {len(self.search_context)} context chars" if self.search_context else ""
+        self._fill_results(
+            rows,
+            f"{len(rows)} results · mode {data.get('mode')}{ctx_note}",
+        )
+        self.view_search_context_btn.set_sensitive(bool(self.search_context) or bool(rows))
+        return False
+
+    def view_search_context(self, *_args) -> None:
+        if self.search_context:
+            show_context_dialog(
+                self,
+                self.search_context,
+                title="Search context window",
+                subtitle=f"Query: {self._last_search_query or '(none)'} · {len(self.search_context)} characters",
+            )
+            return
+        query = self.query.get_text().strip() or self._last_search_query
+        if not query:
+            self.notify("Run a search first")
+            return
+        self.notify("Building context…")
+        mode = self._mode_value(self.search_mode, ask=False)
+        scope = "fleet" if self.search_scope.get_selected() == 1 else "local"
+        rank = self.rank.get_active()
+
+        def work():
+            return self.client.request(
+                "GET",
+                "/file-api/search",
+                query={
+                    "q": query,
+                    "mode": mode,
+                    "scope": scope,
+                    "rank": str(rank).lower(),
+                    "limit": 25,
+                    "build_context": "true",
+                },
+                timeout=180,
+            )
+
+        def done(data, err) -> bool:
+            if err or not data:
+                self.notify(f"Context failed: {err or 'no result'}")
+                return False
+            context = data.get("context") or data.get("assembled_context") or ""
+            self.search_context = context
+            self.view_search_context_btn.set_sensitive(True)
+            show_context_dialog(
+                self,
+                context,
+                title="Search context window",
+                subtitle=f"Query: {query} · {len(context)} characters",
+            )
+            return False
+
+        run_bg(work, done)
+
+    def _fill_results(self, rows: list[dict], meta: str) -> None:
+        self.results = rows
+        self.results_meta.set_text(meta)
+        if hasattr(self, "view_search_context_btn"):
+            self.view_search_context_btn.set_sensitive(
+                bool(self.search_context) or bool(rows)
+            )
+        self._clear_list(self.results_box)
+        if not rows:
+            if meta:
+                self.results_box.append(self._plain_row("No matches."))
+            self._show_empty_detail()
+            return
+        for item in rows:
+            self.results_box.append(self._result_row(item))
+
+    def _plain_row(self, text: str) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow(selectable=False)
+        label = Gtk.Label(label=text, xalign=0, margin_top=8, margin_bottom=8, margin_start=12, margin_end=12)
+        row.set_child(label)
+        return row
+
+    def _result_row(self, item: dict) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_margin_top(8)
+        box.set_margin_bottom(8)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        host_tag = f"[{item['host_name']}] " if item.get("host_name") else ""
+        name = Gtk.Label(label=host_tag + (item.get("filename") or "(unnamed)"), xalign=0)
+        name.add_css_class("heading")
+        path = Gtk.Label(label=item.get("path") or "", xalign=0, wrap=True, selectable=True)
+        path.add_css_class("caption")
+        path.add_css_class("dim-label")
+        summary = Gtk.Label(
+            label=item.get("summary") or item.get("snippet") or "No summary yet.",
+            xalign=0,
+            wrap=True,
+        )
+        chips = Gtk.Box(spacing=6)
+        for source in item.get("sources") or []:
+            chips.append(self._chip(str(source)))
+        if item.get("content_type"):
+            chips.append(self._chip(str(item["content_type"])))
+        if item.get("modified_time"):
+            chips.append(self._chip(str(item["modified_time"])))
+        if item.get("selected"):
+            chips.append(self._chip("selected"))
+        box.append(name)
+        box.append(path)
+        box.append(summary)
+        box.append(chips)
+        if item.get("path") or item.get("host_path"):
+            open_btn = Gtk.Button(label="Open on host")
+            open_btn.set_halign(Gtk.Align.START)
+            open_btn.connect("clicked", lambda _b, current=item: self.open_file(current))
+            box.append(open_btn)
+        if is_image(item) and item.get("id"):
+            picture = Gtk.Picture(can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN)
+            picture.set_size_request(-1, 96)
+            thumb = Gtk.Button()
+            thumb.set_child(picture)
+            thumb.set_tooltip_text("Open on host")
+            thumb.connect("clicked", lambda _b, current=item: self.open_file(current))
+            box.prepend(thumb)
+            self._load_thumb(item["id"], picture)
+        row.set_child(box)
+        return row
+
+    def _chip(self, text: str) -> Gtk.Widget:
+        label = Gtk.Label(label=text)
+        label.add_css_class("caption")
+        label.add_css_class("chip")
+        return label
+
+    def _load_thumb(self, file_id, picture: Gtk.Picture) -> None:
+        def work():
+            data, _ctype = self.client.bytes(f"/file-api/files/{quote(str(file_id))}/content", timeout=20)
+            return data
+
+        def done(data, err):
+            if err or not data:
+                return False
+            try:
+                picture.set_paintable(Gdk.Texture.new_from_bytes(GLib.Bytes.new(data)))
+            except GLib.Error:
+                pass
+            return False
+
+        run_bg(work, done)
+
+    def _clear_list(self, box: Gtk.ListBox) -> None:
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+
+    def _on_result_selected(self, _box, row) -> None:
+        if row is None:
+            return
+        index = row.get_index()
+        if index < 0 or index >= len(self.results):
+            return
+        item = self.results[index]
+        self.render_detail(item)
+        if item.get("id"):
+            run_bg(
+                lambda: self.client.request("GET", f"/file-api/files/{item['id']}", timeout=20),
+                lambda data, err, item=item: self._merge_detail(item, data, err),
+            )
+
+    def _merge_detail(self, item, data, err) -> bool:
+        if err or not data:
+            return False
+        item.update(data)
+        self.render_detail(item)
+        return False
+
+    def _show_empty_detail(self) -> None:
+        child = self.detail.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.detail.remove(child)
+            child = nxt
+        label = Gtk.Label(label="Select a result to inspect metadata.", xalign=0)
+        label.add_css_class("dim-label")
+        self.detail.append(label)
+
+    def render_detail(self, item: dict) -> None:
+        child = self.detail.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.detail.remove(child)
+            child = nxt
+        title = Gtk.Label(label=item.get("filename") or "(unnamed)", xalign=0, wrap=True)
+        title.add_css_class("title-2")
+        self.detail.append(title)
+        if is_image(item) and item.get("id"):
+            picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True)
+            picture.set_size_request(-1, 180)
+            thumb = Gtk.Button()
+            thumb.set_child(picture)
+            thumb.set_halign(Gtk.Align.START)
+            thumb.set_tooltip_text("Open on host")
+            thumb.connect("clicked", lambda *_: self.open_file(item))
+            self.detail.append(thumb)
+            self._load_thumb(item["id"], picture)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        fs = item.get("fs") or {}
+        owner = "—"
+        if fs.get("owner") is not None:
+            owner = str(fs.get("owner"))
+            if fs.get("uid") is not None:
+                owner += f" (uid {fs['uid']})"
+        group = "—"
+        if fs.get("group") is not None:
+            group = str(fs.get("group"))
+            if fs.get("gid") is not None:
+                group += f" (gid {fs['gid']})"
+        perms = f"{fs.get('permissions') or '—'} {fs.get('mode_octal') or ''}".strip()
+        size_label = format_bytes(item.get("size"))
+        disk_size = fs.get("size_bytes")
+        if disk_size is not None and disk_size != item.get("size"):
+            size_label += f" · disk {format_bytes(disk_size)}"
+        rag = item.get("rag_status") or "—"
+        qdrant_id = item.get("qdrant_document_id")
+        if qdrant_id:
+            rag = f"{rag} · {str(qdrant_id)[:24]}…"
+        prompts = (
+            f"summary {item.get('summary_prompt_version') or '—'} · "
+            f"vision {item.get('vision_prompt_version') or '—'}"
+        )
+        entities = item.get("visual_entities") or []
+        entity_text = (
+            "\n".join(
+                f"{ent.get('entity_id') or '?'} ({ent.get('kind') or '?'})"
+                + (f" — {ent['label']}" if ent.get("label") else "")
+                for ent in entities
+            )
+            or "—"
+        )
+        rows = [
+            ("Path", item.get("path") or "—"),
+            ("Host path", item.get("host_path") or "—"),
+            ("Type", item.get("content_type") or item.get("mime_type") or "—"),
+            ("Size", size_label),
+            ("Owner", owner),
+            ("Group", group),
+            ("Rights", perms or "—"),
+            ("Access", access_bits(fs)),
+            ("Disk mtime", fs.get("mtime") or "—"),
+            ("Indexed mtime", item.get("modified_time") or "—"),
+            ("Document date", item.get("document_date") or "—"),
+            ("Status", item.get("processing_status") or "—"),
+            ("Error", item.get("processing_error") or "—"),
+            ("RAG", rag),
+            ("Sources", ", ".join(item.get("sources") or []) or "—"),
+            ("Relevance", item.get("relevance_score")),
+            ("SHA-256", item.get("sha256") or "—"),
+            ("Indexed at", item.get("indexed_at") or "—"),
+            ("Updated at", item.get("updated_at") or "—"),
+            ("Prompts", prompts),
+            ("Tags", ", ".join(visible_tags(item.get("tags"))) or "—"),
+            ("Entities", entity_text),
+        ]
+        for index, (key, value) in enumerate(rows):
+            key_label = Gtk.Label(label=key, xalign=0)
+            key_label.add_css_class("dim-label")
+            val = Gtk.Label(label=str(value if value is not None else "—"), xalign=0, wrap=True, selectable=True)
+            val.set_hexpand(True)
+            grid.attach(key_label, 0, index, 1, 1)
+            grid.attach(val, 1, index, 1, 1)
+        self.detail.append(grid)
+        summary = Gtk.Label(
+            label=item.get("summary") or item.get("image_description") or "No summary.",
+            xalign=0,
+            wrap=True,
+            selectable=True,
+        )
+        self.detail.append(summary)
+        fact_title = Gtk.Label(label="Fact card", xalign=0)
+        fact_title.add_css_class("heading")
+        fact = Gtk.Label(
+            label=(item.get("fact_card") or "").strip() or "(no fact card)",
+            xalign=0,
+            wrap=True,
+            selectable=True,
+        )
+        self.detail.append(fact_title)
+        self.detail.append(fact)
+        actions = Gtk.Box(spacing=8)
+        actions.set_margin_top(8)
+        for label, handler in (
+            ("Open on host", lambda: self.open_file(item)),
+            ("Show in folder", lambda: self.reveal(item)),
+            ("Copy path", lambda: self.copy_text(item.get("host_path") or item.get("path") or "")),
+            ("Refresh metadata", lambda: self.refresh_meta(item)),
+            ("Reprocess", lambda: self.reprocess(item)),
+            ("Similar files", lambda: self.similar(item)),
+            ("Extracted text", lambda: self.show_text(item)),
+        ):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _b, fn=handler: fn())
+            actions.append(button)
+        self.detail.append(actions)
+
+    def open_file(self, item: dict) -> None:
+        candidates = []
+        for key in ("host_path", "path"):
+            value = str(item.get(key) or "").strip()
+            if value and value not in candidates:
+                candidates.append(value)
+        if not candidates:
+            self.notify("No path available for this result")
+            return
+
+        for path in candidates:
+            local = path[6:] if path.startswith("/host/") else path
+            if os.path.isfile(local):
+                try:
+                    subprocess.Popen(["xdg-open", local], start_new_session=True)
+                    self.notify(f"Opening {os.path.basename(local)}")
+                    return
+                except OSError as exc:
+                    self.notify(f"Open failed: {exc}")
+                    return
+
+        path = candidates[0]
+
+        def work():
+            return self.client.request("POST", "/file-api/open", json_body={"path": path}, timeout=20)
+
+        def done(data, err):
+            if err:
+                self.notify(f"Open failed: {err}")
+            else:
+                self.notify(f"Opened on host: {(data or {}).get('path') or item.get('filename') or 'file'}")
+            return False
+
+        run_bg(work, done)
+
+    def reveal(self, item: dict) -> None:
+        host = item.get("host_path") or ""
+        folder = os.path.dirname(host) if host else ""
+        if not folder or not os.path.isdir(folder):
+            self.notify("Host folder is not available on this machine")
+            return
+        subprocess.Popen(["xdg-open", folder], start_new_session=True)
+        self.notify(f"Opened folder {folder}")
+
+    def copy_text(self, text: str) -> None:
+        if not text:
+            self.notify("Nothing to copy")
+            return
+        self.get_clipboard().set(text)
+        self.notify("Copied")
+
+    def refresh_meta(self, item: dict) -> None:
+        if not item.get("id"):
+            self.notify("No indexed id for this result")
+            return
+        run_bg(
+            lambda: self.client.request("GET", f"/file-api/files/{item['id']}"),
+            lambda data, err: self._refreshed(item, data, err),
+        )
+
+    def _refreshed(self, item, data, err) -> bool:
+        if err or not data:
+            self.notify(f"Metadata failed: {err}")
+            return False
+        item.update(data)
+        self.render_detail(item)
+        self.notify("Metadata refreshed")
+        return False
+
+    def reprocess(self, item: dict) -> None:
+        path = item.get("path")
+        if not path:
+            self.notify("No path to reprocess")
+            return
+        run_bg(
+            lambda: self.client.request("POST", "/file-api/ops/reprocess", json_body={"path": path}),
+            lambda data, err: self._queued("Reprocess", data, err),
+        )
+
+    def similar(self, item: dict) -> None:
+        if not item.get("id"):
+            self.notify("No indexed id for this result")
+            return
+        run_bg(
+            lambda: self.client.request("GET", f"/file-api/files/{item['id']}/similar-entities", query={"limit": 25}),
+            self._show_similar,
+        )
+
+    def _show_similar(self, data, err) -> bool:
+        if err or not data:
+            self.notify(f"Similar files failed: {err}")
+            return False
+        rows = data.get("results") or []
+        self._fill_results(rows, f"{len(rows)} files sharing visual entities")
+        return False
+
+    def show_text(self, item: dict) -> None:
+        if not item.get("id"):
+            self.notify("No indexed id for this result")
+            return
+
+        def done(data, err):
+            if err or not data:
+                self.notify(f"Text failed: {err}")
+                return False
+            self._text_dialog(item.get("filename") or "Extracted text", data.get("text") or "")
+            return False
+
+        run_bg(lambda: self.client.request("GET", f"/file-api/files/{item['id']}/text"), done)
+
+    def _text_dialog(self, title: str, text: str) -> None:
+        window = Adw.Window(transient_for=self, modal=True, title=title, default_width=720, default_height=520)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(Adw.HeaderBar())
+        view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True)
+        view.get_buffer().set_text(text or "(no extracted text)")
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_child(view)
+        box.append(scroll)
+        window.set_content(box)
+        window.present()
+
+    def _queued(self, label, data, err) -> bool:
+        if err:
+            self.notify(f"{label} failed: {err}")
+        else:
+            self.notify(f"{label} queued")
+        return False
+
+    def _on_rebuild_action(self, _action, param) -> None:
+        mode = param.get_string() if param else "fsi"
+        dialog = Adw.MessageDialog.new(
+            self,
+            f"Rebuild {mode}?",
+            "Queues indexer work. Existing files stay on disk.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("ok", "Rebuild")
+        dialog.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def responded(_dlg, response):
+            if response == "ok":
+                run_bg(
+                    lambda: self.client.request("POST", "/file-api/ops/rebuild", json_body={"mode": mode}),
+                    lambda data, err: self._queued(f"Rebuild ({mode})", data, err),
+                )
+
+        dialog.connect("response", responded)
+        dialog.present()
+
+    def show_duplicates(self) -> None:
+        run_bg(
+            lambda: self.client.request("GET", "/file-api/duplicates", query={"limit": 100}, timeout=60),
+            self._duplicates_ready,
+        )
+
+    def _duplicates_ready(self, data, err) -> bool:
+        if err or not data:
+            self.notify(f"Duplicates failed: {err}")
+            return False
+        groups = data.get("groups") or []
+        window = Adw.Window(
+            transient_for=self,
+            modal=True,
+            title=f"Duplicates ({len(groups)})",
+            default_width=640,
+            default_height=520,
+        )
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(Adw.HeaderBar())
+        listing = Gtk.ListBox()
+        listing.add_css_class("boxed-list")
+        if not groups:
+            listing.append(self._plain_row("No duplicate groups."))
+        for group in groups:
+            names = ", ".join(member.get("filename") or member.get("path") or "?" for member in group.get("files") or [])
+            row = Gtk.ListBoxRow()
+            label = Gtk.Label(
+                label=f"{group.get('count')} copies · {(group.get('sha256') or '')[:12]}…\n{names}",
+                xalign=0,
+                wrap=True,
+                margin_top=8,
+                margin_bottom=8,
+                margin_start=12,
+                margin_end=12,
+            )
+            row.set_child(label)
+            listing.append(row)
+        def open_group(_listing, row):
+            index = row.get_index()
+            if index < 0 or index >= len(groups):
+                return
+            files = groups[index].get("files") or []
+            self._fill_results(files, f"{len(files)} copies of the same content")
+            window.close()
+
+        listing.connect("row-activated", open_group)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_child(listing)
+        box.append(scroll)
+        window.set_content(box)
+        window.present()
+        return False
+
+    def show_prefs(self) -> None:
+        window = Adw.Window(
+            transient_for=self,
+            modal=True,
+            title="Preferences",
+            default_width=560,
+            default_height=640,
+        )
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.append(Adw.HeaderBar())
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        form.set_margin_start(16)
+        form.set_margin_end(16)
+        form.set_margin_bottom(16)
+        form.append(Gtk.Label(label="File-api URL", xalign=0))
+        file_api_entry = Gtk.Entry(text=self.cfg.get("file_api_url") or "unix:///run/marvinos/file-api.sock")
+        form.append(file_api_entry)
+        form.append(Gtk.Label(label="Whisper URL", xalign=0))
+        whisper_entry = Gtk.Entry(text=self.cfg.get("whisper_url") or "http://127.0.0.1:9000")
+        form.append(whisper_entry)
+        form.append(Gtk.Label(label="Speech URL", xalign=0))
+        speech_entry = Gtk.Entry(text=self.cfg.get("speech_url") or "http://127.0.0.1:8000")
+        form.append(speech_entry)
+        ollama_entries = append_ollama_server_prefs(form)
+        append_peer_sharing_prefs(
+            form,
+            client=self.client,
+            run_bg=run_bg,
+            notify=self.notify,
+            copy_text=self.copy_text,
+        )
+        voice_heading = Gtk.Label(label="Voice (text-to-speech)", xalign=0)
+        voice_heading.add_css_class("heading")
+        form.append(voice_heading)
+        voice_note = Gtk.Label(
+            label=(
+                "Replies are spoken when you ask by keyword, or always when “Speak replies” "
+                "is on (☰ menu or the Speak box)."
+            ),
+            xalign=0,
+            wrap=True,
+        )
+        voice_note.add_css_class("caption")
+        form.append(voice_note)
+        form.append(Gtk.Label(label="Voice", xalign=0))
+        voice_ids: list[str] = []
+        voice_drop = Gtk.DropDown.new(Gtk.StringList.new(["Loading voices…"]), None)
+        voice_drop.set_sensitive(False)
+        form.append(voice_drop)
+        voice_status = Gtk.Label(xalign=0, wrap=True)
+        voice_status.add_css_class("caption")
+        voice_status.add_css_class("dim-label")
+        form.append(voice_status)
+        voice_test = Gtk.Button(label="Test voice")
+        voice_test.set_tooltip_text("Speak a short sample with the selected voice")
+        voice_test.set_halign(Gtk.Align.START)
+        form.append(voice_test)
+
+        def _apply_voices(data, err) -> bool:
+            if err or not isinstance(data, dict):
+                voice_drop.set_model(Gtk.StringList.new(["(speech service unavailable)"]))
+                voice_status.set_text(f"Could not load voices: {err or 'no response'}")
+                return False
+            items = [v for v in (data.get("voices") or []) if isinstance(v, dict)]
+            default_id = str(data.get("default") or "")
+            voice_ids[:] = ["", *[str(v.get("id") or "") for v in items]]
+            labels = [f"Default ({default_id or 'espeak'})"]
+            for v in items:
+                label = str(v.get("label") or v.get("id") or "voice")
+                if not v.get("available", True):
+                    label += " — not available"
+                labels.append(label)
+            voice_drop.set_model(Gtk.StringList.new(labels))
+            current = str(self.cfg.get("voice_id") or "")
+            voice_drop.set_selected(voice_ids.index(current) if current in voice_ids else 0)
+            voice_drop.set_sensitive(True)
+            piper_count = sum(1 for v in items if v.get("engine") == "piper")
+            voice_status.set_text(
+                f"{len(items)} voice(s) installed ({piper_count} Piper model(s)). "
+                "Add a Piper model by copying its .onnx and .json into the voices folder."
+            )
+            return False
+
+        run_bg(lambda: self.client.list_voices(), _apply_voices)
+
+        def on_test_voice(*_a):
+            idx = voice_drop.get_selected()
+            chosen = voice_ids[idx] if 0 <= idx < len(voice_ids) else ""
+            self._speak_preview(chosen or None)
+
+        voice_test.connect("clicked", on_test_voice)
+
+        wake_heading = Gtk.Label(label="Always listen / wake word", xalign=0)
+        wake_heading.add_css_class("heading")
+        form.append(wake_heading)
+        form.append(Gtk.Label(label="Wake word", xalign=0))
+        wake_entry = Gtk.Entry(text=str(self.cfg.get("wake_word") or default_wake_word()))
+        wake_entry.set_placeholder_text(default_wake_word())
+        form.append(wake_entry)
+        hint = Gtk.Label(
+            label=(
+                f"First-run default is this host’s name once ({default_wake_word()}); "
+                "it does not follow later hostname changes. Default wake trigger is fuzzy "
+                "matching against your trained voice samples; Whisper is the fallback."
+            ),
+            xalign=0,
+            wrap=True,
+        )
+        hint.add_css_class("dim-label")
+        form.append(hint)
+        wake_listen = Gtk.CheckButton(
+            label="Listen quietly for the wake word all the time",
+            active=bool(self.cfg.get("wake_listen", True)),
+        )
+        form.append(wake_listen)
+        form.append(Gtk.Label(label="Whisper fallback aliases (optional)", xalign=0))
+        aliases_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        aliases_view.set_left_margin(6)
+        aliases_view.set_right_margin(6)
+        aliases_view.set_top_margin(4)
+        aliases_view.set_bottom_margin(4)
+        aliases_view.get_buffer().set_text("\n".join(self._wake_aliases()))
+        aliases_scroll = Gtk.ScrolledWindow(min_content_height=90, max_content_height=160)
+        aliases_scroll.set_child(aliases_view)
+        aliases_scroll.add_css_class("card")
+        form.append(aliases_scroll)
+        alias_hint = Gtk.Label(
+            label="One phrase per line. Use Train voice… to enroll your voice (primary) and optional Whisper aliases.",
+            xalign=0,
+            wrap=True,
+        )
+        alias_hint.add_css_class("dim-label")
+        form.append(alias_hint)
+        train_row = Gtk.Box(spacing=8)
+        train_row.append(Gtk.Label(label="Say it this many times", xalign=0))
+        train_count = Gtk.SpinButton.new_with_range(3, 12, 1)
+        train_count.set_value(float(self.cfg.get("wake_train_count") or 5))
+        train_row.append(train_count)
+        train_btn = Gtk.Button(label="Train voice…")
+        train_btn.connect(
+            "clicked",
+            lambda *_: self.show_wake_train(parent=window, suggested_count=int(train_count.get_value())),
+        )
+        train_row.append(train_btn)
+        form.append(train_row)
+        save = Gtk.Button(label="Save")
+        save.add_css_class("suggested-action")
+        save.set_halign(Gtk.Align.END)
+
+        def on_save(*_args):
+            file_api = file_api_entry.get_text().strip().rstrip("/")
+            whisper = whisper_entry.get_text().strip().rstrip("/")
+            speech = speech_entry.get_text().strip().rstrip("/")
+            check = file_api
+            if not check.startswith("https://") and not check.startswith("http://"):
+                self.notify("URL must start with http:// or https://")
+                return
+            try:
+                ollama_urls = save_ollama_server_prefs(ollama_entries)
+            except (OSError, ValueError) as exc:
+                self.notify(f"Ollama servers not saved: {exc}")
+                return
+            wake = wake_entry.get_text().strip() or default_wake_word()
+            buf = aliases_view.get_buffer()
+            raw = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            aliases = self._normalize_alias_list(raw.splitlines(), primary=wake)
+            self.cfg["api_mode"] = "native"
+            self.cfg["file_api_url"] = file_api or "unix:///run/marvinos/file-api.sock"
+            self.cfg["whisper_url"] = whisper or "http://127.0.0.1:9000"
+            self.cfg["speech_url"] = speech or "http://127.0.0.1:8000"
+            picked = voice_drop.get_selected()
+            if voice_ids and 0 <= picked < len(voice_ids):
+                self.cfg["voice_id"] = voice_ids[picked]
+            self.cfg["wake_word"] = wake
+            self.cfg["wake_word_defaulted_from_hostname"] = False
+            self.cfg["wake_listen"] = wake_listen.get_active()
+            self.cfg["wake_aliases"] = aliases
+            self.cfg["wake_train_count"] = int(train_count.get_value())
+            save_config(self.cfg)
+            self.client = Client.from_config(self.cfg)
+            self.wake_listen_btn.set_active(bool(self.cfg["wake_listen"]))
+            self.wake_word_entry.set_text(wake)
+            self._refresh_wake_label()
+            if self.cfg["wake_listen"]:
+                self._start_wake_listen()
+            else:
+                self._stop_wake_listen()
+            shown = self.cfg["file_api_url"]
+            gpu_n = len(getattr(ollama_entries, "gpu_rows", None) or [])
+            extra = f" · {len(ollama_urls)} remote Ollama" if ollama_urls else ""
+            if gpu_n:
+                extra = f" · {gpu_n} local GPU(s)" + extra
+            self.notify(
+                f"Using {shown} · wake “{wake}” · {len(aliases)} alias(es){extra} · applying…"
+            )
+            window.close()
+
+            def restart_done(data, err) -> bool:
+                if err:
+                    self.notify(f"Prefs saved, but GPU/indexer apply failed: {err}")
+                else:
+                    ollama_units = (data or {}).get("ollama_units") or {}
+                    indexers = (data or {}).get("indexer_units") or (data or {}).get("units") or {}
+                    active = sum(1 for state in indexers.values() if state == "active")
+                    gpu_active = sum(1 for state in ollama_units.values() if state == "active")
+                    self.notify(
+                        f"Applied ({gpu_active} Ollama worker(s), {active}/{len(indexers)} indexers)"
+                    )
+                self._poll_status()
+                return False
+
+            def apply_work():
+                try:
+                    return self.client.request(
+                        "POST",
+                        "/file-api/ops/ollama-gpus",
+                        json_body={"restart_indexers": True},
+                        timeout=180,
+                    )
+                except Exception:
+                    return self.client.request(
+                        "POST",
+                        "/file-api/ops/indexer-services",
+                        json_body={"action": "restart", "unpause": True},
+                        timeout=180,
+                    )
+
+            run_bg(apply_work, restart_done)
+
+        save.connect("clicked", on_save)
+        form.append(save)
+        scroll.set_child(form)
+        box.append(scroll)
+        window.set_content(box)
+        window.present()
+
+    def _ask_buffer_text(self) -> str:
+        buf = self.ask_view.get_buffer()
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
+
+    def submit_ask(self, *, from_voice: bool | None = None) -> None:
+        if self._ask_busy:
+            return
+        question = self._ask_buffer_text()
+        if not question:
+            return
+        if from_voice is None:
+            from_voice = bool(self._voice_input_pending)
+        self._voice_input_pending = False
+        self._ask_from_voice = bool(from_voice)
+        search_again = self.search_again.get_active()
+        reuse_paths = [] if search_again else list(self.ask_paths)
+        reuse_context = "" if search_again else self.ask_context
+        history = [{"role": turn["role"], "content": turn["content"]} for turn in self.ask_history]
+        mode = self._mode_value(self.ask_mode, ask=True)
+        scope = "fleet" if self.ask_scope.get_selected() == 1 else "local"
+        self.ask_view.get_buffer().set_text("")
+        self.search_again.set_active(False)
+        pending = self._append_exchange(question)
+        self._ask_pending = pending
+        self._ask_busy = True
+        self._ask_log(
+            f"request question={question!r} from_voice={bool(from_voice)} scope={scope} "
+            f"search_again={search_again} reuse_paths={len(reuse_paths)} "
+            f"reuse_context_chars={len(reuse_context)} history_turns={len(history)}"
+        )
+        self.ask_button.set_sensitive(False)
+        self.ask_steps.set_visible(True)
+        self._set_step("search", "Searching files…" if not reuse_context else "Keeping previous context…")
+        self._start_thinking_sound()
+
+        def work():
+            final = None
+            error = None
+            try:
+                for line in self.client.iter_lines(
+                    "POST",
+                    "/file-api/ask/stream",
+                    json_body={
+                        "question": question,
+                        "mode": mode,
+                        "scope": scope,
+                        "limit": 12,
+                        "reuse_paths": reuse_paths,
+                        "reuse_context": reuse_context,
+                        "history": history,
+                        "search_again": search_again,
+                        "assistant_name": self._wake_word(),
+                    },
+                    timeout=600,
+                    accept="application/x-ndjson",
+                ):
+                    trimmed = line.strip()
+                    if not trimmed:
+                        continue
+                    try:
+                        event = json.loads(trimmed)
+                    except json.JSONDecodeError:
+                        continue
+                    if event.get("type") == "status":
+                        step = event.get("step") or "search"
+                        label = event.get("label") or step
+                        GLib.idle_add(self._set_step, step, label)
+                    elif event.get("type") == "result":
+                        final = event.get("data") or {}
+                    elif event.get("type") == "error":
+                        error = event.get("detail") or "Ask failed"
+                        break
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+            GLib.idle_add(self._finish_ask, question, pending, final, error)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ask_log(self, line: str) -> None:
+        """Append one line to ~/.local/state/marvinos/ask.log (for diagnosing wrong answers)."""
+        try:
+            path = Path.home() / ".local" / "state" / "marvinos" / "ask.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+        except OSError:
+            pass
+
+    def _append_exchange(self, question: str) -> dict:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        you = ChatText()
+        you.set_text(question)
+        you.add_css_class("card")
+        you.set_margin_top(6)
+        you.set_margin_bottom(6)
+        you.set_margin_start(8)
+        you.set_margin_end(8)
+        answer = ChatText()
+        answer.set_text("Thinking…")
+        box.append(Gtk.Label(label="You", xalign=0))
+        box.append(you)
+        role = Gtk.Label(label="Assistant", xalign=0)
+        box.append(role)
+        box.append(answer)
+        # Collapsed by default so long source names don't widen the window;
+        # expand to a vertical list of Open buttons.
+        sources_expander = Gtk.Expander(label="Sources")
+        sources_expander.set_hexpand(True)
+        sources_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sources_list.set_hexpand(True)
+        sources_expander.set_child(sources_list)
+        sources_expander.set_visible(False)
+        sources_expander.set_expanded(False)
+        box.append(sources_expander)
+        actions = Gtk.Box(spacing=8)
+        view_ctx = Gtk.Button(label="View context")
+        view_ctx.set_tooltip_text("Show the exact text passed into the model context window")
+        view_ctx.set_sensitive(False)
+        actions.append(view_ctx)
+        box.append(actions)
+        pending = {
+            "answer": answer,
+            "files": sources_list,
+            "sources_expander": sources_expander,
+            "view_context_btn": view_ctx,
+            "context": "",
+            "live": True,
+        }
+        view_ctx.connect(
+            "clicked",
+            lambda *_a, p=pending: self._view_exchange_context(p),
+        )
+        if self.ask_placeholder.get_parent() is self.ask_chat:
+            self.ask_chat.remove(self.ask_placeholder)
+        self.ask_chat.append(box)
+        self._reveal_chat()
+        return pending
+
+    def _set_step(self, step: str, label: str) -> bool:
+        self.ask_steps.set_visible(True)
+        current = ASK_STEPS.index(step) if step in ASK_STEPS else -1
+        for index, name in enumerate(ASK_STEPS):
+            widget = self.step_labels[name]
+            widget.remove_css_class("accent")
+            widget.remove_css_class("dim-label")
+            if index == current:
+                widget.add_css_class("accent")
+            elif current >= 0 and index < current:
+                pass
+            else:
+                widget.add_css_class("dim-label")
+        self.ask_step_text.set_text(label)
+        pending = self._ask_pending
+        if pending and pending.get("live"):
+            pending["answer"].set_use_markup(False)
+            pending["answer"].set_text(label or "Thinking…")
+        return False
+
+    def _finish_ask(self, question, pending, data, error) -> bool:
+        self._ask_busy = False
+        self.ask_button.set_sensitive(True)
+        pending["live"] = False
+        self._stop_thinking_sound()
+        # Keyword (voice) requests are always spoken; typed asks follow the Speak setting.
+        was_voice = bool(self._ask_from_voice)
+        speak_now = was_voice or self.speak_answer.get_active()
+        self._ask_from_voice = False
+        if error or not data:
+            pending["answer"].set_use_markup(False)
+            pending["answer"].set_text(f"Ask failed: {error or 'no result'}")
+            self.ask_status.set_text(f"Ask failed: {error or 'no result'}")
+            self._reveal_chat()
+            return False
+        used = selected_sources(data)
+        answer = data.get("answer") or "(empty answer)"
+        try:
+            pending["answer"].set_use_markup(True)
+            pending["answer"].set_markup(to_pango(answer))
+        except GLib.Error:
+            pending["answer"].set_use_markup(False)
+            pending["answer"].set_text(answer)
+        mentioned = filenames_in_text(answer, used)
+        self._source_buttons(
+            pending["files"],
+            mentioned or used,
+            expander=pending.get("sources_expander"),
+        )
+        self.ask_history.append({"role": "user", "content": question})
+        self.ask_history.append({"role": "assistant", "content": answer})
+        intent = data.get("local_intent")
+        # Only file answers carry sources/context into the next question. Health checks,
+        # opened files and chit-chat must not leak their text into an unrelated question.
+        if intent in ("health", "chat"):
+            self.ask_paths = []
+            self.ask_context = ""
+        else:
+            self.ask_paths = data.get("selected_paths") or [row.get("path") for row in used if row.get("path")]
+            self.ask_context = data.get("assembled_context") or ""
+        context = data.get("assembled_context") or ""
+        chars = data.get("context_chars") if data.get("context_chars") is not None else len(context)
+        pending["context"] = context
+        view_btn = pending.get("view_context_btn")
+        if view_btn is not None:
+            view_btn.set_sensitive(True)  # always viewable; explains when no files were used
+        self.context_expander.set_label(f"Context sent to model ({chars} chars)")
+        self.context_expander.set_visible(True)
+        self.context_view.get_buffer().set_text(context or "(no file context for this answer)")
+        self._ask_log(
+            f"answer question={question!r} intent={intent or 'files'} "
+            f"reused_context={bool(data.get('reused_context'))} "
+            f"sources={len(used)} context_chars={chars} answer={answer[:120]!r}"
+        )
+        reuse = []
+        if data.get("reused_context"):
+            reuse.append("kept context")
+        elif data.get("reused_sources"):
+            reuse.append("reused sources")
+        extra = f" · {', '.join(reuse)}" if reuse else ""
+        if intent == "health":
+            status_extra = " · health check"
+        elif intent == "open":
+            opened = data.get("opened_path") or (self.ask_paths[0] if self.ask_paths else "")
+            status_extra = f" · opened {os.path.basename(opened)}" if opened else " · open request"
+            if opened:
+                self.notify(f"Opened {os.path.basename(opened)}")
+        else:
+            status_extra = ""
+        self.ask_status.set_text(
+            f"mode {data.get('mode')} · {len(used)} source(s) · {chars} context chars{extra}{status_extra}"
+        )
+        self._set_step("answer", f"Done · {len(self.ask_paths)} source(s) · {chars} chars")
+        if speak_now:
+            self._play_answer(answer, reason="keyword request" if was_voice else "reply")
+        self.sources_meta.set_text(f"{len(used)} source file(s) used for this answer")
+        self._source_rows = used
+        self._clear_list(self.sources_box)
+        for item in used:
+            self.sources_box.append(self._result_row(item))
+        self._reveal_chat()
+        self._fill_results(used, f"{len(used)} source file(s) used · ask mode {data.get('mode')}")
+        return False
+
+    def _source_buttons(
+        self,
+        box: Gtk.Box,
+        sources: list[dict],
+        *,
+        expander: Gtk.Expander | None = None,
+    ) -> None:
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+        shown = sources[:8]
+        if expander is not None:
+            expander.set_label(
+                f"Sources ({len(shown)})" if shown else "Sources"
+            )
+            expander.set_visible(bool(shown))
+            expander.set_expanded(False)
+        else:
+            box.set_visible(bool(shown))
+        for src in shown:
+            name = str(src.get("filename") or "file")
+            button = Gtk.Button()
+            button.set_halign(Gtk.Align.FILL)
+            button.set_hexpand(True)
+            label = Gtk.Label(
+                label=f"Open {name}",
+                xalign=0,
+                hexpand=True,
+                ellipsize=Pango.EllipsizeMode.MIDDLE,
+            )
+            label.set_max_width_chars(48)
+            button.set_child(label)
+            button.set_tooltip_text(name)
+            button.connect("clicked", lambda _b, item=src: self.open_file(item))
+            box.append(button)
+
+    def _on_source_selected(self, _box, row) -> None:
+        if row is None:
+            return
+        index = row.get_index()
+        if index < 0 or index >= len(self._source_rows):
+            return
+        item = self._source_rows[index]
+        self.render_detail(item)
+        if item.get("id"):
+            run_bg(
+                lambda: self.client.request("GET", f"/file-api/files/{item['id']}", timeout=20),
+                lambda data, err, item=item: self._merge_detail(item, data, err),
+            )
+
+    def _reveal_chat(self) -> None:
+        def jump() -> bool:
+            adj = self.ask_chat_scroll.get_vadjustment()
+            adj.set_value(adj.get_upper())
+            return False
+
+        GLib.idle_add(jump)
+
+    def _view_exchange_context(self, pending: dict) -> None:
+        context = pending.get("context") or ""
+        if not context:
+            context = (
+                "(No file context for this answer: it was answered without searching your files, "
+                "for example a system status check or a general question.)"
+            )
+        show_context_dialog(
+            self,
+            context,
+            title="Ask context window",
+            subtitle=f"{len(context)} characters passed to the model",
+        )
+
+    def _copy_context(self, *_args) -> None:
+        buf = self.context_view.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+        if not text or text == "(empty context)":
+            self.notify("No context to copy")
+            return
+        self.copy_text(text)
+        self.notify("Context copied")
+
+    def _on_voice_toggled(self, button) -> None:
+        if self._voice_hold:
+            return
+        if button.get_active():
+            try:
+                self._start_recording()
+            except Exception as exc:  # noqa: BLE001 — mic/tool failures stay on screen
+                self._voice_hold = True
+                button.set_active(False)
+                self._voice_hold = False
+                button.set_label("Voice")
+                self.notify(f"Microphone failed: {exc}")
+                return
+            button.set_label("Stop")
+            self.notify("Listening… click Stop when you are done")
+            return
+        button.set_label("Voice")
+        self._stop_recording()
+
+    def _wake_word(self) -> str:
+        return str(self.cfg.get("wake_word") or default_wake_word()).strip() or default_wake_word()
+
+    def _wake_aliases(self) -> list[str]:
+        aliases = self.cfg.get("wake_aliases") or []
+        if not isinstance(aliases, list):
+            return []
+        return [str(item).strip() for item in aliases if str(item).strip()]
+
+    def _wake_keywords(self) -> list[str]:
+        primary = self._wake_word()
+        return [primary, *[alias for alias in self._wake_aliases() if alias.lower() != primary.lower()]]
+
+    def _normalize_alias_list(self, values: list[str], primary: str | None = None) -> list[str]:
+        primary_key = normalize_spoken(primary or self._wake_word())
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            text = re.sub(r"\s+", " ", str(raw or "").strip(" \t\r\n,.;:\"'"))
+            if not text:
+                continue
+            key = normalize_spoken(text)
+            if not key or key == primary_key or key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+        return out
+
+    def _set_speak_replies(self, on: bool) -> None:
+        """Single source of truth for 'speak every reply': saved config, ☰ menu, Speak box."""
+        on = bool(on)
+        self.cfg["speak_replies"] = on
+        save_config(self.cfg)
+        if getattr(self, "_speak_action", None) is not None:
+            self._speak_action.set_state(GLib.Variant.new_boolean(on))
+        box = getattr(self, "speak_answer", None)
+        if box is not None and box.get_active() != on:
+            box.handler_block_by_func(self._on_speak_toggled)
+            box.set_active(on)
+            box.handler_unblock_by_func(self._on_speak_toggled)
+        self.notify(f"Speak replies {'on' if on else 'off'}")
+
+    def _on_speak_toggled(self, button) -> None:
+        self._set_speak_replies(button.get_active())
+
+    def _on_speak_menu(self, action, _param) -> None:
+        current = bool(action.get_state().get_boolean())
+        self._set_speak_replies(not current)
+
+    def _speak_preview(self, voice: str | None) -> None:
+        """Speak a short sample with the given voice (Preferences → Test voice)."""
+        sample = f"Hi, I'm {self._wake_word()}. This is how I sound."
+
+        def work():
+            return self.client.synthesize(sample, voice=voice)
+
+        def done(audio, err):
+            if err or not audio:
+                self._speech_failed("voice test", str(err or "empty audio"))
+                return False
+            self._speech_log("voice test", True, f"{len(audio)} bytes")
+            self._play_mp3(audio)
+            return False
+
+        run_bg(work, done)
+
+    def _on_wake_listen_toggled(self, button) -> None:
+        self.cfg["wake_listen"] = button.get_active()
+        if not str(self.cfg.get("wake_word") or "").strip():
+            self.cfg["wake_word"] = default_wake_word()
+        save_config(self.cfg)
+        if self.cfg["wake_listen"]:
+            self._start_wake_listen()
+            self.notify(f"Always listening for “{self._wake_word()}”")
+        else:
+            self._stop_wake_listen()
+            self._refresh_wake_label()
+            self.notify("Wake listening off")
+
+    def _apply_wake_settings(self) -> None:
+        wake = self.wake_word_entry.get_text().strip() or default_wake_word()
+        self.wake_word_entry.set_text(wake)
+        self.cfg["wake_word"] = wake
+        # Explicit settings save — never treat this as a live hostname follow.
+        self.cfg["wake_word_defaulted_from_hostname"] = False
+        self.cfg["wake_listen"] = self.wake_listen_btn.get_active()
+        save_config(self.cfg)
+        self._wake_spotter.set_keywords(self._wake_keywords())
+        if self.cfg["wake_listen"]:
+            # Restart so a changed wake word / templates are picked up cleanly.
+            self._stop_wake_listen()
+            self._wake_thread = None
+            self._start_wake_listen()
+            self.notify(f"Listening for “{wake}”")
+        else:
+            self._stop_wake_listen()
+            self._refresh_wake_label()
+            self.notify(f"Wake word saved as “{wake}” (listening off)")
+
+    def _refresh_wake_label(self, detail: str | None = None) -> None:
+        aliases = self._wake_aliases()
+        if detail:
+            text = detail
+        elif not self.cfg.get("wake_listen", True):
+            text = "Wake listen off"
+        elif aliases:
+            text = f"Listening for “{self._wake_word()}” (+{len(aliases)} alias{'es' if len(aliases) != 1 else ''})…"
+        else:
+            text = f"Listening for “{self._wake_word()}”…"
+        self.wake_label.set_text(text)
+        if getattr(self, "wake_status_main", None) is not None:
+            self.wake_status_main.set_text(text)
+        if getattr(self, "wake_aliases_label", None) is not None:
+            templates = 0
+            try:
+                templates = int(self._wake_spotter.template_count)
+            except Exception:
+                templates = 0
+            bits = []
+            if templates:
+                bits.append(
+                    f"{templates} voice template{'s' if templates != 1 else ''} (primary)"
+                )
+            else:
+                bits.append("No voice templates yet — use Train voice…")
+            if aliases:
+                bits.append("Whisper aliases: " + ", ".join(aliases))
+            else:
+                bits.append("Whisper fallback aliases: none")
+            self.wake_aliases_label.set_text(" · ".join(bits))
+        if getattr(self, "wake_listen_btn", None) is not None:
+            desired = bool(self.cfg.get("wake_listen", True))
+            if self.wake_listen_btn.get_active() != desired:
+                self.wake_listen_btn.handler_block_by_func(self._on_wake_listen_toggled)
+                self.wake_listen_btn.set_active(desired)
+                self.wake_listen_btn.handler_unblock_by_func(self._on_wake_listen_toggled)
+        if getattr(self, "wake_word_entry", None) is not None:
+            current = self.wake_word_entry.get_text().strip()
+            wanted = self._wake_word()
+            if current != wanted and not self.wake_word_entry.has_focus():
+                self.wake_word_entry.set_text(wanted)
+
+    def _set_wake_status(self, detail: str) -> None:
+        GLib.idle_add(self._refresh_wake_label, detail)
+
+    def _start_wake_listen(self) -> None:
+        if not self.cfg.get("wake_listen", True):
+            self._stop_wake_listen()
+            self._refresh_wake_label()
+            return
+        if self._wake_thread is not None and self._wake_thread.is_alive() and not self._wake_stop.is_set():
+            self._refresh_wake_label()
+            return
+        self._wake_stop.set()
+        if self._wake_thread is not None and self._wake_thread.is_alive():
+            self._wake_thread.join(timeout=1.5)
+        if self._wake_ring is not None:
+            self._wake_ring.stop()
+            self._wake_ring = None
+        kill_orphaned_recorders()
+        self._wake_spotter.set_keywords(self._wake_keywords())
+        self._wake_stop.clear()
+        if self.cfg.get("echo_cancel", True):
+            # Cancels our own speech from the mic. Follows the desktop's output; never changes it.
+            try:
+                echo_cancel_start()
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            try:
+                echo_cancel_stop()
+            except Exception:  # noqa: BLE001
+                pass
+        # The canceller makes speech much quieter; pick the burst gate to match.
+        self._wake_abs_min = gate_abs_min(bool(echo_cancel_source()))
+        self._wake_ring = MicRingBuffer(seconds=RING_SECONDS)
+        self._wake_ring.start()
+        self._wake_thread = threading.Thread(target=self._wake_loop, daemon=True)
+        self._wake_thread.start()
+        self._refresh_wake_label()
+        if not self._echo_follow_id:
+            self._echo_follow_id = GLib.timeout_add_seconds(2, self._echo_follow_tick)
+
+    def _echo_follow_tick(self) -> bool:
+        """Rebuild the canceller when the desktop's output or mic changes (e.g. HDMI <-> S/PDIF)."""
+        alive = self._wake_thread is not None and self._wake_thread.is_alive() and not self._wake_stop.is_set()
+        if not alive:
+            self._echo_follow_id = 0
+            return False
+        if self.cfg.get("echo_cancel", True) and echo_cancel_routing_changed():
+            self._stop_wake_listen()
+            self._wake_thread = None
+            self._start_wake_listen()
+            self.notify("Output changed: echo cancellation now follows it")
+        return True
+
+    def _stop_wake_listen(self) -> None:
+        self._wake_stop.set()
+        self._restore_speakers()
+        if self._wake_thread is not None and self._wake_thread.is_alive():
+            self._wake_thread.join(timeout=2.0)
+        if self._wake_ring is not None:
+            self._wake_ring.stop()
+            self._wake_ring = None
+        kill_orphaned_recorders()
+        try:
+            echo_cancel_stop()  # restore the original default output, unload the canceller
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_close_request(self, *_args) -> bool:
+        self._stop_thinking_sound()
+        self._stop_wake_listen()
+        if self._record_proc is not None:
+            _stop_process(self._record_proc, grace=0.5)
+            self._record_proc = None
+        return False
+
+    def _mute_speakers(self) -> None:
+        if echo_cancel_active():
+            return  # the canceller removes our playback from the mic; no need to silence speakers
+        if sink_is_muted():
+            self._wake_muted_by_us = False
+            return
+        set_sink_mute(True)
+        self._wake_muted_by_us = True
+        self._stop_speech(deaf_seconds=0.0)
+
+    def _restore_speakers(self) -> None:
+        if self._wake_muted_by_us:
+            set_sink_mute(False)
+            self._wake_muted_by_us = False
+
+    def _stop_speech(self, *, deaf_seconds: float = 0.4) -> None:
+        """Hard-stop TTS so barge-in can take the mic immediately."""
+        proc = self._speech_proc
+        self._speech_proc = None
+        self._speaking = False
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.8)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        if deaf_seconds > 0:
+            self._deaf_wake_for(deaf_seconds)
+
+    def _tts_playing(self) -> bool:
+        return self._speaking or (
+            self._speech_proc is not None and self._speech_proc.poll() is None
+        )
+
+    def _own_audio_active(self) -> bool:
+        """True while Chat is making sound the mic could hear as a wake word."""
+        if self._tts_playing():
+            return True
+        if time.time() < self._wake_deaf_until:
+            return True
+        if self._thinking_proc is not None and self._thinking_proc.poll() is None:
+            return True
+        return False
+
+    def _deaf_wake_for(self, seconds: float) -> None:
+        until = time.time() + max(0.0, float(seconds))
+        if until > self._wake_deaf_until:
+            self._wake_deaf_until = until
+
+    def _check_barge_in(self) -> None:
+        """While speaking, listen for user speech after cancelling our own playback.
+
+        Only interrupt when AEC has a real speaker reference and the residual still
+        looks like near-field speech. HDMI speakers + USB webcam echo used to trip
+        the old thresholds and mute mid-answer.
+        """
+        path = os.path.join(tempfile.gettempdir(), f"marvinos-barge-{uuid.uuid4().hex}.wav")
+        try:
+            stats = record_wav(0.45, path, stop_event=self._wake_stop, cancel_echo=True)
+        except Exception:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        if self._wake_stop.is_set():
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        if not self._tts_playing():
+            return
+        mic_rms = float(stats.get("mic_rms") or 0.0)
+        ref_rms = float(stats.get("ref_rms") or 0.0)
+        res_rms = float(stats.get("res_rms") or 0.0)
+        cancelled = bool(stats.get("cancelled"))
+        # No usable sink monitor → residual == mic == our own TTS. Never barge-in.
+        if not cancelled or ref_rms < 120.0:
+            return
+        # AEC did not remove the echo — treat as speaker bleed, not a user.
+        if res_rms >= 0.65 * max(mic_rms, 1.0):
+            return
+        # Residual after AEC: TTS echo collapses; near-field speech remains.
+        speech_like = res_rms >= 320.0 and res_rms >= 0.40 * max(mic_rms, 1.0)
+        # Close-talk only when the monitor is loud (we know what we played) and the
+        # mic still dominates after cancellation.
+        close_talk = (
+            mic_rms >= 1000.0
+            and res_rms >= 450.0
+            and mic_rms >= 3.0 * max(ref_rms, 60.0)
+        )
+        if not (speech_like or close_talk):
+            return
+        self._handle_barge_in()
+
+    def _handle_barge_in(self) -> None:
+        self._wake_busy = True
+        self._set_wake_status("Interrupted — listening…")
+        self._stop_speech(deaf_seconds=0.0)
+        self._stop_thinking_sound()
+        self._mute_speakers()
+        queued = False
+        try:
+            command = self._capture_command_text()
+            if not command:
+                self._set_wake_status("Interrupted, but no follow-up heard")
+                return
+            GLib.idle_add(self._apply_wake_command, command)
+            queued = True
+        finally:
+            self._restore_speakers()
+            if not queued:
+                self._wake_busy = False
+                self._deaf_wake_for(0.8)
+                if not self._wake_stop.is_set():
+                    self._set_wake_status(None)
+
+    def _ensure_wake_templates(self) -> bool:
+        """Enroll one template if none exist yet (one-shot capture, not always-on Whisper)."""
+        self._wake_spotter.set_keywords(self._wake_keywords())
+        if self._wake_spotter.template_count > 0:
+            return True
+        keyword = self._wake_word()
+        self._set_wake_status(f"Enroll wake word — say “{keyword}” after the beep")
+        play_wake_ack()
+        time.sleep(0.45)
+        path = os.path.join(tempfile.gettempdir(), f"marvinos-spot-enroll-{uuid.uuid4().hex}.wav")
+        try:
+            # Prefer the live ring if it already has speech; else a short dedicated capture.
+            ring = self._wake_ring
+            if ring is not None:
+                time.sleep(1.6)
+                samples = ring.snapshot(2.2)
+                if samples.size >= 16000 // 5:
+                    write_wav_s16(path, samples)
+                else:
+                    record_wav(2.4, path, stop_event=self._wake_stop)
+            else:
+                record_wav(2.4, path, stop_event=self._wake_stop)
+            if self._wake_stop.is_set():
+                return False
+            if wav_rms(path) < 70:
+                self._set_wake_status(f"Enrollment too quiet — try Train aliases for “{keyword}”")
+                return False
+            rate, samples = _read_wav_mono_s16(path)
+            del rate
+            self._wake_spotter.save_template(keyword, samples)
+            self._set_wake_status(f"Wake template saved for “{keyword}”")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._set_wake_status(f"Wake enroll failed: {exc}")
+            return False
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _wake_from_burst(self, seg) -> bool:
+        """Transcribe one finished speech burst; wake if it contains the wake word."""
+        path = os.path.join(tempfile.gettempdir(), f"marvinos-burst-{uuid.uuid4().hex}.wav")
+        try:
+            write_wav_s16(path, seg)
+            with open(path, "rb") as handle:
+                text = (self.client.transcribe(handle.read()) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            self._set_wake_status(f"Whisper: {exc}")
+            return False
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        letters = [c for c in text if c.isalpha()]
+        ascii_ratio = (sum(c.isascii() for c in letters) / len(letters)) if letters else 0.0
+        if (
+            not text
+            or ascii_ratio < 0.8
+            or normalize_spoken(text) in {"you", "thankyou", "thanksforwatching", "bye", "okay"}
+        ):
+            return False  # silence/noise hallucination
+        heard = any_keyword_heard(text, self._wake_keywords())
+        if not heard:
+            self._set_wake_status(f"Heard “{text}”")
+            return False
+        self._handle_wake(text, heard)
+        return True
+
+    def _whisper_wake_fallback_once(self, ring: MicRingBuffer) -> bool:
+        """Fallback: transcribe a short recent window and look for text aliases."""
+        path = os.path.join(tempfile.gettempdir(), f"marvinos-wake-fb-{uuid.uuid4().hex}.wav")
+        try:
+            ring.write_snapshot_wav(path, 3.0)
+            if wav_rms(path) < 70:
+                return False
+            with open(path, "rb") as handle:
+                transcript = (self.client.transcribe(handle.read()) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            self._set_wake_status(f"Whisper fallback: {exc}")
+            return False
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if not transcript:
+            return False
+        confirmed = any_keyword_heard(transcript, self._wake_keywords())
+        if not confirmed:
+            return False
+        try:
+            self._wake_spotter.save_template(confirmed, ring.snapshot(2.0))
+        except Exception:
+            pass
+        self._set_wake_status(f"Whisper fallback heard “{confirmed}”")
+        self._handle_wake(transcript, confirmed)
+        return True
+
+    def _wake_loop(self) -> None:
+        """Finished speech bursts (above this room's noise floor) are transcribed by Whisper.
+
+        The old spectral-template matcher could not tell the wake word from other
+        speech or noise, so Whisper is now the detector; the energy gate keeps it from
+        running on silence and steady hum.
+        """
+        ring = self._wake_ring
+        if ring is None:
+            GLib.idle_add(self._refresh_wake_label)
+            return
+        ring = self._ensure_wake_audio_flowing(ring)
+        self._set_wake_status(
+            f"Listening for “{self._wake_word()}” — speech is transcribed by Whisper"
+        )
+        cooldown_until = 0.0
+        while not self._wake_stop.is_set():
+            if (
+                self._wake_busy
+                or self._wake_train
+                or self._record_proc is not None
+                or self._tts_playing()
+                or self._ask_busy
+                or self._own_audio_active()
+            ):
+                # Anything that ended while we were busy (our own TTS, the user's command)
+                # must never be re-heard as a new wake attempt.
+                self._ignore_bursts_before = time.time()
+            if (
+                self._wake_busy
+                or self._wake_train
+                or self._record_proc is not None
+                or not self.cfg.get("wake_listen", True)
+            ):
+                time.sleep(0.2)
+                continue
+            if self._tts_playing():
+                if bool(self.cfg.get("voice_barge_in", False)):
+                    self._check_barge_in()
+                else:
+                    time.sleep(0.15)
+                continue
+            if self._ask_busy or self._own_audio_active():
+                time.sleep(0.25)
+                continue
+            if time.time() < cooldown_until:
+                time.sleep(0.1)
+                continue
+            if ring.error:
+                self._set_wake_status(f"Wake mic error: {ring.error}")
+                time.sleep(1.0)
+                continue
+
+            burst = completed_burst(
+                ring.snapshot(None), abs_min=getattr(self, "_wake_abs_min", gate_abs_min(False))
+            )
+            if burst is None:
+                time.sleep(0.12)
+                continue
+            seg, end_age = burst
+            ended_at = time.time() - end_age
+            if ended_at <= self._ignore_bursts_before or ended_at - self._last_burst_wall < 0.5:
+                time.sleep(0.12)
+                continue
+            self._last_burst_wall = ended_at
+            if self._wake_from_burst(seg):
+                cooldown_until = time.time() + 1.2
+                continue
+        GLib.idle_add(self._refresh_wake_label)
+
+    def _ensure_wake_audio_flowing(self, ring: MicRingBuffer) -> MicRingBuffer:
+        """The echo canceller sometimes delivers no audio at all (wake hears silence forever).
+
+        If the canceled source stays silent for a few seconds, drop the canceller and
+        listen on the microphone directly, with the matching burst gate.
+        """
+        if not echo_cancel_source():
+            return ring
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not self._wake_stop.is_set():
+            if ring.snapshot(0.3).size > 0:
+                return ring
+            time.sleep(0.1)
+        if self._wake_stop.is_set():
+            return ring
+        ring.stop()
+        try:
+            echo_cancel_stop()
+        except Exception:  # noqa: BLE001
+            pass
+        ring = MicRingBuffer(seconds=RING_SECONDS)
+        ring.start()
+        self._wake_ring = ring
+        self._wake_abs_min = gate_abs_min(False)
+        self._set_wake_status("Echo canceller was silent; listening on the microphone directly")
+        return ring
+
+    def _handle_wake(self, transcript: str, matched: str | None = None) -> None:
+        self._wake_busy = True
+        keywords = self._wake_keywords()
+        keyword = matched or any_keyword_heard(transcript, keywords) or self._wake_word()
+        remainder = strip_any_wake_word(transcript, keywords)
+        already = content_words(remainder)
+        self._set_wake_status(f"Heard “{keyword}”…")
+        play_wake_ack()
+        # Let the acknowledgment beep finish before muting the speakers.
+        time.sleep(0.4)
+        self._mute_speakers()
+        self._set_wake_status(f"Heard “{keyword}”… listening for the rest")
+        queued = False
+        try:
+            # Always keep the mic open briefly after the name so a trailing
+            # clause ("…how are you today?") is not chopped by the wake window.
+            if already:
+                trailing = self._capture_command_text(max_seconds=3.5, require_speech=False)
+                command = merge_spoken_commands(transcript, trailing)
+            else:
+                self._set_wake_status(f"Heard “{keyword}”… say your request")
+                command = self._capture_command_text(max_seconds=10.0, require_speech=True)
+                if command:
+                    command = merge_spoken_commands(keyword, command)
+
+            if not content_words(strip_any_wake_word(command, keywords)):
+                # Name only — greet and keep listening for what they want.
+                self._restore_speakers()
+                prompt = f"Hey — I'm {keyword}. What do you need?"
+                self._set_wake_status(prompt)
+                GLib.idle_add(self._wake_greeting_prompt, prompt)
+                self._speaking = True
+                # Speak the greeting, then listen again without requiring the wake word.
+                done = threading.Event()
+
+                def _after_hello():
+                    self._speaking = False
+                    self._deaf_wake_for(0.6)
+                    done.set()
+
+                GLib.idle_add(self._play_answer_then, prompt, _after_hello)
+                done.wait(timeout=90)
+                self._mute_speakers()
+                self._set_wake_status(f"{keyword} is listening…")
+                command = self._capture_command_text(max_seconds=10.0, require_speech=True)
+                if command:
+                    command = merge_spoken_commands(keyword, command)
+
+            if not content_words(strip_any_wake_word(command, keywords)):
+                self._set_wake_status(f"Still here — say “{keyword}” when you need me")
+                return
+            # Keep _wake_busy set until Ask starts so the mic cannot re-arm mid-handoff.
+            GLib.idle_add(self._apply_wake_command, command)
+            queued = True
+        finally:
+            self._restore_speakers()
+            if not queued:
+                self._wake_busy = False
+                if not self._wake_stop.is_set():
+                    self._set_wake_status(None)
+
+    def _wake_greeting_prompt(self, prompt: str) -> bool:
+        """Show the wake greeting in the conversation pane."""
+        pending = self._append_exchange(f"(wake) {self._wake_word()}")
+        pending["live"] = False
+        try:
+            pending["answer"].set_use_markup(False)
+            pending["answer"].set_text(prompt)
+        except Exception:
+            pass
+        self.ask_history.append({"role": "assistant", "content": prompt})
+        self._reveal_chat()
+        return False
+
+    def _play_answer_then(self, text: str, done_cb) -> bool:
+        spoken = speakable(text)
+        if not spoken:
+            done_cb()
+            return False
+        self._speaking = True
+
+        def work():
+            return self.client.synthesize(spoken, voice=self._voice_id())
+
+        def done(audio, err):
+            if err or not audio:
+                self._speaking = False
+                self._speech_failed("wake greeting", err or "empty audio")
+                done_cb()
+                return False
+            self._speech_log("wake greeting", True, f"{len(audio)} bytes")
+            if self._speech_proc is not None and self._speech_proc.poll() is None:
+                self._speech_proc.terminate()
+            path = os.path.join(tempfile.gettempdir(), f"marvinos-tts-{uuid.uuid4().hex}.mp3")
+            with open(path, "wb") as handle:
+                handle.write(audio)
+            proc = subprocess.Popen(
+                ["mpv", "--no-video", "--really-quiet", *echo_playback_args(), path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._speech_proc = proc
+
+            def cleanup():
+                try:
+                    proc.wait()
+                finally:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    if self._speech_proc is proc:
+                        self._speech_proc = None
+                    self._speaking = False
+                    self._deaf_wake_for(0.5)
+                    done_cb()
+
+            threading.Thread(target=cleanup, daemon=True).start()
+            return False
+
+        run_bg(work, done)
+        return False
+
+    def _capture_command_text(self, max_seconds: float = 12.0, require_speech: bool = True) -> str:
+        energy_floor = 160.0
+        chunks: list[str] = []
+        joined = None
+        heard_speech = False
+        silent = 0
+        idle_chunks = 0
+        deadline = time.time() + max(1.0, float(max_seconds))
+        try:
+            while time.time() < deadline and not self._wake_stop.is_set():
+                path = os.path.join(tempfile.gettempdir(), f"marvinos-cmd-{uuid.uuid4().hex}.wav")
+                try:
+                    record_wav(0.85, path, stop_event=self._wake_stop)
+                except Exception:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    break
+                level = wav_rms(path)
+                if level >= energy_floor:
+                    heard_speech = True
+                    silent = 0
+                    idle_chunks = 0
+                    chunks.append(path)
+                    continue
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                if heard_speech:
+                    silent += 1
+                    if silent >= 2:
+                        break
+                elif not require_speech:
+                    # Quick trailing window: stop early if nothing follows the wake clip.
+                    idle_chunks += 1
+                    if idle_chunks >= 2:
+                        break
+            if not chunks:
+                return ""
+            joined = os.path.join(tempfile.gettempdir(), f"marvinos-cmd-join-{uuid.uuid4().hex}.wav")
+            concat_wavs(chunks, joined)
+            with open(joined, "rb") as handle:
+                text = self.client.transcribe(handle.read())
+            return strip_any_wake_word((text or "").strip(), self._wake_keywords())
+        finally:
+            for path in chunks:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            if joined:
+                try:
+                    os.remove(joined)
+                except OSError:
+                    pass
+
+    def test_wake_once(self) -> None:
+        if self._wake_train or self._wake_busy:
+            self.notify("Wait until training/wake handling finishes")
+            return
+        self._set_wake_status("Recording one sample…")
+
+        def work():
+            path = os.path.join(tempfile.gettempdir(), f"marvinos-test-{uuid.uuid4().hex}.wav")
+            try:
+                record_wav(3.0, path)
+                level = wav_rms(path)
+                with open(path, "rb") as handle:
+                    text = (self.client.transcribe(handle.read()) or "").strip()
+                return {"text": text, "level": level}
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+        def done(data, err):
+            if err or not data:
+                self._refresh_wake_label(f"Hear once failed: {err or 'no audio'}")
+                return False
+            text = data.get("text") or ""
+            level = data.get("level") or 0
+            if not text:
+                self._refresh_wake_label(f"Hear once: silence/empty (rms {level:.0f})")
+                self.notify("Whisper returned no words")
+                return False
+            matched = any_keyword_heard(text, self._wake_keywords())
+            if matched:
+                self._refresh_wake_label(f"Hear once: “{text}” → matched “{matched}”")
+                self.notify(f"Matched wake word/alias “{matched}”")
+            else:
+                self._refresh_wake_label(f"Hear once: “{text}” → no match")
+                self.notify("No wake-word match for that sample")
+            return False
+
+        run_bg(work, done)
+
+    def show_wake_train(self, parent=None, suggested_count: int | None = None) -> None:
+        count = int(
+            suggested_count
+            if suggested_count is not None
+            else self.cfg.get("wake_train_count") or 5
+        )
+        count = max(1, min(12, count))
+        window = Adw.Window(
+            transient_for=parent or self,
+            modal=True,
+            title="Train wake voice",
+            default_width=620,
+            default_height=520,
+        )
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.append(Adw.HeaderBar())
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        form.set_margin_start(16)
+        form.set_margin_end(16)
+        form.set_margin_bottom(16)
+        form.append(
+            Gtk.Label(
+                label=(
+                    f"Say “{self._wake_word()}” in your normal voice. Each take is saved as a "
+                    "fuzzy audio template (primary wake trigger). Whisper also lists what it "
+                    "heard — check any mishearings you want as text fallback aliases, then save."
+                ),
+                xalign=0,
+                wrap=True,
+            )
+        )
+        count_row = Gtk.Box(spacing=8)
+        count_row.append(Gtk.Label(label="Auto-record count", xalign=0))
+        count_spin = Gtk.SpinButton.new_with_range(1, 12, 1)
+        count_spin.set_value(float(count))
+        count_row.append(count_spin)
+        form.append(count_row)
+        status = Gtk.Label(label="Ready. Use Record one sample or Auto-record.", xalign=0, wrap=True)
+        status.add_css_class("dim-label")
+        form.append(status)
+        samples_box = Gtk.ListBox()
+        samples_box.add_css_class("boxed-list")
+        samples_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        samples_scroll = Gtk.ScrolledWindow(min_content_height=220, vexpand=True)
+        samples_scroll.set_child(samples_box)
+        form.append(samples_scroll)
+        buttons = Gtk.Box(spacing=8)
+        one_btn = Gtk.Button(label="Record one sample")
+        one_btn.add_css_class("suggested-action")
+        auto_btn = Gtk.Button(label="Auto-record")
+        save_btn = Gtk.Button(label="Save checked as aliases")
+        save_btn.set_sensitive(False)
+        clear_btn = Gtk.Button(label="Clear saved aliases")
+        buttons.append(one_btn)
+        buttons.append(auto_btn)
+        buttons.append(save_btn)
+        buttons.append(clear_btn)
+        form.append(buttons)
+        root.append(form)
+        window.set_content(root)
+
+        rows: list[dict] = []
+
+        def clear_rows() -> None:
+            child = samples_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                samples_box.remove(child)
+                child = nxt
+            rows.clear()
+
+        def add_sample(phrase: str) -> None:
+            phrase = re.sub(r"\s+", " ", (phrase or "").strip(" \t\r\n,.;:\"'"))
+            if not phrase:
+                return
+            primary = normalize_spoken(self._wake_word())
+            same = normalize_spoken(phrase) == primary
+            already = normalize_spoken(phrase) in {
+                normalize_spoken(item) for item in self._wake_aliases()
+            }
+            row = Gtk.ListBoxRow()
+            check = Gtk.CheckButton(
+                label=phrase,
+                active=(not same) and (not already),
+            )
+            check.set_tooltip_text(
+                "Exact wake word (not needed as alias)"
+                if same
+                else ("Already saved" if already else "Check to accept this Whisper reading as a wake alias")
+            )
+            if same or already:
+                note = "exact wake word" if same else "already saved"
+                check.set_label(f"{phrase}  ({note})")
+            row.set_child(check)
+            samples_box.append(row)
+            rows.append({"phrase": phrase, "check": check, "same": same})
+            save_btn.set_sensitive(True)
+
+        def selected_phrases() -> list[str]:
+            return [item["phrase"] for item in rows if item["check"].get_active()]
+
+        def on_clear(*_args):
+            self.cfg["wake_aliases"] = []
+            save_config(self.cfg)
+            self._refresh_wake_label()
+            clear_rows()
+            save_btn.set_sensitive(False)
+            status.set_text("Cleared saved aliases.")
+            self.notify("Wake aliases cleared")
+
+        def on_save(*_args):
+            chosen = selected_phrases()
+            if not chosen:
+                status.set_text("Check at least one Whisper reading to save.")
+                return
+            merged = self._normalize_alias_list(
+                [*self._wake_aliases(), *chosen],
+                primary=self._wake_word(),
+            )
+            # Keep checked phrases even when they are near-exact spellings with spaces/punctuation.
+            extras = []
+            primary_key = normalize_spoken(self._wake_word())
+            seen = {normalize_spoken(item) for item in merged}
+            for phrase in chosen:
+                key = normalize_spoken(phrase)
+                if not key or key == primary_key or key in seen:
+                    continue
+                seen.add(key)
+                extras.append(phrase)
+            merged = [*merged, *extras]
+            self.cfg["wake_aliases"] = merged
+            self.cfg["wake_train_count"] = int(count_spin.get_value())
+            save_config(self.cfg)
+            self._refresh_wake_label()
+            status.set_text(f"Saved {len(merged)} alias(es).")
+            self.notify(f"Saved {len(merged)} wake alias(es)")
+            window.close()
+
+        def record_samples(total: int) -> None:
+            if self._wake_train:
+                return
+            one_btn.set_sensitive(False)
+            auto_btn.set_sensitive(False)
+            save_btn.set_sensitive(False)
+            status.set_text("Recording…")
+
+            def work():
+                self._wake_train = True
+                found: list[str] = []
+                try:
+                    for index in range(1, total + 1):
+                        GLib.idle_add(
+                            status.set_text,
+                            f"Say “{self._wake_word()}” now ({index}/{total})…",
+                        )
+                        play_wake_ack()
+                        time.sleep(0.45)
+                        path = os.path.join(
+                            tempfile.gettempdir(),
+                            f"marvinos-train-{uuid.uuid4().hex}.wav",
+                        )
+                        try:
+                            record_wav(2.6, path)
+                            if wav_rms(path) < 70:
+                                GLib.idle_add(
+                                    status.set_text,
+                                    f"Too quiet ({index}/{total}). Speak after the beep…",
+                                )
+                                play_wake_ack()
+                                time.sleep(0.45)
+                                record_wav(2.6, path)
+                            with open(path, "rb") as handle:
+                                text = (self.client.transcribe(handle.read()) or "").strip()
+                            # Save audio as a low-energy spotter template for the wake word.
+                            try:
+                                _rate, samples = _read_wav_mono_s16(path)
+                                del _rate
+                                self._wake_spotter.save_template(self._wake_word(), samples)
+                            except Exception:
+                                pass
+                        except Exception as exc:  # noqa: BLE001
+                            GLib.idle_add(status.set_text, f"Record failed: {exc}")
+                            return found
+                        finally:
+                            try:
+                                os.remove(path)
+                            except OSError:
+                                pass
+                        phrase = re.sub(r"\s+", " ", text).strip(" \t\r\n,.;:\"'")
+                        if phrase:
+                            found.append(phrase)
+                            GLib.idle_add(add_sample, phrase)
+                            GLib.idle_add(
+                                status.set_text,
+                                f"({index}/{total}) Whisper heard: “{phrase}”",
+                            )
+                        else:
+                            GLib.idle_add(
+                                status.set_text,
+                                f"({index}/{total}) Whisper heard nothing",
+                            )
+                        time.sleep(0.25)
+                finally:
+                    self._wake_train = False
+                return found
+
+            def done(found, err):
+                one_btn.set_sensitive(True)
+                auto_btn.set_sensitive(True)
+                save_btn.set_sensitive(bool(rows))
+                if err:
+                    status.set_text(f"Recording failed: {err}")
+                    return False
+                if found:
+                    status.set_text(
+                        f"Listed {len(found)} reading(s). Check the mishearings you want, then save."
+                    )
+                else:
+                    status.set_text("No speech captured. Try Record one sample again.")
+                return False
+
+            run_bg(work, done)
+
+        one_btn.connect("clicked", lambda *_: record_samples(1))
+        auto_btn.connect("clicked", lambda *_: record_samples(int(count_spin.get_value())))
+        save_btn.connect("clicked", on_save)
+        clear_btn.connect("clicked", on_clear)
+
+        # Seed with already-saved aliases so the user can review them.
+        for alias in self._wake_aliases():
+            add_sample(alias)
+            if rows:
+                rows[-1]["check"].set_active(True)
+        if rows:
+            status.set_text("Existing aliases are listed and checked. Record more samples if needed.")
+        window.present()
+
+    def _apply_wake_command(self, command: str) -> bool:
+        try:
+            self.ask_view.get_buffer().set_text(command)
+            self.notify(f"Wake request: {command}")
+            self._refresh_wake_label()
+            self.submit_ask(from_voice=True)
+        finally:
+            # Ask now owns the busy state (_ask_busy / thinking / speaking).
+            self._wake_busy = False
+            if not self._wake_stop.is_set() and not self._ask_busy and not self._own_audio_active():
+                self._set_wake_status(None)
+        return False
+
+    def _start_thinking_sound(self) -> None:
+        self._stop_thinking_sound()
+        path = ensure_thinking_loop()
+        if not os.path.isfile(path):
+            return
+        self._deaf_wake_for(0.5)
+        try:
+            self._thinking_proc = subprocess.Popen(
+                ["mpv", "--no-video", "--really-quiet", "--loop=inf", f"--volume=70", path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self._thinking_proc = play_wav(path)
+
+    def _stop_thinking_sound(self) -> None:
+        proc = self._thinking_proc
+        self._thinking_proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        # Brief settle so the last computing chirp is not transcribed as speech.
+        self._deaf_wake_for(0.8)
+
+    def _start_recording(self) -> None:
+        kill_orphaned_recorders()
+        path = os.path.join(tempfile.gettempdir(), f"marvinos-voice-{uuid.uuid4().hex}.wav")
+        proc = subprocess.Popen(
+            ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16",
+             *(["--target", echo_cancel_source()] if echo_cancel_source() else []), path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self._record_proc = proc
+        self._record_path = path
+
+    def _stop_recording(self) -> None:
+        proc = self._record_proc
+        path = self._record_path
+        self._record_proc = None
+        self._record_path = None
+        _stop_process(proc, grace=1.0)
+        if not path or not os.path.isfile(path) or os.path.getsize(path) < 8000:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            self.notify("No speech captured")
+            return
+        self.notify("Transcribing…")
+
+        def work():
+            with open(path, "rb") as handle:
+                return self.client.transcribe(handle.read())
+
+        def done(text, err):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            if err:
+                self.notify(f"Voice recognition failed: {err}")
+                return False
+            words = (text or "").strip()
+            if not words:
+                self.notify("No words recognized")
+                return False
+            self._voice_input_pending = True
+            self._insert_ask_text(words)
+            self.notify("Added voice text")
+            return False
+
+        run_bg(work, done)
+
+    def search_from_voice(self) -> None:
+        text = self._ask_buffer_text()
+        if not text:
+            self.notify("Nothing to search")
+            return
+        self.query.set_text(text)
+        self.submit_search()
+
+    def _insert_ask_text(self, text: str) -> None:
+        buf = self.ask_view.get_buffer()
+        end = buf.get_end_iter()
+        existing = buf.get_text(buf.get_start_iter(), end, True)
+        prefix = "" if not existing or existing.endswith((" ", "\n")) else " "
+        buf.insert(end, prefix + text)
+
+    def _voice_id(self) -> str | None:
+        return str(self.cfg.get("voice_id") or "").strip() or None
+
+    def _speech_log(self, reason: str, ok: bool, detail: str) -> None:
+        """Append one line per speech attempt to ~/.local/state/marvinos/speech.log."""
+        try:
+            folder = os.path.expanduser("~/.local/state/marvinos")
+            os.makedirs(folder, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            status = "ok" if ok else "FAIL"
+            line = f"{stamp} {status} reason={reason} voice={self._voice_id() or 'default'} {detail}\n"
+            with open(os.path.join(folder, "speech.log"), "a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+
+    def _speech_failed(self, reason: str, detail: str) -> None:
+        self._speech_log(reason, False, detail)
+        self.notify(f"Speech failed: {detail}")
+        self.ask_status.set_text(f"Speech failed ({reason}): {detail}")
+
+    def _play_answer(self, text: str, reason: str = "reply") -> None:
+        spoken = speakable(text)
+        if not spoken:
+            self._speech_log(reason, False, "nothing speakable in the answer")
+            return
+        limit = 2500
+        truncated = len(spoken) > limit
+        spoken = spoken[:limit]
+        # Hold wake listening through TTS fetch + playback so we never hear ourselves.
+        self._speaking = True
+
+        def work():
+            return self.client.synthesize(spoken, voice=self._voice_id())
+
+        def done(audio, err):
+            if err or not audio:
+                self._speaking = False
+                self._deaf_wake_for(0.5)
+                self._speech_failed(reason, str(err or "empty audio"))
+                return False
+            self._speech_log(reason, True, f"{len(audio)} bytes")
+            self._play_mp3(audio)
+            if truncated:
+                self.notify("Spoke the first part of a long answer")
+            return False
+
+        run_bg(work, done)
+
+    def _play_mp3(self, audio: bytes) -> None:
+        if self._speech_proc is not None and self._speech_proc.poll() is None:
+            self._speech_proc.terminate()
+        path = os.path.join(tempfile.gettempdir(), f"marvinos-tts-{uuid.uuid4().hex}.mp3")
+        with open(path, "wb") as handle:
+            handle.write(audio)
+        self._speaking = True
+        proc = subprocess.Popen(
+            ["mpv", "--no-video", "--really-quiet", *echo_playback_args(), path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._speech_proc = proc
+
+        def cleanup():
+            try:
+                proc.wait()
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                # Echo / room decay after the spoken answer (often includes our name).
+                self._deaf_wake_for(2.0)
+                self._speaking = False
+                if self._speech_proc is proc:
+                    self._speech_proc = None
+
+        threading.Thread(target=cleanup, daemon=True).start()
+
+    def clear_ask(self) -> None:
+        self.ask_history = []
+        self.ask_paths = []
+        self.ask_context = ""
+        self.ask_view.get_buffer().set_text("")
+        self.search_again.set_active(False)
+        self.ask_status.set_text("")
+        self.ask_steps.set_visible(False)
+        self.context_expander.set_visible(False)
+        self.context_view.get_buffer().set_text("")
+        self.sources_meta.set_text("")
+        self._source_rows = []
+        self._ask_pending = None
+        self._clear_list(self.sources_box)
+        child = self.ask_chat.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.ask_chat.remove(child)
+            child = nxt
+        self._show_chat_placeholder()
+        self._fill_results([], "")
+        self.notify("Ask context cleared")
+
+
+class ChatApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.connect("activate", self.on_activate)
+
+    def on_activate(self, _app):
+        win = self.props.active_window
+        if not win:
+            win = ChatWindow(self)
+        win.present()
+
+
+def main() -> None:
+    Adw.init()
+    raise SystemExit(ChatApp().run(None))
+
+
+if __name__ == "__main__":
+    main()

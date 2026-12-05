@@ -9,7 +9,7 @@ from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".config" / "marvinos" / "desktop.json"
 DEFAULT_BASE_URL = "https://127.0.0.1"
-DEFAULT_FILE_API_URL = "http://127.0.0.1:8090"
+DEFAULT_FILE_API_URL = "unix:///run/marvinos/file-api.sock"
 DEFAULT_WHISPER_URL = "http://127.0.0.1:9000"
 DEFAULT_SPEECH_URL = "http://127.0.0.1:8000"
 DEFAULT_SEARCH_RESULT_LIMIT = 25

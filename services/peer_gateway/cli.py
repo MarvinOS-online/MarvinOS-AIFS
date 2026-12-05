@@ -21,6 +21,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 from marvinos_common import fleet_roster, peer_links  # noqa: E402
+from marvinos_common import desktop_users  # noqa: E402
 from marvinos_common.peer_trust import (  # noqa: E402
     PeerTrustError,
     assert_join_target_allowed,
@@ -386,6 +387,48 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
     print("Give this one-time token to the peer host:")
     print(new_token)
     print("On that host: sudo marvinos-peer rotate-token --install '<token>'")
+    return 0
+
+
+def cmd_allow_desktop_user(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer allow-desktop-user <name>", file=sys.stderr)
+        return 1
+    try:
+        name = desktop_users.grant_desktop_user(args.name)
+    except (ValueError, PermissionError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Granted desktop API access to {name} (token ACL + marvinos group).")
+    print("User may need to log out/in for group membership to apply.")
+    return 0
+
+
+def cmd_revoke_desktop_user(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer revoke-desktop-user <name>", file=sys.stderr)
+        return 1
+    setup_user = ""
+    setup_path = Path("/etc/marvinos/setup-user")
+    if setup_path.is_file():
+        setup_user = setup_path.read_text(encoding="utf-8").strip()
+    os.environ.setdefault("MARVINOS_SETUP_USER", setup_user)
+    try:
+        name = desktop_users.revoke_desktop_user(args.name, force=bool(args.force))
+    except (ValueError, PermissionError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Revoked desktop API access for {name}.")
+    return 0
+
+
+def cmd_list_desktop_users(_args: argparse.Namespace) -> int:
+    users = desktop_users.list_desktop_users()
+    if not users:
+        print("(no desktop users with token ACL)")
+        return 0
+    for name in users:
+        print(name)
     return 0
 
 
@@ -992,6 +1035,31 @@ def main() -> int:
     p_allow.add_argument("--host", default="", help="Override advertised hostname/FQDN")
     p_allow.add_argument("--port", type=int, default=8443, help="Gateway port (default 8443)")
     p_allow.set_defaults(func=cmd_allow)
+
+    p_adu = sub.add_parser(
+        "allow-desktop-user",
+        help="Grant a local login user the File API token ACL + marvinos group (UDS)",
+    )
+    p_adu.add_argument("name", help="Local Linux username")
+    p_adu.set_defaults(func=cmd_allow_desktop_user)
+
+    p_rdu = sub.add_parser(
+        "revoke-desktop-user",
+        help="Revoke a local login user's File API token ACL + marvinos group",
+    )
+    p_rdu.add_argument("name", help="Local Linux username")
+    p_rdu.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow revoking the original setup user (/etc/marvinos/setup-user)",
+    )
+    p_rdu.set_defaults(func=cmd_revoke_desktop_user)
+
+    p_ldu = sub.add_parser(
+        "list-desktop-users",
+        help="List local users with a read ACL on the local API token",
+    )
+    p_ldu.set_defaults(func=cmd_list_desktop_users)
 
     p_join = sub.add_parser("join", help="Pair this machine with a Provider host")
     p_join.add_argument("provider", help="Provider URL or hostname (e.g. https://omen.marvinos.online:8443)")

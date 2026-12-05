@@ -313,7 +313,7 @@ if [ "${INSTALL_MODE}" = "thin" ]; then
   sleep 2
   echo ""
   echo "MarvinOS Thin Client is up (no local Ollama/Qdrant/Whisper/vision; espeak-ng TTS runs locally)."
-  echo "  File API:     http://127.0.0.1:8090/health"
+  echo "  File API:     unix:///run/marvinos/file-api.sock (curl --unix-socket … http://localhost/health)"
   echo "  TTS:          http://127.0.0.1:8000/health (espeak-ng)"
   echo "  Web Console:  https://${ADVERTISE_HOST}:8444 (PAM login)"
   if [ -f /etc/marvinos/peer.env ]; then
@@ -398,7 +398,8 @@ systemctl restart marvinos-whisper.service marvinos-file-api.service marvinos-we
 sleep 2
 echo ""
 echo "MarvinOS native stack is up (${DEVICE_LABEL})."
-echo "  File API:     http://127.0.0.1:8090/health"
+echo "  File API:     unix:///run/marvinos/file-api.sock (curl --unix-socket … http://localhost/health)"
+echo "Extra desktop users: sudo marvinos-peer allow-desktop-user <name>"
 echo "  Web Console:  https://${ADVERTISE_HOST}:8444 (PAM login)"
 echo "  Whisper:      http://127.0.0.1:9000"
 echo "  TTS:          http://127.0.0.1:8000/health"

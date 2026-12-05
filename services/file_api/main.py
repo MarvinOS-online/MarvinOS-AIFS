@@ -42,6 +42,12 @@ from marvinos_common.local_auth import (
     token_matches,
     token_readable_by_user,
 )
+from marvinos_common.peercred import (
+    file_api_sock_path,
+    install_sock_permissions,
+    is_service_proxy,
+    peercred_from_request,
+)
 from marvinos_common.peer_trust import PeerTrustError, pin_provider_ca, trust_env_lines
 from marvinos_common.ollama_client import OllamaClient
 from marvinos_common.util import setup_logging
@@ -68,6 +74,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.on_event("startup")
+def _fix_unix_socket_permissions() -> None:
+    """Ensure /run/marvinos/file-api.sock is 0660 root:marvinos after bind."""
+    install_sock_permissions(file_api_sock_path())
+
 _PUBLIC_PATHS = {
     "/health",
     "/config/public",
@@ -77,8 +89,11 @@ _LOCAL_API_TOKEN = load_local_api_token()
 
 
 def _client_is_loopback(request: Request) -> bool:
+    """True for Unix-socket callers (peercred) or classic TCP loopback (tests only)."""
+    if peercred_from_request(request) is not None:
+        return True
     host = (request.client.host if request.client else "") or ""
-    return host in {"127.0.0.1", "::1", "localhost", "testclient"}
+    return host in {"127.0.0.1", "::1", "localhost", "unix", "testclient"}
 
 
 def _extract_local_token(request: Request) -> str:
@@ -100,14 +115,10 @@ def _request_has_local_token(request: Request) -> bool:
     return token_matches(_extract_local_token(request), _LOCAL_API_TOKEN)
 
 
-def _parse_principal(request: Request) -> AccessPrincipal | None:
-    if not _client_is_loopback(request):
-        return None
-    # Identity headers only — query-param uid/user spoofing is rejected.
-    # Thumbnails that cannot set headers must pass marvinos_token= (local API token).
+def _parse_principal_from_headers(request: Request) -> AccessPrincipal | None:
+    """Legacy / service-proxy identity from X-MarvinOS-* headers (never trust for humans)."""
     uid_raw = (request.headers.get("x-marvinos-uid") or "").strip()
     user_raw = (request.headers.get("x-marvinos-user") or "").strip()
-    gids_raw = (request.headers.get("x-marvinos-gids") or "").strip()
     uid: int | None = None
     if uid_raw:
         try:
@@ -117,18 +128,27 @@ def _parse_principal(request: Request) -> AccessPrincipal | None:
     # Never accept spoofed root via headers (ops bind to token-ACL users instead).
     if uid == 0:
         return None
-    gids: list[int] = []
-    if gids_raw:
-        for part in gids_raw.split(","):
-            part = part.strip()
-            if not part:
-                continue
-            try:
-                gids.append(int(part))
-            except ValueError:
-                return None
-    # For authorization, ignore client-supplied GIDs and resolve from the OS user.
     return AccessPrincipal.resolve(uid=uid, username=user_raw or None, gids=None)
+
+
+def _parse_principal(request: Request) -> AccessPrincipal | None:
+    if not _client_is_loopback(request):
+        return None
+    cred = peercred_from_request(request)
+    if cred is not None:
+        # Service proxy (Web Console as User=marvinos): trust PAM session headers.
+        if is_service_proxy(cred):
+            return _parse_principal_from_headers(request)
+        # Human Unix-socket caller: force identity from SO_PEERCRED; ignore headers.
+        if cred.uid == 0:
+            return None
+        return AccessPrincipal.resolve(uid=cred.uid, username=None, gids=None)
+    # No peercred: only allow header identity for Starlette TestClient / explicit test harness.
+    host = (request.client.host if request.client else "") or ""
+    if host == "testclient":
+        return _parse_principal_from_headers(request)
+    # TCP or unknown transport without peercred cannot assert identity.
+    return None
 
 
 def _path_is_public(path: str) -> bool:
@@ -199,7 +219,7 @@ async def user_access_middleware(request: Request, call_next) -> Response:
                 {
                     "detail": (
                         "OS user identity required "
-                        "(X-MarvinOS-Uid / X-MarvinOS-User from the logged-in session)"
+                        "(Unix-socket SO_PEERCRED, or PAM headers via the Web Console)"
                     )
                 },
                 status_code=401,

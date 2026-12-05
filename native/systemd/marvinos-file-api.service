@@ -1,0 +1,26 @@
+[Unit]
+Description=MarvinOS File API (Unix socket /run/marvinos/file-api.sock)
+After=network-online.target marvinos-qdrant.service marvinos-ranker.service marvinos-context-builder.service
+Wants=marvinos-qdrant.service marvinos-ranker.service marvinos-context-builder.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
+Environment=MARVINOS_FILE_API_SOCK=/run/marvinos/file-api.sock
+User=root
+# Group marvinos so RuntimeDirectory /run/marvinos is root:marvinos 0750 (desktop
+# users in that group can connect to file-api.sock).
+Group=marvinos
+RuntimeDirectory=marvinos
+RuntimeDirectoryMode=0750
+# Needs DAC read to serve files the caller is allowed to read.
+# CAP_SYS_RAWIO lets smartctl read drive SMART data for the Drive health view.
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_RAWIO
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_RAWIO CAP_SETUID CAP_SETGID
+ExecStart=/opt/marvinos/native/bin/run-file-api.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=marvinos.target

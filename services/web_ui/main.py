@@ -39,14 +39,25 @@ if _COMMON_ROOT.is_dir() and str(_COMMON_ROOT) not in sys.path:
 from marvinos_common import fleet_roster, fleet_router  # noqa: E402
 from marvinos_common.access import AccessPrincipal, principal_is_admin  # noqa: E402
 from marvinos_common.local_auth import load_local_api_token  # noqa: E402
+from marvinos_common.peercred import file_api_sock_path  # noqa: E402
 from pam_auth import authenticate_pam
 
 WEB_PORT = int(os.environ.get("MARVINOS_WEB_PORT", "8444"))
 WEB_BIND = os.environ.get("MARVINOS_WEB_BIND", "0.0.0.0")
 PAM_SERVICE = os.environ.get("MARVINOS_PAM_SERVICE", "login")
-FILE_API_URL = os.environ.get("FILE_API_URL", "http://127.0.0.1:8090").rstrip("/")
+FILE_API_SOCK = (os.environ.get("MARVINOS_FILE_API_SOCK") or file_api_sock_path()).strip()
+# Logical HTTP origin; transport is the Unix socket when FILE_API_SOCK exists.
+FILE_API_URL = os.environ.get("FILE_API_URL", "http://localhost").rstrip("/")
 WHISPER_URL = os.environ.get("MARVINOS_WHISPER_URL", "http://127.0.0.1:9000").rstrip("/")
 TTS_URL = os.environ.get("MARVINOS_TTS_URL", "http://127.0.0.1:8000").rstrip("/")
+
+
+def _file_api_client(timeout: float) -> httpx.AsyncClient:
+    """httpx client that talks to File API over the Unix socket when available."""
+    if FILE_API_SOCK and os.path.exists(FILE_API_SOCK):
+        transport = httpx.AsyncHTTPTransport(uds=FILE_API_SOCK)
+        return httpx.AsyncClient(transport=transport, timeout=timeout)
+    return httpx.AsyncClient(timeout=timeout)
 def _resolve_peer_token() -> str:
     try:
         from marvinos_common import secrets_store
@@ -271,7 +282,13 @@ async def _proxy_to(
         headers.update(extra_headers)
     body = await request.body()
 
-    client = httpx.AsyncClient(timeout=timeout, verify=verify_tls)
+    # File API is local UDS; other upstreams (peer) still use verify_tls.
+    if upstream_base.rstrip("/") == FILE_API_URL.rstrip("/") or (
+        FILE_API_SOCK and os.path.exists(FILE_API_SOCK) and "localhost" in upstream_base
+    ):
+        client = _file_api_client(timeout)
+    else:
+        client = httpx.AsyncClient(timeout=timeout, verify=verify_tls)
     req = client.build_request(request.method, url, headers=headers, content=body)
     try:
         upstream = await client.send(req, stream=True)
@@ -351,7 +368,7 @@ async def open_by_path(
     """Resolve a path under the logged-in user's permissions and open its content."""
     sess = _require_session(request)
     headers = _file_api_identity_headers(sess)
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with _file_api_client(20.0) as client:
         r = await client.get(
             f"{FILE_API_URL}/files/by-path",
             params={"path": path},

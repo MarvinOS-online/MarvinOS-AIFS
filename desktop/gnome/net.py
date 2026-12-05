@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import pwd
+import socket
 import ssl
 import urllib.error
 import urllib.parse
@@ -19,9 +21,59 @@ class ApiError(Exception):
         self.status = status
 
 
-DEFAULT_FILE_API_URL = "http://127.0.0.1:8090"
+DEFAULT_FILE_API_SOCK = "/run/marvinos/file-api.sock"
+DEFAULT_FILE_API_URL = f"unix://{DEFAULT_FILE_API_SOCK}"
 DEFAULT_WHISPER_URL = "http://127.0.0.1:9000"
 DEFAULT_SPEECH_URL = "http://127.0.0.1:8000"
+_LEGACY_TCP_FILE_API = "http://127.0.0.1:8090"
+
+
+def _file_api_sock_from_env() -> str:
+    return (os.environ.get("MARVINOS_FILE_API_SOCK") or DEFAULT_FILE_API_SOCK).strip()
+
+
+def _normalize_file_api_origin(raw: str | None) -> str:
+    """Prefer the Unix socket when present; migrate legacy TCP defaults."""
+    value = (raw or "").strip().rstrip("/") or DEFAULT_FILE_API_URL
+    sock = _file_api_sock_from_env()
+    if value.startswith("unix://"):
+        return value
+    if value in {_LEGACY_TCP_FILE_API, "http://localhost:8090"} and os.path.exists(sock):
+        return f"unix://{sock}"
+    if os.path.exists(sock) and value.startswith("http://127.0.0.1:8090"):
+        return f"unix://{sock}"
+    return value
+
+
+def _unix_sock_path(origin: str) -> str | None:
+    if origin.startswith("unix://"):
+        return origin[len("unix://") :] or None
+    return None
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float | None = None):
+        super().__init__("localhost", timeout=timeout)
+        self._marvinos_sock = sock_path
+
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.timeout is not None:
+            s.settimeout(self.timeout)
+        s.connect(self._marvinos_sock)
+        self.sock = s
+
+
+class _UnixHTTPHandler(urllib.request.AbstractHTTPHandler):
+    def __init__(self, sock_path: str):
+        super().__init__()
+        self._sock_path = sock_path
+
+    def http_open(self, req: urllib.request.Request):
+        def _conn(host: str, timeout: float | None = None):
+            return _UnixHTTPConnection(self._sock_path, timeout=timeout)
+
+        return self.do_open(_conn, req)
 
 
 def _load_local_api_token() -> str:
@@ -96,7 +148,7 @@ class Client:
         # api_mode is accepted for older desktop.json values; always native.
         _ = api_mode
         self.api_mode = "native"
-        self.file_api_url = (file_api_url or base_url or DEFAULT_FILE_API_URL).rstrip("/")
+        self.file_api_url = _normalize_file_api_origin(file_api_url or base_url)
         self.whisper_url = (whisper_url or DEFAULT_WHISPER_URL).rstrip("/")
         self.speech_url = (speech_url or DEFAULT_SPEECH_URL).rstrip("/")
         self.base_url = self.file_api_url
@@ -132,7 +184,12 @@ class Client:
 
     def _url(self, path: str, query: dict[str, Any] | None = None) -> str:
         origin, rewritten = self._origin_for(path)
-        url = origin + rewritten
+        sock = _unix_sock_path(origin)
+        if sock:
+            # urllib Request needs an http URL; the opener connects via the UDS.
+            url = "http://localhost" + rewritten
+        else:
+            url = origin + rewritten
         if query:
             clean = {k: v for k, v in query.items() if v is not None}
             if clean:
@@ -170,7 +227,12 @@ class Client:
         return self._urlopen(req, timeout, path)
 
     def _urlopen(self, req: urllib.request.Request, timeout: float | None, path: str = ""):
+        origin, _ = self._origin_for(path or "/")
+        sock = _unix_sock_path(origin)
         try:
+            if sock:
+                opener = urllib.request.build_opener(_UnixHTTPHandler(sock))
+                return opener.open(req, timeout=timeout)
             return urllib.request.urlopen(req, context=self._ssl, timeout=timeout)
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", "replace")
@@ -189,8 +251,9 @@ class Client:
                 pass
             raise ApiError(str(detail or f"HTTP {exc.code}"), exc.code) from exc
         except urllib.error.URLError as exc:
-            origin, _ = self._origin_for(path or "/")
             raise ApiError(f"Cannot reach {origin}: {exc.reason}") from exc
+        except OSError as exc:
+            raise ApiError(f"Cannot reach {origin}: {exc}") from exc
 
     def raw(
         self,
