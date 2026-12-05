@@ -62,12 +62,40 @@ if [ -d "${STACK_ROOT}/prompts" ]; then
   rsync -a "${STACK_ROOT}/prompts/" "${DATA_ROOT}/indexer/prompts/"
 fi
 
-# Ensure Ollama is installed (full mode only)
+# Ensure Ollama is installed (full mode only). Download + checksum-pin the
+# upstream install script (never curl|sh). Override pin only with
+# MARVINOS_OLLAMA_INSTALL_INSECURE=1 for break-glass.
 INSTALL_MODE="${MARVINOS_MODE:-full}"
 if [ "${INSTALL_MODE}" = "full" ]; then
   if ! command -v ollama >/dev/null 2>&1 || ! id ollama >/dev/null 2>&1; then
-    echo "==> Installing Ollama"
-    curl -fsSL https://ollama.com/install.sh | sh
+    echo "==> Installing Ollama (checksum-pinned install script)"
+    OLLAMA_SHA_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/env/ollama-install.sha256"
+    EXPECTED_SHA="$(grep -E '^[0-9a-f]{64}$' "${OLLAMA_SHA_FILE}" 2>/dev/null | head -n1 || true)"
+    if [ -z "${EXPECTED_SHA}" ]; then
+      echo "ERROR: missing pinned digest in ${OLLAMA_SHA_FILE}" >&2
+      exit 1
+    fi
+    echo "    pinned sha256=${EXPECTED_SHA}"
+    OLLAMA_SCRIPT="$(mktemp /tmp/marvinos-ollama-install.XXXXXX.sh)"
+    cleanup_ollama_script() { rm -f "${OLLAMA_SCRIPT}"; }
+    trap cleanup_ollama_script EXIT
+    curl -fsSL "https://ollama.com/install.sh" -o "${OLLAMA_SCRIPT}"
+    ACTUAL_SHA="$(sha256sum "${OLLAMA_SCRIPT}" | awk '{print $1}')"
+    if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+      echo "ERROR: Ollama install.sh checksum mismatch" >&2
+      echo "  expected: ${EXPECTED_SHA}" >&2
+      echo "  actual:   ${ACTUAL_SHA}" >&2
+      echo "  Refresh native/env/ollama-install.sha256 after reviewing upstream," >&2
+      echo "  or set MARVINOS_OLLAMA_INSTALL_INSECURE=1 to bypass (break-glass)." >&2
+      if [ "${MARVINOS_OLLAMA_INSTALL_INSECURE:-0}" != "1" ]; then
+        exit 1
+      fi
+      echo "WARNING: proceeding with mismatched script (INSECURE override)" >&2
+    fi
+    chmod 0700 "${OLLAMA_SCRIPT}"
+    sh "${OLLAMA_SCRIPT}"
+    trap - EXIT
+    cleanup_ollama_script
   fi
 fi
 
@@ -95,9 +123,15 @@ fi
 # Databases: root:marvinos 0750 under /var/lib (never inside a user's home).
 install -d -o root -g marvinos -m 0750 "${DB_DIR}"
 
-# Qdrant API key: reuse existing if present (never rotate on re-setup)
+# Qdrant API key: reuse secrets store / legacy env if present (never rotate on re-setup)
+mkdir -p /etc/marvinos/secrets
+chown root:marvinos /etc/marvinos/secrets
+chmod 750 /etc/marvinos/secrets
 QKEY=""
-if [ -f /etc/marvinos/system.env ]; then
+if [ -f /etc/marvinos/secrets/qdrant.api-key ]; then
+  QKEY="$(tr -d ' \t\r\n' </etc/marvinos/secrets/qdrant.api-key || true)"
+fi
+if [ -z "${QKEY}" ] && [ -f /etc/marvinos/system.env ]; then
   QKEY="$(grep -E '^QDRANT_API_KEY=' /etc/marvinos/system.env | head -1 | cut -d= -f2- || true)"
 fi
 if [ -z "${QKEY}" ] && [ -f "${DATA_ROOT}/.env" ]; then
@@ -109,6 +143,10 @@ fi
 if [ -z "${QKEY}" ]; then
   QKEY="$(openssl rand -hex 32)"
 fi
+umask 077
+printf '%s\n' "${QKEY}" >/etc/marvinos/secrets/qdrant.api-key
+chown root:marvinos /etc/marvinos/secrets/qdrant.api-key
+chmod 600 /etc/marvinos/secrets/qdrant.api-key
 
 # Whisper device: caller may export MARVINOS_WHISPER_DEVICE; else detect / force.
 WHISPER_DEVICE="${MARVINOS_WHISPER_DEVICE:-}"
@@ -127,19 +165,31 @@ if [ -z "${WHISPER_DEVICE}" ]; then
   esac
 fi
 
-# Render system.env
+# Render system.env (no inline Qdrant/local-API secrets — FILE refs only)
 sed \
   -e "s|__STACK_ROOT__|${STACK_ROOT}|g" \
   -e "s|__DATA_ROOT__|${DATA_ROOT}|g" \
   -e "s|__DB_DIR__|${DB_DIR}|g" \
-  -e "s|__QDRANT_API_KEY__|${QKEY}|g" \
   -e "s|^MARVINOS_WHISPER_DEVICE=.*|MARVINOS_WHISPER_DEVICE=${WHISPER_DEVICE}|" \
   "${STACK_ROOT}/native/env/system.env.template" > /etc/marvinos/system.env
+# Drop any leftover inline secrets from older installs / template drift.
+sed -i \
+  -e '/^QDRANT_API_KEY=/d' \
+  -e '/^QDRANT__SERVICE__API_KEY=/d' \
+  -e '/^MARVINOS_LOCAL_API_TOKEN=/d' \
+  /etc/marvinos/system.env
+if ! grep -q '^QDRANT_API_KEY_FILE=' /etc/marvinos/system.env; then
+  echo "QDRANT_API_KEY_FILE=/etc/marvinos/secrets/qdrant.api-key" >>/etc/marvinos/system.env
+fi
+if ! grep -q '^MARVINOS_LOCAL_API_TOKEN_FILE=' /etc/marvinos/system.env; then
+  echo "MARVINOS_LOCAL_API_TOKEN_FILE=/etc/marvinos/local-api.token" >>/etc/marvinos/system.env
+fi
 chown root:marvinos /etc/marvinos/system.env
 chmod 640 /etc/marvinos/system.env
 
 # Host-local API token: required by file_api for every non-public loopback call.
 # Desktop apps read the copy under indexer/config (ACL'd to the installing user).
+# Never append MARVINOS_LOCAL_API_TOKEN= to system.env — file only.
 LOCAL_API_TOKEN=""
 if [ -f /etc/marvinos/local-api.token ]; then
   LOCAL_API_TOKEN="$(tr -d ' \t\r\n' </etc/marvinos/local-api.token || true)"
@@ -158,14 +208,8 @@ if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && command -v setfacl
   setfacl -m "u:${SUDO_USER}:r" /etc/marvinos/local-api.token || true
   setfacl -m "u:${SUDO_USER}:r" "${DATA_ROOT}/indexer/config/local-api.token" || true
 fi
-# Keep runtime env in sync for services that prefer the env var.
-if grep -q '^MARVINOS_LOCAL_API_TOKEN=' /etc/marvinos/system.env; then
-  sed -i "s|^MARVINOS_LOCAL_API_TOKEN=.*|MARVINOS_LOCAL_API_TOKEN=${LOCAL_API_TOKEN}|" /etc/marvinos/system.env
-else
-  echo "MARVINOS_LOCAL_API_TOKEN=${LOCAL_API_TOKEN}" >>/etc/marvinos/system.env
-fi
 
-# Also refresh native.env used by run-*.sh (quoted paths)
+# Also refresh native.env used by run-*.sh (quoted paths; secrets via FILE refs)
 cat > "${STACK_ROOT}/native/env/native.env" <<EOF
 INDEXER_DATA_DIR="${DB_DIR}"
 PROMPTS_DIR="${DATA_ROOT}/indexer/prompts"
@@ -177,8 +221,8 @@ HOST_HOME_MOUNT=/home
 SCAN_ROOTS=/home
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 QDRANT_URI=http://127.0.0.1:6333
-QDRANT_API_KEY=${QKEY}
-MARVINOS_LOCAL_API_TOKEN=${LOCAL_API_TOKEN}
+QDRANT_API_KEY_FILE=/etc/marvinos/secrets/qdrant.api-key
+MARVINOS_LOCAL_API_TOKEN_FILE=/etc/marvinos/local-api.token
 RANKER_URL=http://127.0.0.1:8091
 CONTEXT_BUILDER_URL=http://127.0.0.1:8092
 DESKTOP_AGENT_URL=http://127.0.0.1:8765
@@ -190,6 +234,8 @@ MARVINOS_WHISPER_MODEL=small
 MARVINOS_WHISPER_MODEL_PATH="${DATA_ROOT}/whisper/models--Systran--faster-whisper-small"
 MARVINOS_VISION_MODEL_DIR="${DATA_ROOT}/models/vision"
 EOF
+chown root:marvinos "${STACK_ROOT}/native/env/native.env"
+chmod 640 "${STACK_ROOT}/native/env/native.env"
 
 # Move any databases still sitting in the data root (e.g. under /home) to ${DB_DIR}.
 # Existing installs upgrade in place; the installer restarts the services afterwards.
@@ -292,8 +338,21 @@ if [ -n "${MARVINOS_TLS_EXTRA_SANS:-}" ]; then
   _san="${_san},${MARVINOS_TLS_EXTRA_SANS}"
 fi
 
-# Post-quantum TLS certificates (NIST FIPS 204 ML-DSA-87 + TLS 1.3 ML-KEM key exchange).
+# Post-quantum TLS: ML-DSA-87 leaf certs + TLS 1.3 with hybrid ML-KEM groups
+# (enforced via /etc/marvinos/openssl-pq.cnf → OPENSSL_CONF).
 PQ_TLS_ALG="${MARVINOS_PQ_TLS_ALG:-mldsa87}"
+install -d -m 0755 /etc/marvinos
+# Peer/fleet bearer tokens live here (0600), not inline in peer.env / JSON.
+install -d -m 0750 -o root -g marvinos /etc/marvinos/secrets 2>/dev/null \
+  || install -d -m 0750 /etc/marvinos/secrets
+if [ -f "${STACK_ROOT}/native/env/openssl-pq.cnf" ]; then
+  install -m 0644 "${STACK_ROOT}/native/env/openssl-pq.cnf" /etc/marvinos/openssl-pq.cnf
+fi
+if ! openssl list -tls-groups -tls1_3 2>/dev/null | grep -qiE 'MLKEM|ML-KEM'; then
+  echo "WARNING: OpenSSL on this host does not advertise ML-KEM TLS groups." >&2
+  echo "         Peer TLS will still use ML-DSA certificates + TLS 1.3, but hybrid" >&2
+  echo "         ML-KEM key exchange requires OpenSSL 3.5+ (Debian 13)." >&2
+fi
 _cert_needs_regen() {
   local cert="$1" key="$2"
   [ -f "${cert}" ] && [ -f "${key}" ] || return 0
@@ -357,7 +416,7 @@ if id -u ollama >/dev/null 2>&1; then
   chown -R ollama:ollama /var/lib/marvinos/ollama
 fi
 
-# Qdrant config
+# Qdrant config (key from secrets; file readable by marvinos group only)
 cat > /etc/marvinos/qdrant.yaml <<EOF
 log_level: INFO
 storage:
@@ -368,7 +427,8 @@ service:
   grpc_port: 6334
   api_key: ${QKEY}
 EOF
-chown marvinos:marvinos /etc/marvinos/qdrant.yaml
+chown root:marvinos /etc/marvinos/qdrant.yaml
+chmod 640 /etc/marvinos/qdrant.yaml
 
 # Ollama: models under /var/lib/marvinos (writable by ollama user)
 mkdir -p /etc/systemd/system/ollama.service.d

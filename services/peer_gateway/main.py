@@ -45,6 +45,11 @@ from marvinos_common import fleet_roster  # noqa: E402
 from marvinos_common import fleet_sync_state  # noqa: E402
 from marvinos_common import gpu_bench  # noqa: E402
 from marvinos_common.db import FSIRepository  # noqa: E402
+from marvinos_common.local_auth import (  # noqa: E402
+    TOKEN_HEADER,
+    load_local_api_token,
+    token_matches,
+)
 
 PEERS_FILE = Path(os.environ.get("MARVINOS_PEERS_FILE", "/etc/marvinos/peers.json"))
 TLS_CERT_FILE = Path(os.environ.get("MARVINOS_PEER_TLS_CERT", "/etc/marvinos/peer-tls/cert.pem"))
@@ -56,7 +61,19 @@ LOCAL_OLLAMA = os.environ.get("MARVINOS_LOCAL_OLLAMA", "http://127.0.0.1:11434")
 LOCAL_QDRANT = os.environ.get("MARVINOS_LOCAL_QDRANT", "http://127.0.0.1:6333").rstrip("/")
 LOCAL_WHISPER = os.environ.get("MARVINOS_LOCAL_WHISPER", "http://127.0.0.1:9000").rstrip("/")
 LOCAL_TTS = os.environ.get("MARVINOS_LOCAL_TTS", "http://127.0.0.1:8000").rstrip("/")
-LOCAL_QDRANT_KEY = os.environ.get("QDRANT_API_KEY", "").strip()
+def _resolve_local_qdrant_key() -> str:
+    try:
+        from marvinos_common import secrets_store
+
+        return secrets_store.resolve_qdrant_api_key(
+            inline=os.environ.get("QDRANT_API_KEY"),
+            key_file=os.environ.get("QDRANT_API_KEY_FILE"),
+        )
+    except Exception:
+        return (os.environ.get("QDRANT_API_KEY") or "").strip()
+
+
+LOCAL_QDRANT_KEY = _resolve_local_qdrant_key()
 LOCAL_QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "marvinos_files").strip() or "marvinos_files"
 LOCAL_FSI_DB = Path(os.environ.get("FSI_DB_PATH", "/var/lib/marvinos/indexer/fsi.db"))
 LOCAL_EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "qwen3-embedding:0.6b").strip()
@@ -242,6 +259,7 @@ class FairShareAccountant:
     def _active_peer_ids_unlocked(self, now: float) -> list[str]:
         state = _load_state()
         active: list[str] = []
+        # Pairwise peers.json admissions.
         for peer_id, rec in (state.get("peers") or {}).items():
             if not isinstance(rec, dict) or rec.get("revoked"):
                 continue
@@ -258,6 +276,22 @@ class FairShareAccountant:
                 active.append(peer_id)
             elif peer_id in self._in_flight and any(self._in_flight[peer_id].values()):
                 active.append(peer_id)
+        # Fleet roster members (thick + thin) that recently touched this gateway.
+        # Without this, fair-share denominators under-count fleet-only clients.
+        try:
+            for m in fleet_roster.load_members(active_only=True):
+                peer_id = str(m.get("node_id") or "").strip()
+                if not peer_id or peer_id in active:
+                    continue
+                last = self._last_active.get(peer_id)
+                if last is not None and (now - last) <= ACTIVE_PEER_WINDOW_SEC:
+                    active.append(peer_id)
+                elif peer_id in self._in_flight and any(
+                    (self._in_flight.get(peer_id) or {}).values()
+                ):
+                    active.append(peer_id)
+        except Exception:
+            pass
         return sorted(set(active))
 
     def _totals_unlocked(self, role: str) -> tuple[int, int]:
@@ -627,6 +661,26 @@ def _is_loopback_client(request: Request) -> bool:
     return host in {"127.0.0.1", "::1", "localhost"}
 
 
+def _require_local_api_token(request: Request) -> None:
+    """Require the same local API token file_api uses (header or Bearer)."""
+    expected = load_local_api_token()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Local API token is not configured (/etc/marvinos/local-api.token)",
+        )
+    provided = (request.headers.get(TOKEN_HEADER) or "").strip()
+    if not provided:
+        auth = (request.headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+    if not token_matches(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail=f"Local API token required (header {TOKEN_HEADER})",
+        )
+
+
 @app.get("/peer/health")
 def peer_health() -> dict[str, Any]:
     node = fleet_roster.load_node()
@@ -648,6 +702,7 @@ def peer_admin_status(request: Request) -> dict[str, Any]:
     """Loopback-only fair-share + GPU view for local ops / Web Console."""
     if not _is_loopback_client(request):
         raise HTTPException(status_code=403, detail="Loopback only")
+    _require_local_api_token(request)
     node = fleet_roster.load_node()
     roster = fleet_roster.load_roster()
     return {
@@ -831,7 +886,9 @@ def fleet_join(req: FleetJoinRequest, request: Request) -> dict[str, Any]:
 
 @app.get("/peer/fleet/roster")
 def get_fleet_roster(request: Request) -> dict[str, Any]:
-    if not _is_loopback_client(request):
+    if _is_loopback_client(request):
+        _require_local_api_token(request)
+    else:
         _authenticate_peer(request)
     roster = fleet_roster.load_roster()
     if not roster:
@@ -841,7 +898,9 @@ def get_fleet_roster(request: Request) -> dict[str, Any]:
 
 @app.post("/peer/fleet/roster")
 async def push_fleet_roster(request: Request) -> dict[str, Any]:
-    if not _is_loopback_client(request):
+    if _is_loopback_client(request):
+        _require_local_api_token(request)
+    else:
         peer = _authenticate_peer(request)
         # Same gate as fleet_revoke: only fleet-authenticated thick peers (not legacy
         # pairwise peers that lack fleet_auth).
@@ -859,7 +918,9 @@ async def push_fleet_roster(request: Request) -> dict[str, Any]:
 
 @app.post("/peer/fleet/revoke")
 def fleet_revoke(req: FleetRevokeRequest, request: Request) -> dict[str, Any]:
-    if not _is_loopback_client(request):
+    if _is_loopback_client(request):
+        _require_local_api_token(request)
+    else:
         peer = _authenticate_peer(request)
         if not (peer.get("fleet_auth") and str(peer.get("role") or "") == "thick"):
             raise HTTPException(status_code=403, detail="Only thick nodes may revoke members")
@@ -1312,6 +1373,7 @@ async def proxy_qdrant(subpath: str, request: Request) -> Response:
 
 def _require_thick_peer(request: Request) -> dict[str, Any]:
     if _is_loopback_client(request):
+        _require_local_api_token(request)
         return {"peer_id": _local_node_key(), "role": "thick", "fleet_auth": True}
     peer = _authenticate_peer(request)
     if peer.get("fleet_auth") and str(peer.get("role") or "") != "thick":
@@ -1365,7 +1427,9 @@ def _qdrant_collections_info() -> dict[str, dict[str, Any]]:
 
 @app.get("/peer/sync/watermarks")
 def peer_sync_watermarks(request: Request) -> dict[str, Any]:
-    if not _is_loopback_client(request):
+    if _is_loopback_client(request):
+        _require_local_api_token(request)
+    else:
         _authenticate_peer(request)
     me = _local_node_key()
     sql_map: dict[str, dict[str, int]] = {}
@@ -1774,12 +1838,44 @@ async def proxy_tts(subpath: str, request: Request) -> Response:
 
 if __name__ == "__main__":
     import uvicorn
+    from uvicorn import Config, Server
 
-    uvicorn.run(
-        app,
-        host=PEER_BIND,
-        port=PEER_PORT,
-        ssl_certfile=str(TLS_CERT_FILE),
-        ssl_keyfile=str(TLS_KEY_FILE),
-        log_level="info",
-    )
+    try:
+        from marvinos_common.peer_trust import (
+            ensure_openssl_pq_conf_env,
+            mlkem_groups_available,
+            server_tls_context,
+        )
+
+        conf = ensure_openssl_pq_conf_env()
+        if conf and not mlkem_groups_available():
+            print(
+                "WARNING: OPENSSL_CONF set but OpenSSL lacks ML-KEM TLS groups; "
+                "upgrade to OpenSSL 3.5+ for hybrid PQ key exchange",
+                flush=True,
+            )
+        ssl_ctx = server_tls_context(TLS_CERT_FILE, TLS_KEY_FILE)
+    except Exception as exc:
+        print(f"WARNING: PQ TLS server context failed ({exc}); falling back to cert files", flush=True)
+        ssl_ctx = None
+
+    if ssl_ctx is not None:
+        config = Config(
+            app,
+            host=PEER_BIND,
+            port=PEER_PORT,
+            log_level="info",
+            ssl_certfile=str(TLS_CERT_FILE),
+            ssl_keyfile=str(TLS_KEY_FILE),
+        )
+        config.ssl = ssl_ctx
+        Server(config).run()
+    else:
+        uvicorn.run(
+            app,
+            host=PEER_BIND,
+            port=PEER_PORT,
+            ssl_certfile=str(TLS_CERT_FILE),
+            ssl_keyfile=str(TLS_KEY_FILE),
+            log_level="info",
+        )

@@ -5,7 +5,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, AliasChoices
+from pydantic import Field, AliasChoices, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -98,8 +98,28 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("QDRANT_COLLECTION", "qdrant_collection"),
     )
 
+    @model_validator(mode="after")
+    def _hydrate_qdrant_key_from_secrets(self) -> "Settings":
+        """Load Qdrant key from secrets / QDRANT_API_KEY_FILE when env has no inline key."""
+        if (self.qdrant_api_key or "").strip():
+            return self
+        try:
+            from marvinos_common import secrets_store
+
+            tok = secrets_store.resolve_qdrant_api_key(
+                inline=os.environ.get("QDRANT_API_KEY"),
+                key_file=os.environ.get("QDRANT_API_KEY_FILE"),
+            )
+            if tok:
+                object.__setattr__(self, "qdrant_api_key", tok)
+        except Exception:
+            pass
+        return self
+
+    # Defaults must be models that marvinos-setup pulls (native/env/ollama-models.txt).
+    # Never default to a model the installer does not provision.
     summary_model: str = Field(
-        default="llama3.2",
+        default="qwen2.5:1.5b",
         validation_alias=AliasChoices("SUMMARY_MODEL", "summary_model"),
     )
     # Ask answers (separate from indexing summaries so Ask speed/persona
@@ -109,7 +129,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("ANSWER_MODEL", "answer_model"),
     )
     ranking_model: str = Field(
-        default="llama3.2",
+        default="qwen2.5:1.5b",
         validation_alias=AliasChoices("RANKING_MODEL", "ranking_model"),
     )
     embedding_model: str = Field(
@@ -129,12 +149,18 @@ class Settings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("VISION_ENABLED", "vision_enabled"),
     )
+    # Cosine thresholds for the learned embeddings (SFace for people, CLIP for objects).
+    # Calibrated on real photos. SFace pairs in 0.36-0.48 mix the same person with
+    # different people and cartoons, so a low threshold chains unrelated faces into
+    # one entity. Pairs at 0.50-0.60 were mostly the same person, so faces use 0.50
+    # (prefer splitting one person into two IDs over merging strangers).
+    # CLIP pairs in 0.85-0.92 were almost all unrelated, so objects need >= 0.95.
     face_match_threshold: float = Field(
-        default=0.82,
+        default=0.50,
         validation_alias=AliasChoices("FACE_MATCH_THRESHOLD", "face_match_threshold"),
     )
     object_match_threshold: float = Field(
-        default=0.88,
+        default=0.95,
         validation_alias=AliasChoices(
             "OBJECT_MATCH_THRESHOLD", "object_match_threshold"
         ),
@@ -145,16 +171,16 @@ class Settings(BaseSettings):
             "VISION_MAX_IMAGE_BYTES", "vision_max_image_bytes"
         ),
     )
-    # Per VL HTTP call. Slow/CPU remotes can take many minutes per image step.
+    # Per VL HTTP call (GPU workers; cold loads + slow GPUs stay well under 180s).
     vision_ollama_timeout: float = Field(
-        default=1800.0,
+        default=180.0,
         validation_alias=AliasChoices(
             "VISION_OLLAMA_TIMEOUT", "vision_ollama_timeout"
         ),
     )
     # Per embedding HTTP call (RAG indexer sticky workers).
     rag_ollama_timeout: float = Field(
-        default=300.0,
+        default=120.0,
         validation_alias=AliasChoices(
             "RAG_OLLAMA_TIMEOUT", "rag_ollama_timeout"
         ),
@@ -391,9 +417,39 @@ class Settings(BaseSettings):
                 break
         return roles
 
+    def _paired_peer_ollama_url(self) -> str:
+        """Ollama URL from peer.env when this host is a client of another provider.
+
+        Full hosts keep local OLLAMA_BASE_URL and get the peer as an extra so
+        fleet scheduling can offload without abandoning the local GPU.
+        Thin hosts typically set OLLAMA_BASE_URL to the peer path already.
+        """
+        from marvinos_common.ollama_client import normalize_ollama_url
+
+        peer_url = (os.environ.get("MARVINOS_PEER_URL") or "").strip().rstrip("/")
+        if not peer_url:
+            # peer.env may be sourced into the process; also try reading the file.
+            peer_env = Path(os.environ.get("MARVINOS_PEER_ENV", "/etc/marvinos/peer.env"))
+            if peer_env.is_file():
+                try:
+                    for line in peer_env.read_text(encoding="utf-8", errors="replace").splitlines():
+                        line = line.strip()
+                        if line.startswith("MARVINOS_PEER_URL="):
+                            peer_url = line.split("=", 1)[1].strip().strip('"').strip("'").rstrip("/")
+                            break
+                except OSError:
+                    peer_url = ""
+        if not peer_url:
+            return ""
+        return normalize_ollama_url(f"{peer_url}/peer/ollama")
+
     def resolved_extra_ollama_urls(self, role: str | None = None) -> list[str]:
-        """Up to five supplemental Ollama servers (env + JSON, JSON wins order)."""
-        from marvinos_common.ollama_client import MAX_EXTRA_OLLAMA_URLS, normalize_ollama_url
+        """Supplemental Ollama servers: manual (max five) plus every linked fleet host."""
+        from marvinos_common.ollama_client import (
+            MAX_EXTRA_OLLAMA_URLS,
+            MAX_FLEET_LINKS,
+            normalize_ollama_url,
+        )
 
         local = normalize_ollama_url(self.ollama_base_url) or "http://127.0.0.1:11434"
         roles = self.ollama_endpoint_roles()
@@ -415,6 +471,20 @@ class Settings(BaseSettings):
             elif self.ollama_extra_urls.strip():
                 ordered = [part.strip() for part in self.ollama_extra_urls.split(",")]
 
+        # Fleet offload: every enabled link (peer-links.json, plus a legacy peer.env
+        # pairing) whose GPUs we may use. Each link keeps its own bearer token.
+        try:
+            from marvinos_common.peer_links import enabled_gpu_links, ollama_url_for
+
+            for link in enabled_gpu_links():
+                peer_ollama = normalize_ollama_url(ollama_url_for(link))
+                if peer_ollama and peer_ollama.lower() != local.lower():
+                    ordered.append(peer_ollama)
+        except Exception:
+            peer_ollama = self._paired_peer_ollama_url()
+            if peer_ollama and peer_ollama.lower() != local.lower():
+                ordered.append(peer_ollama)
+
         seen: set[str] = set()
         for raw in ordered:
             url = normalize_ollama_url(raw)
@@ -426,12 +496,14 @@ class Settings(BaseSettings):
                 continue
             seen.add(key)
             out.append(url)
-            if len(out) >= MAX_EXTRA_OLLAMA_URLS:
+            # Manual entries are capped at MAX_EXTRA_OLLAMA_URLS; linked fleet hosts
+            # get their own headroom so a larger mesh is not silently truncated.
+            if len(out) >= MAX_EXTRA_OLLAMA_URLS + MAX_FLEET_LINKS:
                 break
         return out
 
     def resolved_ollama_urls(self, role: str | None = None) -> list[str]:
-        """Local Ollama first, then extras. Optional role filters Text/RAG/Vision."""
+        """Local Ollama first, then extras, fleet-ranked. Optional role filter."""
         from marvinos_common.ollama_client import dedupe_ollama_urls, normalize_ollama_url
 
         local = normalize_ollama_url(self.ollama_base_url) or "http://127.0.0.1:11434"
@@ -445,21 +517,36 @@ class Settings(BaseSettings):
         # Never leave a role with zero workers — fall back to local.
         if role and not urls:
             urls = [local]
+        if len(urls) > 1:
+            try:
+                from marvinos_common.fleet import rank_ollama_urls
+
+                urls = rank_ollama_urls(urls, role=role or "text")
+            except Exception:
+                pass
         return urls
 
-    def make_ollama_client(self, timeout: float = 120.0):
-        """Local-only for chat/ranker; indexers should pass use_pool=True via helper below."""
-        from marvinos_common.ollama_client import OllamaClient, is_loopback_url
+    def make_ollama_client(self, timeout: float = 120.0, *, priority: str = "interactive"):
+        """Interactive client for chat/ask; indexers use sticky workers instead."""
+        from marvinos_common.ollama_client import OllamaClient
 
         url = self.resolved_ollama_urls()[0]
-        return OllamaClient(url, timeout=timeout, insecure=not is_loopback_url(url))
+        return OllamaClient(
+            url,
+            timeout=timeout,
+            role="text",
+            priority=priority,
+        )
 
     def make_indexer_ollama_client(self, timeout: float = 120.0, *, role: str | None = "text"):
         """First sticky client (compat). Prefer make_sticky_ollama_clients()."""
         from marvinos_common.ollama_client import make_sticky_ollama_clients
 
         return make_sticky_ollama_clients(
-            self.resolved_ollama_urls(role=role), timeout=timeout
+            self.resolved_ollama_urls(role=role),
+            timeout=timeout,
+            role=role,
+            priority="batch",
         )[0]
 
     def make_sticky_ollama_clients(
@@ -476,15 +563,26 @@ class Settings(BaseSettings):
         from marvinos_common.ollama_client import make_sticky_ollama_clients
 
         return make_sticky_ollama_clients(
-            self.resolved_ollama_urls(role=role), timeout=timeout
+            self.resolved_ollama_urls(role=role),
+            timeout=timeout,
+            role=role,
+            priority="batch",
         )
+
+    def is_thin_mode(self) -> bool:
+        return os.environ.get("MARVINOS_MODE", "full").strip().lower() == "thin"
 
     def indexer_parallelism(self, role: str | None = None) -> int:
         """Ollama-bound workers: one sticky pull-worker per enabled endpoint."""
         return max(1, len(self.resolved_ollama_urls(role=role)))
 
     def filesystem_indexer_parallelism(self) -> int:
-        """FS hash/metadata workers. Images no longer call Ollama here, so run hotter."""
+        """FS hash/metadata workers. Lighter on thin hosts to protect desktop RAM/IO."""
+        override = os.environ.get("MARVINOS_FS_WORKERS", "").strip()
+        if override.isdigit() and int(override) >= 1:
+            return int(override)
+        if self.is_thin_mode():
+            return 2
         return max(6, self.indexer_parallelism(role="text") * 2)
 
 

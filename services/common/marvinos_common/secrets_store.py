@@ -23,6 +23,9 @@ DEFAULT_SECRETS_DIR = Path("/etc/marvinos/secrets")
 ENV_SECRETS_DIR = "MARVINOS_SECRETS_DIR"
 ENV_ENCRYPT = "MARVINOS_SECRETS_ENCRYPT"
 MASTER_KEY_NAME = ".master.key"
+QDRANT_SECRET_NAME = "qdrant.api-key"
+DEFAULT_SYSTEM_ENV = Path("/etc/marvinos/system.env")
+DEFAULT_NATIVE_ENV = Path("/opt/marvinos/native/env/native.env")
 
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9._@+-]+$")
 
@@ -251,12 +254,34 @@ def persist_primary_peer_token(token: str, *, encrypt: bool | None = None) -> Pa
     return write_secret("peer-primary.token", token, encrypt=encrypt)
 
 
+def persist_qdrant_api_key(key: str, *, encrypt: bool | None = None) -> Path:
+    """Store the local Qdrant API key under ``qdrant.api-key`` (0600)."""
+    return write_secret(QDRANT_SECRET_NAME, key, encrypt=encrypt)
+
+
+def qdrant_key_file_ref() -> str:
+    """Env line pointing at the Qdrant API key secret (never embed the key)."""
+    return f"QDRANT_API_KEY_FILE={secret_path(QDRANT_SECRET_NAME)}"
+
+
+def resolve_qdrant_api_key(
+    *,
+    inline: str | None = None,
+    key_file: str | Path | None = None,
+) -> str:
+    """Resolve Qdrant API key: secrets store, then ``*_FILE``, then inline env."""
+    return resolve_token(
+        inline=inline,
+        token_file=key_file or os.environ.get("QDRANT_API_KEY_FILE"),
+        secret_name=QDRANT_SECRET_NAME,
+    )
+
+
 def peer_env_token_refs() -> list[str]:
     """peer.env lines that point at the secrets store (never embed the bearer)."""
     path = secret_path("peer-primary.token")
     return [
         f"MARVINOS_PEER_TOKEN_FILE={path}",
-        # QDRANT_API_KEY is hydrated at runtime from the same secret (see config.Settings).
     ]
 
 
@@ -298,6 +323,7 @@ def migrate_peer_env_file(path: Path | None = None) -> bool:
     raw = env_path.read_text(encoding="utf-8")
     kept: list[str] = []
     token = ""
+    qdrant_key = ""
     changed = False
     for line in raw.splitlines():
         stripped = line.strip()
@@ -307,21 +333,131 @@ def migrate_peer_env_file(path: Path | None = None) -> bool:
             token = stripped.split("=", 1)[1].strip().strip("'\"")
             changed = True
             continue
-        if stripped.startswith("QDRANT_API_KEY="):
-            if not token:
-                token = stripped.split("=", 1)[1].strip().strip("'\"")
+        if stripped.startswith("QDRANT_API_KEY=") and not stripped.startswith(
+            "QDRANT_API_KEY_FILE="
+        ):
+            qdrant_key = stripped.split("=", 1)[1].strip().strip("'\"")
             changed = True
             continue
-        if stripped.startswith("MARVINOS_PEER_TOKEN_FILE="):
+        if stripped.startswith("MARVINOS_PEER_TOKEN_FILE=") or stripped.startswith(
+            "QDRANT_API_KEY_FILE="
+        ):
             kept.append(line)
             continue
         kept.append(line)
     if token:
         persist_primary_peer_token(token)
+    if qdrant_key:
+        persist_qdrant_api_key(qdrant_key)
     if not any("MARVINOS_PEER_TOKEN_FILE=" in ln for ln in kept) and (
         token or secret_path("peer-primary.token").is_file()
     ):
         kept.extend(peer_env_token_refs())
+        changed = True
+    if qdrant_key and not any("QDRANT_API_KEY_FILE=" in ln for ln in kept):
+        kept.append(qdrant_key_file_ref())
+        changed = True
+    if not changed:
+        return False
+    env_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o640)
+    except OSError:
+        pass
+    return True
+
+
+def migrate_system_env_file(path: Path | None = None) -> bool:
+    """Move Qdrant/local-API tokens out of system.env into secrets / token files."""
+    env_path = Path(path) if path else Path(
+        os.environ.get("MARVINOS_SYSTEM_ENV", str(DEFAULT_SYSTEM_ENV))
+    )
+    if not env_path.is_file():
+        return False
+    raw_lines = env_path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    qdrant_key = ""
+    changed = False
+    has_qdrant_file = False
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith("QDRANT_API_KEY_FILE="):
+            has_qdrant_file = True
+            kept.append(line)
+            continue
+        if stripped.startswith("QDRANT_API_KEY="):
+            qdrant_key = stripped.split("=", 1)[1].strip().strip("'\"")
+            changed = True
+            continue
+        if stripped.startswith("QDRANT__SERVICE__API_KEY="):
+            if not qdrant_key:
+                qdrant_key = stripped.split("=", 1)[1].strip().strip("'\"")
+            changed = True
+            continue
+        if stripped.startswith("MARVINOS_LOCAL_API_TOKEN=") and not stripped.startswith(
+            "MARVINOS_LOCAL_API_TOKEN_FILE="
+        ):
+            # Token stays in /etc/marvinos/local-api.token; do not keep env copy.
+            changed = True
+            continue
+        kept.append(line)
+    if qdrant_key:
+        persist_qdrant_api_key(qdrant_key)
+    if not has_qdrant_file and (
+        qdrant_key or secret_path(QDRANT_SECRET_NAME).is_file()
+    ):
+        kept.append(qdrant_key_file_ref())
+        changed = True
+    if not changed:
+        return False
+    env_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o640)
+    except OSError:
+        pass
+    return True
+
+
+def migrate_native_env_file(path: Path | None = None) -> bool:
+    """Strip inline Qdrant/local-API secrets from native.env; leave FILE refs."""
+    env_path = Path(path) if path else Path(
+        os.environ.get("MARVINOS_NATIVE_ENV", str(DEFAULT_NATIVE_ENV))
+    )
+    if not env_path.is_file():
+        return False
+    raw_lines = env_path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    qdrant_key = ""
+    changed = False
+    has_qdrant_file = False
+    has_local_file = False
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith("QDRANT_API_KEY_FILE="):
+            has_qdrant_file = True
+            kept.append(line)
+            continue
+        if stripped.startswith("MARVINOS_LOCAL_API_TOKEN_FILE="):
+            has_local_file = True
+            kept.append(line)
+            continue
+        if stripped.startswith("QDRANT_API_KEY="):
+            qdrant_key = stripped.split("=", 1)[1].strip().strip("'\"")
+            changed = True
+            continue
+        if stripped.startswith("MARVINOS_LOCAL_API_TOKEN="):
+            changed = True
+            continue
+        kept.append(line)
+    if qdrant_key:
+        persist_qdrant_api_key(qdrant_key)
+    if not has_qdrant_file and (
+        qdrant_key or secret_path(QDRANT_SECRET_NAME).is_file()
+    ):
+        kept.append(qdrant_key_file_ref())
+        changed = True
+    if not has_local_file:
+        kept.append("MARVINOS_LOCAL_API_TOKEN_FILE=/etc/marvinos/local-api.token")
         changed = True
     if not changed:
         return False

@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 from marvinos_common import fleet_roster, peer_links  # noqa: E402
 from marvinos_common.peer_trust import (  # noqa: E402
     PeerTrustError,
+    assert_join_target_allowed,
     pin_provider_ca,
     tofu_pq_ssl_context,
     trust_env_lines,
@@ -129,6 +130,11 @@ def cmd_join(args: argparse.Namespace) -> int:
     provider = args.provider.rstrip("/")
     if not provider.startswith("http://") and not provider.startswith("https://"):
         provider = f"https://{provider}:8443"
+    try:
+        provider = assert_join_target_allowed(provider)
+    except PeerTrustError as exc:
+        print(f"Pairing refused: {exc}", file=sys.stderr)
+        return 1
 
     try:
         tofu_ctx = tofu_pq_ssl_context(
@@ -178,20 +184,21 @@ def cmd_join(args: argparse.Namespace) -> int:
     )
 
     if primary:
-        PEER_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
-        lines = [
+        from marvinos_common import secrets_store
+
+        header = [
             f"# Paired with {prov_host} ({provider}) at {_utc_now()}",
             f"MARVINOS_PEER_ID={peer_id}",
             f"MARVINOS_PEER_URL={provider}",
-            f"MARVINOS_PEER_TOKEN={token}",
         ]
+        extra: list[str] = []
         if thin:
             # Thin clients route all GPU/vector work through the primary provider.
-            lines.extend(
+            # Bearer lives in secrets store; QDRANT_API_KEY is hydrated at runtime.
+            extra.extend(
                 [
                     f"OLLAMA_BASE_URL={ollama_url}",
                     f"QDRANT_URI={qdrant_url}",
-                    f"QDRANT_API_KEY={token}",
                     f"QDRANT_COLLECTION={collection}",
                     f"MARVINOS_WHISPER_URL={whisper_url}",
                     f"MARVINOS_TTS_URL={tts_url}",
@@ -203,25 +210,19 @@ def cmd_join(args: argparse.Namespace) -> int:
             except PeerTrustError as exc:
                 print(f"Pairing aborted: {exc}", file=sys.stderr)
                 return 1
-            lines.extend(trust_env_lines(ca_path))
+            extra.extend(trust_env_lines(ca_path))
             print(f"Pinned provider certificate {fp[:16]}... -> {ca_path}")
         else:
-            lines.extend(
+            extra.extend(
                 [
                     f"# Full mode: local GPU kept; peer Ollama available at {ollama_url}",
                     f"MARVINOS_PEER_OLLAMA_URL={ollama_url}",
                     f"MARVINOS_PEER_COLLECTION={collection}",
                 ]
             )
-        PEER_ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.chmod(PEER_ENV_FILE, 0o640)
-        try:
-            import grp
-
-            gid = grp.getgrnam("marvinos").gr_gid
-            os.chown(PEER_ENV_FILE, 0, gid)
-        except Exception:
-            pass
+        secrets_store.write_peer_env(
+            PEER_ENV_FILE, header_lines=header, token=token, extra_lines=extra
+        )
     # The peer's Ollama reaches the services through peer-links.json
     # (config.resolved_extra_ollama_urls); nothing is added to ollama_endpoints.json
     # so that "unlink" fully removes it.
@@ -284,6 +285,107 @@ def cmd_revoke(args: argparse.Namespace) -> int:
         return 1
     _save_state(state)
     print(f"Revoked {matched} peer(s) matching '{target}'.")
+    return 0
+
+
+def cmd_secrets_migrate(_args: argparse.Namespace) -> int:
+    """Move inline peer/fleet tokens into /etc/marvinos/secrets (0600)."""
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer secrets migrate", file=sys.stderr)
+        return 1
+    from marvinos_common import secrets_store
+
+    changed = []
+    if secrets_store.migrate_peer_env_file(PEER_ENV_FILE):
+        changed.append(str(PEER_ENV_FILE))
+    if secrets_store.migrate_system_env_file():
+        changed.append(str(secrets_store.DEFAULT_SYSTEM_ENV))
+    if secrets_store.migrate_native_env_file():
+        changed.append(str(secrets_store.DEFAULT_NATIVE_ENV))
+    # Force peer-links.json rewrite so inline tokens become token_file refs.
+    try:
+        links = peer_links._load_file()  # noqa: SLF001 — migrate stored links only
+        if links:
+            peer_links.save_links(links)  # save_links redacts tokens to secrets
+            changed.append(str(peer_links.links_file()))
+    except Exception as exc:
+        print(f"peer-links migrate warning: {exc}", file=sys.stderr)
+    try:
+        node = fleet_roster.load_node() or {}
+        tok = str(node.get("token") or "").strip()
+        if tok:
+            fleet_roster._persist_node(node)  # noqa: SLF001 — migrate path
+            changed.append("fleet node.json")
+    except Exception as exc:
+        print(f"fleet node migrate warning: {exc}", file=sys.stderr)
+    secrets_store.ensure_secrets_dir()
+    if changed:
+        print("Migrated secrets for:")
+        for item in changed:
+            print(f"  - {item}")
+    else:
+        print(f"Secrets already externalized under {secrets_store.secrets_dir()}")
+    return 0
+
+
+def cmd_rotate_token(args: argparse.Namespace) -> int:
+    """Rotate a pairwise peer bearer (provider) or install a new outbound token (client)."""
+    if os.geteuid() != 0:
+        print("Run as root: sudo marvinos-peer rotate-token ...", file=sys.stderr)
+        return 1
+    from marvinos_common import secrets_store
+
+    install = (getattr(args, "install", "") or "").strip()
+    if install:
+        secrets_store.persist_primary_peer_token(install)
+        # Keep peer.env pointing at the secret file without embedding the bearer.
+        if PEER_ENV_FILE.is_file():
+            secrets_store.migrate_peer_env_file(PEER_ENV_FILE)
+        else:
+            secrets_store.write_peer_env(
+                PEER_ENV_FILE,
+                header_lines=[
+                    f"# Token rotated at {_utc_now()}",
+                    f"MARVINOS_PEER_URL={_read_env_value(PEER_ENV_FILE, 'MARVINOS_PEER_URL')}",
+                ],
+                token=install,
+            )
+        # Also update matching peer-links entry when URL is known.
+        url = (
+            os.environ.get("MARVINOS_PEER_URL")
+            or _read_env_value(PEER_ENV_FILE, "MARVINOS_PEER_URL")
+            or ""
+        ).strip()
+        if url:
+            peer_links.upsert_link(url=url, token=install)
+        print(f"Installed new primary peer token into {secrets_store.secret_path('peer-primary.token')}")
+        print("Restart local services (or re-run marvinos-setup) so workers reload the secret.")
+        return 0
+
+    target = (getattr(args, "target", "") or "").strip()
+    if not target:
+        print("Provide a peer name/id to rotate, or --install <token> on the client.", file=sys.stderr)
+        return 1
+    state = _load_state()
+    peers = state.get("peers") or {}
+    matched_id = ""
+    for pid, rec in peers.items():
+        if rec.get("revoked"):
+            continue
+        if pid == target or rec.get("name") == target:
+            matched_id = pid
+            break
+    if not matched_id:
+        print(f"No active pairwise peer matching '{target}'", file=sys.stderr)
+        return 1
+    new_token = secrets.token_urlsafe(32)
+    peers[matched_id]["token_sha256"] = hashlib.sha256(new_token.encode("utf-8")).hexdigest()
+    peers[matched_id]["rotated_at"] = _utc_now()
+    _save_state(state)
+    print(f"Rotated pairwise token for {matched_id} ({peers[matched_id].get('name')}).")
+    print("Give this one-time token to the peer host:")
+    print(new_token)
+    print("On that host: sudo marvinos-peer rotate-token --install '<token>'")
     return 0
 
 
@@ -506,6 +608,11 @@ def cmd_fleet_join(args: argparse.Namespace) -> int:
     provider = args.provider.rstrip("/")
     if not provider.startswith("http://") and not provider.startswith("https://"):
         provider = f"https://{provider}:8443"
+    try:
+        provider = assert_join_target_allowed(provider)
+    except PeerTrustError as exc:
+        print(f"Fleet join refused: {exc}", file=sys.stderr)
+        return 1
     mode = (_read_env_value(SYSTEM_ENV_FILE, "MARVINOS_MODE") or "full").strip().lower()
     role = (args.role or ("thin" if mode == "thin" else "thick")).strip().lower()
     my_url = (args.url or "").strip()
@@ -565,44 +672,40 @@ def cmd_fleet_join(args: argparse.Namespace) -> int:
         return 1
 
     # Keep peer.env aligned for legacy/env-only readers and TLS trust.
+    # Bearer tokens go to /etc/marvinos/secrets (0600), not peer.env.
+    from marvinos_common import secrets_store
+
     ca_path = fleet_roster.peer_ca_bundle_file()
     token = node["token"]
     collection = node["collection"]
-    lines = [
+    header = [
         f"# Fleet Group {node['fleet_id']} member {node['node_id']} joined via {provider} at {_utc_now()}",
         f"MARVINOS_PEER_ID={node['node_id']}",
         f"MARVINOS_PEER_URL={provider}",
-        f"MARVINOS_PEER_TOKEN={token}",
     ]
+    extra: list[str] = []
     if node["role"] == "thin":
-        lines.extend(
+        extra.extend(
             [
                 f"OLLAMA_BASE_URL={provider}/peer/ollama",
                 f"QDRANT_URI={provider}/peer/qdrant",
-                f"QDRANT_API_KEY={token}",
                 f"QDRANT_COLLECTION={collection}",
                 f"MARVINOS_WHISPER_URL={provider}/peer/whisper",
                 f"MARVINOS_TTS_URL={provider}/peer/tts",
             ]
         )
     else:
-        lines.extend(
+        extra.extend(
             [
                 f"MARVINOS_PEER_OLLAMA_URL={provider}/peer/ollama",
                 f"MARVINOS_PEER_COLLECTION={collection}",
             ]
         )
     if ca_path.is_file():
-        lines.extend(trust_env_lines(ca_path))
-    PEER_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PEER_ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(PEER_ENV_FILE, 0o640)
-    try:
-        import grp
-
-        os.chown(PEER_ENV_FILE, 0, grp.getgrnam("marvinos").gr_gid)
-    except Exception:
-        pass
+        extra.extend(trust_env_lines(ca_path))
+    secrets_store.write_peer_env(
+        PEER_ENV_FILE, header_lines=header, token=token, extra_lines=extra
+    )
 
     units = [
         "marvinos-file-api.service",
@@ -917,6 +1020,31 @@ def main() -> int:
     p_rev = sub.add_parser("revoke", help="Revoke a paired peer by name or peer_id")
     p_rev.add_argument("target", help="Peer name or peer_id")
     p_rev.set_defaults(func=cmd_revoke)
+
+    p_secrets = sub.add_parser("secrets", help="Manage host-local peer/fleet secrets")
+    sec_sub = p_secrets.add_subparsers(dest="secrets_cmd", required=True)
+    p_sec_mig = sec_sub.add_parser(
+        "migrate",
+        help="Move inline tokens from peer.env / peer-links / node.json into /etc/marvinos/secrets",
+    )
+    p_sec_mig.set_defaults(func=cmd_secrets_migrate)
+
+    p_rot = sub.add_parser(
+        "rotate-token",
+        help="Rotate a pairwise peer bearer (provider) or install a new token (client)",
+    )
+    p_rot.add_argument(
+        "target",
+        nargs="?",
+        default="",
+        help="Peer name or peer_id on this Provider (omit with --install)",
+    )
+    p_rot.add_argument(
+        "--install",
+        default="",
+        help="Client: install this one-time token as the primary peer secret",
+    )
+    p_rot.set_defaults(func=cmd_rotate_token)
 
     p_links = sub.add_parser("links", help="List hosts whose GPUs this machine can use")
     p_links.set_defaults(func=cmd_links)

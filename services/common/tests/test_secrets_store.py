@@ -58,3 +58,54 @@ def test_rotate_secret(tmp_path, monkeypatch):
     new = secrets_store.rotate_secret("peer-primary.token")
     assert new and new != "old"
     assert secrets_store.read_secret("peer-primary.token") == new
+
+
+def test_migrate_system_env_strips_inline_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARVINOS_SECRETS_DIR", str(tmp_path / "secrets"))
+    env_path = tmp_path / "system.env"
+    env_path.write_text(
+        "QDRANT_URI=http://127.0.0.1:6333\n"
+        "QDRANT_API_KEY=qdrant-secret-value\n"
+        "QDRANT__SERVICE__API_KEY=qdrant-secret-value\n"
+        "MARVINOS_LOCAL_API_TOKEN=local-token-value\n"
+        "OLLAMA_BASE_URL=http://127.0.0.1:11434\n",
+        encoding="utf-8",
+    )
+    assert secrets_store.migrate_system_env_file(env_path) is True
+    text = env_path.read_text(encoding="utf-8")
+    assert "qdrant-secret-value" not in text
+    assert "local-token-value" not in text
+    assert "QDRANT_API_KEY=" not in text or "QDRANT_API_KEY_FILE=" in text
+    assert "MARVINOS_LOCAL_API_TOKEN=" not in text or "MARVINOS_LOCAL_API_TOKEN_FILE=" in text
+    assert "QDRANT_API_KEY_FILE=" in text
+    assert secrets_store.read_secret("qdrant.api-key") == "qdrant-secret-value"
+
+
+def test_resolve_qdrant_api_key_prefers_secret(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARVINOS_SECRETS_DIR", str(tmp_path / "secrets"))
+    monkeypatch.delenv("QDRANT_API_KEY", raising=False)
+    monkeypatch.delenv("QDRANT_API_KEY_FILE", raising=False)
+    secrets_store.persist_qdrant_api_key("from-secret")
+    assert secrets_store.resolve_qdrant_api_key(inline="") == "from-secret"
+    file_path = tmp_path / "alt.key"
+    file_path.write_text("from-file\n", encoding="utf-8")
+    # Secret name wins over file when both exist (resolve_token order).
+    assert (
+        secrets_store.resolve_qdrant_api_key(inline="", key_file=file_path)
+        == "from-secret"
+    )
+
+
+def test_settings_hydrates_qdrant_key_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARVINOS_SECRETS_DIR", str(tmp_path / "secrets"))
+    key_file = tmp_path / "qdrant.api-key"
+    key_file.write_text("file-hydrated-key\n", encoding="utf-8")
+    monkeypatch.delenv("QDRANT_API_KEY", raising=False)
+    monkeypatch.setenv("QDRANT_API_KEY_FILE", str(key_file))
+    # Clear cached settings if any.
+    from marvinos_common import config as cfg
+
+    cfg.get_settings.cache_clear()
+    settings = cfg.Settings()
+    assert settings.qdrant_api_key == "file-hydrated-key"
+    cfg.get_settings.cache_clear()
