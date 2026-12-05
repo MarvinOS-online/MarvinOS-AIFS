@@ -13,7 +13,8 @@ group governed by a post-quantum ML-DSA cluster root (NIST FIPS 204):
   - Each member has a bearer token (SHA-256 in the roster). Hot-path auth does not
     need the root private key.
   - Active thick ``cert_pem`` values from a root-signed roster rebuild ``peer-ca.pem``
-    (TLS 1.3 + ML-KEM). Peer gossip cannot mint trust without a root signature.
+    (TLS 1.3 clients; hybrid ML-KEM via OpenSSL ``OPENSSL_CONF`` / openssl-pq.cnf).
+    Peer gossip cannot mint trust without a root signature.
 """
 
 from __future__ import annotations
@@ -354,6 +355,56 @@ def sign_roster_payload(payload: dict[str, Any], ca_key_pem: str | None = None) 
 # ---------------------------------------------------------------------------
 
 
+def _hydrate_node_token(node: dict[str, Any]) -> dict[str, Any]:
+    """Load fleet bearer from secrets store; migrate legacy inline token if needed."""
+    from marvinos_common import secrets_store
+
+    out = dict(node)
+    inline = str(out.get("token") or "").strip()
+    try:
+        token = secrets_store.resolve_token(
+            inline=inline,
+            token_file=out.get("token_file"),
+            secret_name="fleet-node.token",
+        )
+    except OSError:
+        token = inline
+    if inline and token == inline:
+        try:
+            secrets_store.migrate_inline_token(secret_name="fleet-node.token", inline=inline)
+            # Rewrite node.json without the plaintext token (keep a path hint).
+            redacted = dict(out)
+            redacted.pop("token", None)
+            redacted["token_file"] = str(secrets_store.secret_path("fleet-node.token"))
+            _atomic_write(node_file(), json.dumps(redacted, indent=2, sort_keys=True) + "\n", 0o640)
+            out = redacted
+        except Exception:
+            pass
+    if token:
+        out["token"] = token
+    return out
+
+
+def _persist_node(node: dict[str, Any]) -> dict[str, Any]:
+    """Write node.json with bearer moved into the secrets store."""
+    from marvinos_common import secrets_store
+
+    out = dict(node)
+    token = str(out.get("token") or "").strip()
+    if token:
+        try:
+            secrets_store.migrate_inline_token(secret_name="fleet-node.token", inline=token)
+            out.pop("token", None)
+            out["token_file"] = str(secrets_store.secret_path("fleet-node.token"))
+        except Exception:
+            pass
+    _atomic_write(node_file(), json.dumps(out, indent=2, sort_keys=True) + "\n", 0o640)
+    # Return in-memory form that still carries the token for the caller.
+    if token:
+        out["token"] = token
+    return out
+
+
 def load_node() -> dict[str, Any] | None:
     global _NODE_CACHE
     path = node_file()
@@ -367,7 +418,7 @@ def load_node() -> dict[str, Any] | None:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and raw.get("node_id") and raw.get("fleet_id"):
-                data = raw
+                data = _hydrate_node_token(raw)
         except (OSError, ValueError):
             data = None
     with _CACHE_LOCK:
@@ -376,6 +427,13 @@ def load_node() -> dict[str, Any] | None:
 
 
 def load_roster() -> dict[str, Any] | None:
+    """Load the on-disk roster only if its ML-DSA signature still verifies.
+
+    Network ingest (``merge_signed_roster`` / ``install_joined_fleet``) already
+    verifies before write. This closes the separate trust boundary at hot-path
+    read / restart: a locally rewritten ``roster.json`` with a broken signature
+    must not admit peers, seed ``peer-ca.pem``, or drive routing.
+    """
     global _ROSTER_CACHE
     path = roster_file()
     stamp = _file_stamp(path)
@@ -388,7 +446,9 @@ def load_roster() -> dict[str, Any] | None:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("payload"), dict):
-                data = raw
+                # Fail closed: missing/unreadable ca.pub or bad signature → no roster.
+                if verify_signed_roster(raw):
+                    data = raw
         except (OSError, ValueError):
             data = None
     with _CACHE_LOCK:
@@ -482,7 +542,14 @@ def my_node_id() -> str:
 
 def my_fleet_token() -> str:
     node = load_node()
-    return str(node.get("token") or "") if node else ""
+    if not node:
+        return ""
+    tok = str(node.get("token") or "").strip()
+    if tok:
+        return tok
+    from marvinos_common import secrets_store
+
+    return secrets_store.read_secret("fleet-node.token")
 
 
 def my_collection() -> str:
@@ -612,43 +679,86 @@ def rebuild_fleet_ca_bundle(ca_bundle_path: Path | None = None) -> Path | None:
     return target
 
 
-def peer_ssl_verify(url: str = "") -> ssl.SSLContext | bool:
-    """Return a strict TLS 1.3 + ML-DSA verification context for Fleet peers.
+def _link_cert_sha256(base_url: str) -> str:
+    """Fingerprint from peer-links for a gateway base, if recorded."""
+    try:
+        from marvinos_common import peer_links
 
-    When ``peer-ca.pem`` contains pinned PQ fleet certificates, returns an
-    ``SSLContext`` enforcing TLS 1.3+ and certificate + hostname verification
-    against ``peer-ca.pem``. If ``url`` points to an unpinned legacy/manual host
-    outside the roster, falls back to ``False`` (self-signed unpinned LAN).
+        want = _norm_base(base_url)
+        for link in peer_links.load_links(include_legacy=True):
+            if _norm_base(str(link.get("url") or "")) != want:
+                continue
+            fp = str(link.get("cert_sha256") or "").strip().lower().replace(":", "")
+            if fp:
+                return fp
+    except Exception:
+        pass
+    return ""
+
+
+def peer_ssl_verify(url: str = "") -> ssl.SSLContext | bool:
+    """Return a strict TLS 1.3 verification context for Fleet / peer HTTPS.
+
+    Never returns ``False`` (httpx verify-disabled) for ``https://`` URLs.
+    Fleet thick members use ``peer-ca.pem`` (ML-DSA leaves + hostname check).
+    All other HTTPS targets get a sticky leaf pin (optional peer-links fingerprint).
     """
     global _SSL_CTX_CACHE
+    raw = (url or "").strip()
+    if not raw.lower().startswith("https://"):
+        return True
+
+    from marvinos_common.peer_trust import apply_pq_tls_groups, ensure_openssl_pq_conf_env
+
+    ensure_openssl_pq_conf_env()
+
+    base = _norm_base(raw.split("/peer", 1)[0] if "/peer" in raw else raw)
     bundle = peer_ca_bundle_file()
-    if not bundle.is_file():
-        return False if (url or "").lower().startswith("https://") else True
+    thick_urls = {
+        _norm_base(str(m.get("url") or ""))
+        for m in load_members(role="thick", active_only=True)
+        if m.get("cert_pem") and m.get("url")
+    }
+    use_bundle = bool(bundle.is_file()) and (not thick_urls or base in thick_urls)
 
-    if url:
-        base = _norm_base(url.split("/peer", 1)[0] if "/peer" in url else url)
-        thick_urls = {_norm_base(str(m.get("url") or "")) for m in load_members(role="thick", active_only=True) if m.get("cert_pem")}
-        if thick_urls and base not in thick_urls:
-            # Manual non-fleet HTTPS link without a pinned cert in the roster
-            return False
+    if use_bundle:
+        stamp = _file_stamp(bundle)
+        with _CACHE_LOCK:
+            if _SSL_CTX_CACHE and _SSL_CTX_CACHE[0] == stamp:
+                return _SSL_CTX_CACHE[1]
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.load_verify_locations(cafile=str(bundle))
+            apply_pq_tls_groups(ctx)
+        except (OSError, ssl.SSLError):
+            use_bundle = False
+        else:
+            with _CACHE_LOCK:
+                _SSL_CTX_CACHE = (stamp, ctx)
+            return ctx
 
-    stamp = _file_stamp(bundle)
-    with _CACHE_LOCK:
-        if _SSL_CTX_CACHE and _SSL_CTX_CACHE[0] == stamp:
-            return _SSL_CTX_CACHE[1]
+    # Non-roster / missing bundle: sticky leaf pin — never verify=False.
+    from marvinos_common.ollama_client import lan_https_ssl_context
 
+    expected = _link_cert_sha256(base)
     try:
+        return lan_https_ssl_context(
+            raw if "://" in raw else base,
+            expected_sha256=expected or None,
+            enforce_expiry=False,
+        )
+    except (OSError, TimeoutError, ssl.SSLError, ValueError):
+        # Host unreachable for TOFU (offline peer / test fake DNS). Return a
+        # fail-closed TLS 1.3 context with no trust anchors — never verify=False.
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.check_hostname = True
         ctx.verify_mode = ssl.CERT_REQUIRED
-        ctx.load_verify_locations(cafile=str(bundle))
-    except (OSError, ssl.SSLError):
-        return False if (url or "").lower().startswith("https://") else True
-
-    with _CACHE_LOCK:
-        _SSL_CTX_CACHE = (stamp, ctx)
-    return ctx
+        apply_pq_tls_groups(ctx)
+        return ctx
 
 
 # ---------------------------------------------------------------------------
@@ -724,7 +834,7 @@ def init_fleet(
 
         _atomic_write(ca_key_file(), priv_pem, 0o600)
         _atomic_write(ca_pub_file(), pub_pem, 0o644)
-        _atomic_write(node_file(), json.dumps(node, indent=2, sort_keys=True) + "\n", 0o640)
+        node = _persist_node(node)
         _atomic_write(roster_file(), json.dumps(signed, indent=2, sort_keys=True) + "\n", 0o640)
         _invalidate_caches()
         rebuild_fleet_ca_bundle()
@@ -876,7 +986,7 @@ def install_joined_fleet(
                 legacy.unlink()
             except OSError:
                 pass
-        _atomic_write(node_file(), json.dumps(node, indent=2, sort_keys=True) + "\n", 0o640)
+        _persist_node(dict(node))
         _atomic_write(
             roster_file(), json.dumps(signed_roster, indent=2, sort_keys=True) + "\n", 0o640
         )

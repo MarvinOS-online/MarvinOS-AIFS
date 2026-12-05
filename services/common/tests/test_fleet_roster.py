@@ -21,6 +21,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("MARVINOS_PEER_LINKS", str(tmp_path / "peer-links.json"))
     monkeypatch.setenv("MARVINOS_PEER_ENV", str(tmp_path / "peer.env"))
     monkeypatch.setenv("MARVINOS_PEER_CA_FILE", str(tmp_path / "peer-ca.pem"))
+    monkeypatch.setenv("MARVINOS_SECRETS_DIR", str(tmp_path / "secrets"))
     monkeypatch.delenv("MARVINOS_PEER_URL", raising=False)
     monkeypatch.delenv("MARVINOS_PEER_TOKEN", raising=False)
     fr._invalidate_caches()
@@ -308,4 +309,144 @@ def test_join_ignores_distributed_ca_key_and_local_block(tmp_path, monkeypatch):
     assert fr.authenticate_fleet_token(res["node"]["token"]) is None
     assert fr.unblock_peer_locally("Blackbox")
     assert fr.authenticate_fleet_token(res["node"]["token"]) is not None
+
+
+def _write_roster_raw(signed: dict) -> None:
+    """Bypass ceremony writers — simulate local FS rewrite of roster.json."""
+    path = fr.roster_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(signed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fr._invalidate_caches()
+
+
+def test_load_roster_rejects_live_tamper_while_running():
+    """Case 1: roster.json rewritten while process is up → hot path fails closed."""
+    res = fr.init_fleet(name="Blackbox", url="https://10.9.0.132:8443")
+    token = res["node"]["token"]
+    assert fr.authenticate_fleet_token(token) is not None
+
+    tampered = json.loads(json.dumps(res["roster"]))
+    # Keep a plausible version bump so naive version checks would look fine.
+    tampered["payload"]["version"] = int(tampered["payload"]["version"]) + 1
+    tampered["payload"]["members"].append(
+        {
+            "node_id": "attacker",
+            "name": "attacker",
+            "role": "thick",
+            "url": "https://evil.example:8443",
+            "collection": "marvinos_evil",
+            "token_sha256": fr.hash_token("attacker-tok"),
+            "status": "active",
+            "cert_pem": "",
+            "cert_sha256": "",
+        }
+    )
+    _write_roster_raw(tampered)
+
+    assert fr.load_roster() is None
+    assert fr.authenticate_fleet_token(token) is None
+    assert fr.authenticate_fleet_token("attacker-tok") is None
+    assert fr.load_members(active_only=True) == []
+
+
+def test_load_roster_rejects_restart_with_modified_file():
+    """Case 2: cold load after restart with a rewritten roster → fail closed."""
+    res = fr.init_fleet(name="Blackbox", url="https://10.9.0.132:8443")
+    token = res["node"]["token"]
+
+    bad = json.loads(json.dumps(res["roster"]))
+    bad["payload"]["members"] = []
+    bad["payload"]["version"] = 999
+    _write_roster_raw(bad)
+    # Simulate process restart: drop in-memory cache entirely.
+    fr._invalidate_caches()
+
+    assert fr.load_roster() is None
+    assert not fr.is_fleet_member()  # node.json still present, roster invalid
+    assert fr.authenticate_fleet_token(token) is None
+
+
+def test_load_roster_rejects_valid_version_invalid_signature():
+    """Case 3: version/fleet_id look fine, signature does not verify."""
+    res = fr.init_fleet(name="Blackbox", url="https://10.9.0.132:8443")
+    good = res["roster"]
+    assert fr.verify_signed_roster(good)
+
+    forged = json.loads(json.dumps(good))
+    forged["payload"]["version"] = int(good["payload"]["version"]) + 5
+    # Flip one byte of the signature without touching payload shape.
+    raw_sig = bytearray(base64.b64decode(forged["signature"]))
+    raw_sig[0] ^= 0x5A
+    forged["signature"] = base64.b64encode(bytes(raw_sig)).decode("ascii")
+    assert int(forged["payload"]["version"]) > int(good["payload"]["version"])
+    assert not fr.verify_signed_roster(forged)
+
+    _write_roster_raw(forged)
+    assert fr.load_roster() is None
+    assert fr.authenticate_fleet_token(res["node"]["token"]) is None
+
+
+def test_load_roster_rejects_unauthorized_cert_injection(tmp_path):
+    """Case 4: unsigned roster injects a PQ leaf never authorized by the CA.
+
+    Without load-time verify, rebuild_fleet_ca_bundle would trust that leaf.
+    """
+    res = fr.init_fleet(name="Blackbox", url="https://10.9.0.132:8443")
+    legit_token = res["node"]["token"]
+
+    evil_cert = tmp_path / "evil.crt"
+    evil_key = tmp_path / "evil.key"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "mldsa87", "-nodes", "-days", "1",
+            "-keyout", str(evil_key), "-out", str(evil_cert), "-subj", "/CN=evil",
+            "-addext", "subjectAltName=DNS:evil.example",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    evil_pem = evil_cert.read_text(encoding="utf-8")
+    evil_fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(evil_pem)).hexdigest()
+    assert fr.is_pq_cert_pem(evil_pem)
+
+    injected = json.loads(json.dumps(res["roster"]))
+    injected["payload"]["version"] = int(injected["payload"]["version"]) + 1
+    injected["payload"]["members"].append(
+        {
+            "node_id": "evil01",
+            "name": "evil",
+            "role": "thick",
+            "url": "https://evil.example:8443",
+            "collection": "marvinos_evil",
+            "token_sha256": fr.hash_token("evil-tok"),
+            "status": "active",
+            "cert_pem": evil_pem,
+            "cert_sha256": evil_fp,
+        }
+    )
+    # Leave signature as the OLD valid sig over the OLD payload → invalid now.
+    _write_roster_raw(injected)
+
+    assert fr.load_roster() is None
+    assert fr.authenticate_fleet_token("evil-tok") is None
+    assert fr.authenticate_fleet_token(legit_token) is None
+    # Bundle rebuild must not promote the injected leaf.
+    fr.rebuild_fleet_ca_bundle()
+    bundle_path = fr.peer_ca_bundle_file()
+    if bundle_path.is_file():
+        assert evil_pem.strip() not in bundle_path.read_text(encoding="utf-8")
+
+    # Recovery: restore a CA-signed roster, then ceremony enroll works again.
+    _write_roster_raw(res["roster"])
+    assert fr.load_roster() is not None
+    signed = fr.add_or_update_member(
+        node_id="friend",
+        name="friend",
+        role="thin",
+        token_sha256=fr.hash_token("friend-tok"),
+    )
+    assert fr.verify_signed_roster(signed)
+    assert fr.authenticate_fleet_token(legit_token) is not None
+    assert fr.authenticate_fleet_token("friend-tok") is not None
 
