@@ -64,8 +64,13 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = s
 
 
-class _UnixHTTPHandler(urllib.request.AbstractHTTPHandler):
+class _UnixHTTPHandler(urllib.request.HTTPHandler):
+    """Must subclass HTTPHandler (not AbstractHTTPHandler) so build_opener
+    replaces the default TCP handler; otherwise urllib dials localhost:80.
+    """
+
     def __init__(self, sock_path: str):
+        # debuglevel=0 — HTTPHandler.__init__ signature is (debuglevel=0).
         super().__init__()
         self._sock_path = sock_path
 
