@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
-from marvinos_common import desktop_users, fleetworker, fleet_roster, peer_links  # noqa: E402
+from marvinos_common import desktop_users, fleet_roster, llmworker, peer_links  # noqa: E402
 from marvinos_common.peer_trust import (  # noqa: E402
     PeerTrustError,
     assert_join_target_allowed,
