@@ -1,0 +1,23 @@
+[Unit]
+Description=MarvinOS Peer Gateway (authenticated HTTPS GPU/Qdrant sharing)
+After=network-online.target ollama.service marvinos-qdrant.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
+User=marvinos
+Group=marvinos
+WorkingDirectory=/opt/marvinos/services/peer_gateway
+ExecStart=/opt/marvinos/native/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/etc/marvinos /var/lib/marvinos /opt/MarvinOS_Data /tmp
+
+[Install]
+WantedBy=marvinos.target

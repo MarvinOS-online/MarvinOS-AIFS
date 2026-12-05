@@ -1,0 +1,25 @@
+[Unit]
+Description=MarvinOS Web Console (HTTPS Chat & Files with PAM login)
+After=network-online.target marvinos-file-api.service
+Wants=marvinos-file-api.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
+User=marvinos
+Group=marvinos
+# pam_unix needs group shadow to read /etc/shadow for password verify.
+SupplementaryGroups=shadow
+WorkingDirectory=/opt/marvinos/services/web_ui
+ExecStart=/opt/marvinos/native/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/etc/marvinos /var/lib/marvinos /opt/MarvinOS_Data /tmp
+
+[Install]
+WantedBy=marvinos.target

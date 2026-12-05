@@ -12,7 +12,7 @@ def test_write_and_read_secret(tmp_path, monkeypatch):
     monkeypatch.setenv("MARVINOS_SECRETS_DIR", str(tmp_path / "secrets"))
     path = secrets_store.write_secret("peer-primary.token", "abc123token")
     assert path.is_file()
-    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    assert oct(path.stat().st_mode & 0o777) == "0o640"
     assert secrets_store.read_secret("peer-primary.token") == "abc123token"
 
 

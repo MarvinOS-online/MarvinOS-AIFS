@@ -146,7 +146,7 @@ fi
 umask 077
 printf '%s\n' "${QKEY}" >/etc/marvinos/secrets/qdrant.api-key
 chown root:marvinos /etc/marvinos/secrets/qdrant.api-key
-chmod 600 /etc/marvinos/secrets/qdrant.api-key
+chmod 640 /etc/marvinos/secrets/qdrant.api-key
 
 # Whisper device: caller may export MARVINOS_WHISPER_DEVICE; else detect / force.
 WHISPER_DEVICE="${MARVINOS_WHISPER_DEVICE:-}"
@@ -372,6 +372,7 @@ _cert_needs_regen() {
 }
 
 # Generate self-signed post-quantum TLS cert for Web Console (both full and thin modes)
+# Keys are root:marvinos 0640 so User=marvinos services can load them (not world-readable).
 mkdir -p /etc/marvinos/web-tls
 if _cert_needs_regen /etc/marvinos/web-tls/cert.pem /etc/marvinos/web-tls/key.pem; then
   echo "==> Generating post-quantum Web Console TLS certificate (${PQ_TLS_ALG}, CN=${_adv_host})"
@@ -382,7 +383,10 @@ if _cert_needs_regen /etc/marvinos/web-tls/cert.pem /etc/marvinos/web-tls/key.pe
     -subj "/CN=${_adv_host}" \
     -addext "subjectAltName=${_san}" \
     >/dev/null 2>&1 || true
-  chmod 600 /etc/marvinos/web-tls/key.pem
+fi
+if [ -f /etc/marvinos/web-tls/key.pem ]; then
+  chown root:marvinos /etc/marvinos/web-tls/key.pem /etc/marvinos/web-tls/cert.pem
+  chmod 640 /etc/marvinos/web-tls/key.pem
   chmod 644 /etc/marvinos/web-tls/cert.pem
 fi
 
@@ -398,9 +402,37 @@ if [ "${INSTALL_MODE}" = "full" ]; then
       -subj "/CN=${_adv_host}" \
       -addext "subjectAltName=${_san}" \
       >/dev/null 2>&1 || true
-    chmod 600 /etc/marvinos/peer-tls/key.pem
+  fi
+  if [ -f /etc/marvinos/peer-tls/key.pem ]; then
+    chown root:marvinos /etc/marvinos/peer-tls/key.pem /etc/marvinos/peer-tls/cert.pem
+    chmod 640 /etc/marvinos/peer-tls/key.pem
     chmod 644 /etc/marvinos/peer-tls/cert.pem
   fi
+fi
+
+# Ensure marvinos can write peers/session state under /etc/marvinos and join shadow for PAM.
+chown root:marvinos /etc/marvinos
+chmod 775 /etc/marvinos
+# peers.json / peer.env / fleet / links must be group-writable for User=marvinos gateway.
+for _f in peers.json peer.env peer-links.json peer-ca.pem rag-concurrency.json web-session.key; do
+  if [ -e "/etc/marvinos/${_f}" ]; then
+    chown root:marvinos "/etc/marvinos/${_f}" 2>/dev/null || true
+    chmod 660 "/etc/marvinos/${_f}" 2>/dev/null || true
+  fi
+done
+if [ -d /etc/marvinos/fleet ]; then
+  chown -R root:marvinos /etc/marvinos/fleet
+  find /etc/marvinos/fleet -type d -exec chmod 2770 {} + 2>/dev/null || true
+  find /etc/marvinos/fleet -type f -exec chmod 660 {} + 2>/dev/null || true
+fi
+# Existing secrets may still be 0600 from older installs — open to group marvinos.
+if [ -d /etc/marvinos/secrets ]; then
+  chown root:marvinos /etc/marvinos/secrets
+  chmod 750 /etc/marvinos/secrets
+  find /etc/marvinos/secrets -type f ! -name '.master.key' -exec chmod 640 {} + 2>/dev/null || true
+fi
+if getent group shadow >/dev/null 2>&1; then
+  usermod -aG shadow marvinos 2>/dev/null || true
 fi
 
 # Runtime dirs outside /home (service users cannot traverse private homes)

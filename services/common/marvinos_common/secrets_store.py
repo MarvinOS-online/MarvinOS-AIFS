@@ -3,8 +3,9 @@
 Bearer tokens used to be stored inline in ``node.json``, ``peer-links.json``, and
 ``peer.env`` (mode 0640). Compromise of the ``marvinos`` group then exposed live
 credentials. This module keeps secrets under ``/etc/marvinos/secrets`` as
-individual ``0600`` files (root:marvinos). On LUKS-encrypted root that is the
-primary at-rest control; optional AES wrapping uses a sibling master key file.
+individual ``0640`` files (root:marvinos) so User=marvinos services can read
+them without running as root. On LUKS-encrypted root that is the primary
+at-rest control; optional AES wrapping uses a sibling master key file.
 
 Public JSON/env files should store only a reference (``token_file`` / path) or
 omit the secret entirely — loaders call ``resolve_token`` / ``read_secret``.
@@ -148,7 +149,8 @@ def write_secret(name: str, value: str, *, encrypt: bool | None = None) -> Path:
     payload = _encrypt_bytes(raw) if use_enc else raw + b"\n"
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(payload)
-    os.chmod(tmp, 0o600)
+    # 0640 root:marvinos — peer-gateway/web run as User=marvinos and must read secrets.
+    os.chmod(tmp, 0o640)
     try:
         import grp
 
