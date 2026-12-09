@@ -44,7 +44,11 @@ LEGACY_MAX_MAJOR=580
 LEGACY_RUN_FALLBACK="580.196.11"
 NV_DOWNLOAD_BASE="https://download.nvidia.com/XFree86/Linux-x86_64"
 CACHE_DIR="/var/cache/marvinos/nvidia"
+BACKUP_DIR="${MARVINOS_NVIDIA_BACKUP_DIR:-/var/lib/marvinos/nvidia-driver-backup}"
 PIN_FILE="/etc/apt/preferences.d/marvinos-nvidia-legacy.pref"
+NOUVEAU_FILE="/etc/modprobe.d/marvinos-blacklist-nouveau.conf"
+NOUVEAU_BLACKLIST_CREATED=0
+PIN_CREATED=0
 
 CHECK_ONLY=0
 for arg in "$@"; do
@@ -387,9 +391,87 @@ ensure_build_prereqs() {
 
 blacklist_nouveau() {
   if ! grep -rqs '^blacklist nouveau' /etc/modprobe.d/; then
-    printf 'blacklist nouveau\noptions nouveau modeset=0\n' >/etc/modprobe.d/marvinos-blacklist-nouveau.conf
+    printf 'blacklist nouveau\noptions nouveau modeset=0\n' >"${NOUVEAU_FILE}"
+    NOUVEAU_BLACKLIST_CREATED=1
     say "blacklisted nouveau"
   fi
+}
+
+# Snapshot the current driver so package uninstall / marvinos-restore-nvidia-driver
+# can put the previous stack back if setup's driver change goes sideways.
+detect_driver_method() {
+  if command -v nvidia-uninstall >/dev/null 2>&1 || [ -x /usr/bin/nvidia-installer ]; then
+    echo runfile
+  elif dpkg -l 2>/dev/null | awk '/^ii/ && $2 ~ /^(nvidia|libnvidia|cuda-drivers)/ { found=1 } END { exit !found }'; then
+    echo apt
+  elif [ -n "$(installed_driver_version || true)" ]; then
+    echo unknown
+  else
+    echo none
+  fi
+}
+
+snapshot_driver_state() {
+  local method ver pkgs_file manifest run_copy self_dir
+  mkdir -p "${BACKUP_DIR}"
+  pkgs_file="${BACKUP_DIR}/packages.txt"
+  manifest="${BACKUP_DIR}/manifest"
+  ver="$(installed_driver_version || true)"
+  method="$(detect_driver_method)"
+
+  # Durable copy: package files under /opt and /usr/bin are gone after apt remove,
+  # so postrm must be able to restore from this directory alone.
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -f "${self_dir}/restore-nvidia-driver.sh" ]; then
+    cp -a "${self_dir}/restore-nvidia-driver.sh" "${BACKUP_DIR}/restore-nvidia-driver.sh"
+    chmod 0755 "${BACKUP_DIR}/restore-nvidia-driver.sh"
+  fi
+
+  : >"${pkgs_file}"
+  dpkg -l 2>/dev/null | awk '/^ii/ && $2 ~ /^(nvidia|libnvidia|libcuda|libglx-nvidia|libegl-nvidia|libgl1-nvidia|libgles-nvidia|firmware-nvidia|glx-alternative-nvidia|libnvcuvid|xserver-xorg-video-nvidia|cuda-drivers)/ {print $2 "=" $3}' \
+    >"${pkgs_file}" || true
+
+  run_copy=""
+  if [ "${method}" = "runfile" ] && [ -n "${ver}" ]; then
+    local cand
+    for cand in \
+      "${CACHE_DIR}/NVIDIA-Linux-x86_64-${ver}.run" \
+      /var/cache/marvinos/nvidia/NVIDIA-Linux-x86_64-"${ver}".run \
+      /root/NVIDIA-Linux-x86_64-"${ver}".run
+    do
+      if [ -s "${cand}" ]; then
+        cp -a "${cand}" "${BACKUP_DIR}/previous-NVIDIA-Linux-x86_64-${ver}.run" 2>/dev/null \
+          && run_copy="${BACKUP_DIR}/previous-NVIDIA-Linux-x86_64-${ver}.run" \
+          && break
+      fi
+    done
+  fi
+
+  cat >"${manifest}" <<EOF
+# Pre-change NVIDIA driver snapshot written by ensure-nvidia-driver.sh
+CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+PREV_VERSION=${ver:-}
+PREV_METHOD=${method}
+PREV_RUNFILE=${run_copy}
+MARVINOS_ACTION=${ACTION}
+MARVINOS_FLAVOR=${FLAVOR}
+NOUVEAU_BLACKLIST_CREATED=0
+PIN_CREATED=0
+RESTORED=0
+EOF
+  say "snapshotted previous NVIDIA driver state to ${BACKUP_DIR} (restore: sudo marvinos-restore-nvidia-driver)"
+}
+
+finalize_snapshot_flags() {
+  local manifest="${BACKUP_DIR}/manifest"
+  [ -f "${manifest}" ] || return 0
+  # Rewrite creation flags after apply helpers may have set them.
+  {
+    grep -vE '^(NOUVEAU_BLACKLIST_CREATED|PIN_CREATED)=' "${manifest}" || true
+    echo "NOUVEAU_BLACKLIST_CREATED=${NOUVEAU_BLACKLIST_CREATED}"
+    echo "PIN_CREATED=${PIN_CREATED}"
+  } >"${manifest}.tmp"
+  mv -f "${manifest}.tmp" "${manifest}"
 }
 
 latest_legacy_run_version() {
@@ -433,6 +515,9 @@ install_legacy_runfile() {
     say "driver ${ver} registered with DKMS (survives kernel updates)"
   fi
   # NVIDIA-repo driver packages would pull R590+, which cannot drive these GPUs.
+  if [ ! -f "${PIN_FILE}" ]; then
+    PIN_CREATED=1
+  fi
   printf 'Package: nvidia-* libnvidia-* cuda-drivers* xserver-xorg-video-nvidia*\nPin: origin developer.download.nvidia.com\nPin-Priority: -1\n' >"${PIN_FILE}" 2>/dev/null || true
 }
 
@@ -469,6 +554,7 @@ install_open_driver() {
 }
 
 # ------------------------------------------------------------------------- apply
+snapshot_driver_state
 blacklist_nouveau
 stop_gpu_services
 purge_distro_nvidia
@@ -480,11 +566,13 @@ if [ "${FLAVOR}" = "proprietary" ]; then
     # nouveau blacklisted, build tools present, installer cached); after a reboot no
     # NVIDIA module is loaded and re-running this script completes the install.
     install_legacy_runfile --download-only
+    finalize_snapshot_flags
     command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u >/dev/null 2>&1 || true
     warn "the old NVIDIA kernel modules are in use by the running desktop session and cannot be unloaded"
     warn "the old driver is now removed; the desktop will use basic (non-NVIDIA) graphics after the reboot until the install finishes"
     say "REBOOT REQUIRED, then re-run: sudo marvinos-setup   (it will install NVIDIA ${LEGACY_MAX_MAJOR} on the clean boot)"
     say "(alternative without a reboot: switch to a text console with Ctrl+Alt+F3, log in, run 'sudo systemctl isolate multi-user.target', then 'sudo marvinos-setup')"
+    say "to undo the staged driver removal without finishing setup: sudo marvinos-restore-nvidia-driver"
     exit 10
   fi
   install_legacy_runfile
@@ -492,7 +580,9 @@ else
   ensure_build_prereqs
   install_open_driver
 fi
+finalize_snapshot_flags
 command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u >/dev/null 2>&1 || true
 
 say "NVIDIA driver ${ACTION} complete - REBOOT REQUIRED, then re-run: sudo marvinos-setup"
+say "to put the previous driver back later: sudo marvinos-restore-nvidia-driver (also runs on apt purge)"
 exit 10

@@ -93,6 +93,7 @@ run_driver_check() {
       echo ""
       echo "The NVIDIA driver was changed. Reboot this machine now, then re-run:"
       echo "  sudo marvinos-setup"
+      echo "To undo the driver change instead: sudo marvinos-restore-nvidia-driver"
       exit 0
       ;;
     *)

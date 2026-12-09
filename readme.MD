@@ -65,6 +65,28 @@ sudo marvinos-setup
 
 Use **`apt install ./…deb`**, not bare `dpkg -i` (so dependencies resolve). The `dist/` folder is gitignored; Release assets are the public installers.
 
+### WARNING — NVIDIA driver / CUDA
+
+`marvinos-setup` may **install or replace the NVIDIA driver** (and the matching CUDA
+level) so Ollama can use your GPUs. That can:
+
+- Blacklist `nouveau`
+- Purge conflicting distro NVIDIA packages
+- Install a proprietary NVIDIA `.run` driver (Maxwell / Pascal / Volta → R570–R580) **or**
+  add NVIDIA’s CUDA apt repo and install `nvidia-open` (Turing and newer / Blackwell)
+- Require a **reboot** (and sometimes a second `sudo marvinos-setup` after reboot)
+
+Before changing anything, setup writes a snapshot under
+`/var/lib/marvinos/nvidia-driver-backup/`. Uninstall (`apt remove` / `apt purge`)
+best-effort restores that previous driver; you can also run:
+
+```bash
+sudo marvinos-restore-nvidia-driver
+```
+
+Have SSH or a text console available if this GPU is also your display. Skip driver
+changes with `MARVINOS_SKIP_DRIVER_CHECK=1` or `MARVINOS_FORCE_DEVICE=cpu`.
+
 Force CPU Whisper when there is no usable NVIDIA GPU:
 
 ```bash
@@ -85,6 +107,7 @@ After setup:
 
 ### What setup does
 
+- Checks / installs a CUDA-capable NVIDIA driver for the GPUs present (see warning above)
 - Installs/refreshes systemd units under the MarvinOS stack
 - Creates `/etc/marvinos/system.env` from `native/env/system.env.template`
 - Pulls **only** the Ollama models listed in `native/env/ollama-models.txt`
@@ -136,6 +159,16 @@ sudo ./purge-index.sh
 
 ```bash
 sudo apt remove marvinos-desktop
+# or: sudo apt purge marvinos-desktop
+```
+
+If `marvinos-setup` replaced your NVIDIA driver, uninstall runs
+`marvinos-restore-nvidia-driver` from the snapshot under
+`/var/lib/marvinos/nvidia-driver-backup/` (best-effort) and then **reboot**.
+While the package is still installed you can restore without uninstalling:
+
+```bash
+sudo marvinos-restore-nvidia-driver
 ```
 
 ## License / use
