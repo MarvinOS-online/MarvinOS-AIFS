@@ -343,8 +343,12 @@ async def proxy_file_api(subpath: str, request: Request) -> Response:
     path = "/" + subpath.lstrip("/")
     if path.startswith("/ops/") or path in {
         "/system/ops-insights",
+        "/system/ops-log-health",
+        "/system/ops-log-health/clear",
         "/system/logs",
         "/system/drive-health",
+        "/system/drive-health/silence",
+        "/system/drive-health/silence-all",
     }:
         if not principal_is_admin(_session_principal(sess)):
             raise HTTPException(

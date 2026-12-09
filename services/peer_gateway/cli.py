@@ -1000,7 +1000,7 @@ def main() -> int:
     pf_init.add_argument("--name", default="", help="Friendly host name (default: hostname)")
     pf_init.add_argument("--host", default="", help="Advertised DNS/IP hostname")
     pf_init.add_argument("--port", type=int, default=8443, help="Gateway port (default 8443)")
-    pf_init.add_argument("--url", default="", help="Full advertised gateway URL (e.g. https://10.9.0.132:8443)")
+    pf_init.add_argument("--url", default="", help="Full advertised gateway URL (e.g. https://192.168.1.10:8443)")
     pf_init.add_argument("--force", action="store_true", help="Re-initialize even if fleet already exists")
     pf_init.set_defaults(func=cmd_fleet_init)
 
@@ -1016,7 +1016,7 @@ def main() -> int:
     pf_join.add_argument("provider", help="Any thick member URL or hostname")
     pf_join.add_argument("--code", required=True, help="One-time invite code")
     pf_join.add_argument("--role", choices=["thick", "thin"], default="", help="Role (default: auto from MARVINOS_MODE)")
-    pf_join.add_argument("--url", default="", help="Thick host's own reachable gateway URL (e.g. https://omen.marvinos.online:8443)")
+    pf_join.add_argument("--url", default="", help="Thick host's own reachable gateway URL (e.g. https://provider.example.lan:8443)")
     pf_join.add_argument("--name", default="", help="Friendly host name")
     pf_join.add_argument(
         "--fingerprint",
@@ -1108,7 +1108,7 @@ def main() -> int:
     p_ldu.set_defaults(func=cmd_list_desktop_users)
 
     p_join = sub.add_parser("join", help="Pair this machine with a Provider host")
-    p_join.add_argument("provider", help="Provider URL or hostname (e.g. https://omen.marvinos.online:8443)")
+    p_join.add_argument("provider", help="Provider URL or hostname (e.g. https://provider.example.lan:8443)")
     p_join.add_argument("--code", required=True, help="One-time pairing code from provider")
     p_join.add_argument(
         "--fingerprint",

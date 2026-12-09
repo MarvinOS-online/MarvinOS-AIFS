@@ -24,6 +24,36 @@ _INDEX_SYSTEM = (
     "in the current prompt."
 )
 
+# Force every layer onto GPU. Ollama otherwise silently splits into RAM/CPU when
+# VRAM is tight (painfully slow Ask). 999 = "all layers"; if the model cannot
+# fit, the runner fails instead of spilling. Override with MARVINOS_OLLAMA_NUM_GPU
+# (empty/"auto" = leave to Ollama; 0 = CPU). Skipped when MARVINOS_FORCE_DEVICE=cpu.
+_DEFAULT_NUM_GPU = 999
+
+
+def _gpu_only_num_gpu() -> int | None:
+    if (os.environ.get("MARVINOS_FORCE_DEVICE") or "").strip().lower() == "cpu":
+        return None
+    raw = (os.environ.get("MARVINOS_OLLAMA_NUM_GPU") or "").strip().lower()
+    if raw in {"", "default"}:
+        return _DEFAULT_NUM_GPU
+    if raw in {"auto", "off", "none"}:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return _DEFAULT_NUM_GPU
+
+
+def merge_inference_options(options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge caller options with GPU-only defaults (caller wins on explicit keys)."""
+    merged: dict[str, Any] = dict(options or {})
+    if "num_gpu" not in merged:
+        num_gpu = _gpu_only_num_gpu()
+        if num_gpu is not None:
+            merged["num_gpu"] = num_gpu
+    return merged
+
 MAX_EXTRA_OLLAMA_URLS = 5
 # Linked fleet hosts (peer-links.json) are counted separately from manual servers.
 MAX_FLEET_LINKS = 8
@@ -350,44 +380,70 @@ class OllamaClient:
             )
         resp.raise_for_status()
 
-    def _endpoint_requires_attestation(self) -> bool:
-        """True when ollama_endpoints.json says require_attestation for this URL."""
+    def _endpoint_trust_flags(self) -> tuple[bool, bool]:
+        """Return (mtls, require_attestation) for this base_url.
+
+        HTTPS :11443 defaults both on (LLMWorker). Explicit false opts out.
+        """
+        default = ":11443" in self.base_url
         try:
             from marvinos_common.config import get_settings
 
             path = get_settings().ollama_endpoints_path()
             raw = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
-            # Default: HTTPS :11443 workers require attestation when client certs exist.
-            return ":11443" in self.base_url
+            return (default, default)
         want = self.base_url.rstrip("/").lower()
         for item in raw.get("endpoints") or raw.get("extras") or []:
             if not isinstance(item, dict):
                 continue
             url = str(item.get("url") or "").rstrip("/").lower()
-            if url == want:
-                if "require_attestation" in item:
-                    return bool(item.get("require_attestation"))
-                if "mtls" in item:
-                    return bool(item.get("mtls"))
-                return ":11443" in url
-        return ":11443" in self.base_url
+            if url != want:
+                continue
+            if "mtls" in item:
+                mtls = bool(item.get("mtls"))
+            else:
+                mtls = default
+            if "require_attestation" in item:
+                require_att = bool(item.get("require_attestation"))
+            elif "mtls" in item:
+                require_att = bool(item.get("mtls"))
+            else:
+                require_att = default
+            return (mtls, require_att)
+        return (default, default)
+
+    def _endpoint_requires_attestation(self) -> bool:
+        """True when this URL must pass /fleet/attestation before use."""
+        return self._endpoint_trust_flags()[1]
 
     def _ensure_attestation(self) -> None:
-        """Skip LLMWorker remotes whose integrity check is not ok."""
+        """Fail closed for LLMWorker remotes that are not fleet-trusted.
+
+        Never send work to a remote that requires mTLS/attestation when client
+        certs are missing or attestation is not status=ok.
+        """
         if not self.base_url.lower().startswith("https://"):
             return
         if "/peer/" in self.base_url or is_loopback_url(self.base_url):
             return
-        if not self._endpoint_requires_attestation():
-            return
-        try:
-            from marvinos_common.llmworker import check_worker_attestation, client_cert_paths
-        except Exception:
-            return
-        if client_cert_paths() is None:
+        mtls, require_att = self._endpoint_trust_flags()
+        if not mtls and not require_att:
             return
         netloc = (urlparse(self.base_url).netloc or "").lower()
+        try:
+            from marvinos_common.llmworker import check_worker_attestation, client_cert_paths
+        except Exception as exc:
+            raise RuntimeError(
+                f"LLMWorker trust helpers unavailable; refusing {netloc}: {exc}"
+            ) from exc
+        if client_cert_paths() is None:
+            raise RuntimeError(
+                f"LLMWorker client certs missing; refusing untrusted remote {netloc} "
+                "(run: sudo marvinos-peer llmworker issue-client)"
+            )
+        if not require_att:
+            return
         now = time.monotonic()
         with _attestation_lock:
             until = _attestation_ok_until.get(netloc, 0.0)
@@ -480,8 +536,7 @@ class OllamaClient:
             payload["system"] = system or _INDEX_SYSTEM
         elif system:
             payload["system"] = system
-        if options:
-            payload["options"] = options
+        payload["options"] = merge_inference_options(options)
         resp = self._request(
             "post",
             "/api/generate",
@@ -541,8 +596,7 @@ class OllamaClient:
                 {"role": "system", "content": system},
                 message,
             ]
-        if options:
-            payload["options"] = options
+        payload["options"] = merge_inference_options(options)
         # Honor the client timeout fully (vision often sets 15–30 min for CPU hosts).
         resp = self._request(
             "post",
@@ -564,7 +618,12 @@ class OllamaClient:
         resp = self._request(
             "post",
             "/api/embeddings",
-            json={"model": model, "prompt": text, "keep_alive": "2m"},
+            json={
+                "model": model,
+                "prompt": text,
+                "keep_alive": "2m",
+                "options": merge_inference_options(),
+            },
             role=role or self.role or "rag",
             priority=priority or self.priority,
         )

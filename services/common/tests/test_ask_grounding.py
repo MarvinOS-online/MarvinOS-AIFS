@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from marvinos_common.ask_grounding import ask_citations, verify_ask_grounding
+from marvinos_common.ask_grounding import (
+    ask_citations,
+    collapse_repeated_answer,
+    verify_ask_grounding,
+)
 
 
 def test_grounded_quote_passes():
@@ -74,3 +78,52 @@ def test_paren_filename_from_selected_passes():
         selected_paths=["/tmp/project/notes.txt"],
     )
     assert ok is True
+
+
+def test_wildcard_and_multi_selected_citations_pass():
+    ctx = (
+        "### Source: resume-wipro.docx\nPath: /home/john/Documents/resume-wipro.docx\n"
+        "### Source: SOW-22-hours.odt\nPath: /tmp/SOW-22-hours.odt\n"
+    )
+    answer, ok = verify_ask_grounding(
+        "See `SOW-22-hours*.odt` and `resume-wipro.docx / SOW-22-hours*.odt`.",
+        ctx,
+        selected_paths=[
+            "/home/john/Documents/resume-wipro.docx",
+            "/tmp/SOW-22-hours.odt",
+        ],
+    )
+    assert ok is True
+    assert "resume-wipro" in answer
+
+
+def test_quoted_selected_filename_with_comma_passes():
+    answer, ok = verify_ask_grounding(
+        'According to "resume-wipro.docx," he works at Wipro.',
+        "### Source: resume-wipro.docx\nPath: /home/a/resume-wipro.docx\nWipro role\n",
+        selected_paths=["/home/a/resume-wipro.docx"],
+    )
+    assert ok is True
+
+
+def test_apostrophe_prose_not_treated_as_quote():
+    """ASCII apostrophes in possessives must not trigger quote grounding."""
+    answer, ok = verify_ask_grounding(
+        "John's current employer is Wipro based on the resume.",
+        "### Source: resume-wipro.docx\nJohn C. Vincent works at Wipro.\n",
+        selected_paths=["/home/a/resume-wipro.docx"],
+    )
+    assert ok is True
+    assert "Wipro" in answer
+
+
+def test_collapse_repeated_answer_drops_stutter():
+    stutter = (
+        "John is an engineer.\n"
+        "- He has a history of dealing with financial issues, as evidenced by a note stating X.\n"
+        "- He has a history of dealing with financial issues, as evidenced by a note stating X.\n"
+        "- He has a history of dealing with financial issues, as evidenced by a note stating X.\n"
+    )
+    cleaned = collapse_repeated_answer(stutter)
+    assert cleaned.count("history of dealing with financial") == 1
+    assert "John is an engineer." in cleaned

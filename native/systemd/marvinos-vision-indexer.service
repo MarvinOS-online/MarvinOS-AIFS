@@ -6,6 +6,15 @@ Wants=ollama.service
 [Service]
 Type=simple
 EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
+# Cap OpenBLAS/OpenCV thread pools (full hosts still raise TasksMax in setup).
+# Without this, BLAS tries ~nproc threads and trips the cgroup pids limit → SEGV.
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=NUMEXPR_NUM_THREADS=4
+Environment=OPENCV_FOR_THREADS_NUM=4
+Environment=VECLIB_MAXIMUM_THREADS=4
 User=root
 Group=root
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN
@@ -22,6 +31,9 @@ WorkingDirectory=/opt/marvinos/services/vision_indexer
 ExecStart=/opt/marvinos/native/.venv/bin/python main.py
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=45
+KillMode=mixed
+FinalKillSignal=SIGKILL
 
 [Install]
 WantedBy=marvinos.target

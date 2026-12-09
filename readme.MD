@@ -1,71 +1,56 @@
-MarvinOS Local AI Stack
+# MarvinOS Local AI Stack
 
-A fully self-hosted, GPU-capable AI stack for local experimentation, secure
-internal use, offline environments, and MarvinOS development.
+Self-hosted, GPU-capable AI for home/lab use: local LLMs, file indexing, RAG,
+vision, speech, and GNOME Chat/Files clients.
 
-The local runtime is **native systemd** (not Docker). Persistent data lives
-under `/opt/MarvinOS_Data` (or a linked lab data dir) so rebuilds keep models
-and indexes.
+The runtime is **native systemd** (not Docker on the primary host). Persistent
+data lives under `/opt/MarvinOS_Data` (models, indexes, config) so package
+rebuilds keep your content.
 
-Intended for Home / Lab Use Only — not hardened for public internet production.
+**Intended for home / lab use only** — not hardened for exposure on the public
+internet.
 
-Features
+## Hardware baseline (full / provider node)
 
-- Fully local LLM inference (no cloud dependency)
-- GPU-accelerated when NVIDIA is available
-- GNOME Chat + Files desktop clients
-- Local OpenAI-compatible TTS and Whisper ASR
-- Retrieval-Augmented Generation (RAG) over indexed files
-- Local document ingestion + semantic search
-- Optional remote Ollama workers for offloading heavy jobs
-
-Core stack (localhost)
-
-- Ollama — LLM runtime + embeddings
-- Qdrant — vector database
-- Whisper — speech recognition
-- Piper / openedai-speech — TTS
-- File Intelligence services — indexer, RAG, vision, ranker, context builder, file API
-- Desktop agent — open indexed files via xdg-open
-
-Remote workers
-
-Docker is used only for **remote** GPU worker environments (see
-`Docker Extras/LLMWorker`). Those machines expose Ollama over HTTPS so this
-host can offer indexing / vision / RAG work to them. There is no local Docker
-compose bring-up path.
-
-Models
-
-`marvinos-setup` pulls exactly the Ollama models listed in
-`native/env/ollama-models.txt`. Nothing else is downloaded automatically.
-
-| Model | Role | Set by |
+| Resource | Minimum we support | Notes |
 |---|---|---|
-| `qwen2.5:1.5b` | Indexing summaries, fact cards, result ranking | `SUMMARY_MODEL`, `RANKING_MODEL` |
-| `qwen2.5:3b` | Ask/chat answers | `ANSWER_MODEL` (empty = use `SUMMARY_MODEL`) |
-| `qwen3-embedding:0.6b` | Semantic embeddings | `EMBEDDING_MODEL` |
-| `qwen3-vl:4b` | Image/video descriptions and entities | `VISION_MODEL` |
+| GPU | **12 GiB VRAM** (e.g. RTX 3080 / 3080 Ti class) | Setup auto-selects **full** mode at ≥12 GiB total NVIDIA VRAM. **8 GiB is too tight** for concurrent desktop + Ollama + vision/RAG on one card. |
+| CPU | **6 cores** (12 threads OK) | Indexer + API + desktop alongside inference. |
+| OS | **Debian 13 (Trixie) amd64** (or equivalent) | Needs systemd, OpenSSL 3.5+ for post-quantum TLS defaults. |
+| Display | **1080p** recommended when the same GPU runs the desktop and models | 4K desktop sessions burn VRAM that MarvinOS needs for models. |
 
-Non-Ollama models:
+**Thin clients** (no suitable GPU): pair to a full provider. Setup selects thin
+mode automatically when CUDA/VRAM are insufficient; override with
+`MARVINOS_MODE=thin` or `MARVINOS_MODE=full`.
 
-- Whisper `small` (speech-to-text): `MARVINOS_WHISPER_MODEL`
-- Piper voice (text-to-speech): `MARVINOS_PIPER_MODEL`
+## Features
 
-Rules:
+- Local LLM inference (Ollama; no cloud required)
+- GPU acceleration when NVIDIA is available
+- GNOME Chat + Files desktop clients + Web Console
+- Whisper ASR and Piper / espeak-ng TTS
+- RAG over indexed files (Qdrant + FTS)
+- Optional remote Ollama workers (`Docker Extras/LLMWorker`) for extra GPUs
 
-- Code defaults only name models the installer pulls. A missing model is an
-  error, not a silent download.
-- To change a model, update `native/env/ollama-models.txt` and the matching
-  variable in `/etc/marvinos/system.env`, then run `sudo marvinos-setup`.
+## Install
 
-Setup
+### Option A — from this source tree
 
 ```bash
 sudo ./setup.sh
-# or after installing the desktop package:
+# same as:
+sudo bash native/bin/setup-native.sh
+```
+
+### Option B — Debian package (recommended on a machine you will keep)
+
+```bash
+./packaging/marvinos-desktop/build-deb.sh
+sudo apt install ./dist/marvinos-desktop_*_amd64.deb
 sudo marvinos-setup
 ```
+
+Use **`apt install ./…deb`**, not bare `dpkg -i` (so dependencies resolve).
 
 Force CPU Whisper when there is no usable NVIDIA GPU:
 
@@ -73,32 +58,74 @@ Force CPU Whisper when there is no usable NVIDIA GPU:
 sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup
 ```
 
-Desktop apps talk to:
+Thin client explicitly:
 
-- File API:  unix:///run/marvinos/file-api.sock (`curl --unix-socket /run/marvinos/file-api.sock http://localhost/health`)
-- Whisper:   http://127.0.0.1:9000
-- TTS:       http://127.0.0.1:8000
-- Ollama:    http://127.0.0.1:11434 (+ optional extra local GPU ports)
+```bash
+sudo MARVINOS_MODE=thin marvinos-setup
+```
 
-Wipe indexes and rescan:
+After setup:
+
+- Desktop: **MarvinOS Chat** / **MarvinOS Files** (or `marvinos-chat` / `marvinos-files`)
+- Web Console: typically `https://<this-host>:8443/` (PAM login)
+- Stack units: `systemctl status marvinos.target`
+
+### What setup does
+
+- Installs/refreshes systemd units under the MarvinOS stack
+- Creates `/etc/marvinos/system.env` from `native/env/system.env.template`
+- Pulls **only** the Ollama models listed in `native/env/ollama-models.txt`
+- Starts File API, indexers, Qdrant, Whisper, TTS, desktop agent, etc. (full mode)
+
+## Models
+
+| Model | Role |
+|---|---|
+| `qwen2.5:1.5b` | Summaries, ranking |
+| `qwen2.5:7b` | Ask/chat (≥12 GiB GPU floor) |
+| `qwen3-embedding:0.6b` | Embeddings |
+| `qwen3-vl:4b` | Vision |
+
+Also: Whisper `small`, Piper voice via `MARVINOS_PIPER_MODEL`.
+
+To change models: edit `native/env/ollama-models.txt` and matching variables in
+`/etc/marvinos/system.env`, then `sudo marvinos-setup`.
+
+## Local endpoints (after install)
+
+| Service | Address |
+|---|---|
+| File API | `unix:///run/marvinos/file-api.sock` |
+| Whisper | `http://127.0.0.1:9000` |
+| TTS | `http://127.0.0.1:8000` |
+| Ollama | `http://127.0.0.1:11434` |
+| Desktop agent | `http://127.0.0.1:8765` |
+
+```bash
+curl --unix-socket /run/marvinos/file-api.sock http://localhost/health
+```
+
+## Peer / fleet GPU offload
+
+On a **provider**: `sudo marvinos-peer allow --name <client>`
+On a **thin client**: `sudo marvinos-peer join https://<provider>:8443 --code <CODE>`
+
+Remote worker images (optional): see `Docker Extras/LLMWorker/README.md`.
+There is **no** local Docker Compose bring-up for the primary stack.
+
+## Wipe indexes and rescan
 
 ```bash
 sudo ./purge-index.sh
 ```
 
-Debian package
+## Uninstall
 
 ```bash
-./packaging/marvinos-desktop/build-deb.sh
-sudo dpkg -i dist/marvinos-desktop_*_amd64.deb
-sudo marvinos-setup
+sudo apt remove marvinos-desktop
 ```
 
-Intended use cases
+## License / use
 
-- Local AI experimentation
-- Secure internal LLM access
-- GPU-accelerated inference
-- Offline RAG knowledge bases
-- Air-gapped / lab deployments
-- MarvinOS desktop development
+Home and lab experimentation. Review networking and TLS before any exposure
+beyond your LAN.

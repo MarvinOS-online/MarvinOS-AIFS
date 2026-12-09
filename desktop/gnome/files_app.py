@@ -40,6 +40,7 @@ from ollama_prefs import (
 )
 from ops_dialog import show_ops_dialog
 from peer_prefs import append_peer_sharing_prefs
+from voice_prefs import show_voice_prefs
 
 APP_ID = "com.marvinos.Files"
 MODES = ("filesystem", "rag", "both")
@@ -47,6 +48,90 @@ ASK_STEPS = ("search", "select", "context", "answer")
 # Keep full hit list for “Open results folder”, but don't freeze GTK building 10k+ rows
 # (and don't fire thousands of thumbnail fetches).
 UI_RESULTS_DISPLAY_CAP = 100
+
+_DRIVE_HEALTH_CSS = b"""
+button.drive-health-ok {
+  background: #1b5e20;
+  color: #e8f5e9;
+  border-color: #2e7d32;
+  font-weight: 600;
+}
+button.drive-health-warn {
+  background: #f9a825;
+  color: #1a1200;
+  border-color: #f57f17;
+  font-weight: 600;
+}
+button.drive-health-fail {
+  background: #c62828;
+  color: #ffebee;
+  border-color: #b71c1c;
+  font-weight: 600;
+}
+button.pause-indexing-run {
+  background: #1b5e20;
+  color: #e8f5e9;
+  border-color: #2e7d32;
+  font-weight: 600;
+}
+button.pause-indexing-paused {
+  background: #c62828;
+  color: #ffebee;
+  border-color: #b71c1c;
+  font-weight: 600;
+}
+button.pause-indexing-busy {
+  background: #f9a825;
+  color: #1a1200;
+  border-color: #f57f17;
+  font-weight: 600;
+}
+button.ops-health-ok {
+  background: #1b5e20;
+  color: #e8f5e9;
+  border-color: #2e7d32;
+  font-weight: 600;
+}
+button.ops-health-warn {
+  background: #f9a825;
+  color: #1a1200;
+  border-color: #f57f17;
+  font-weight: 600;
+}
+button.ops-health-fail {
+  background: #c62828;
+  color: #ffebee;
+  border-color: #b71c1c;
+  font-weight: 600;
+}
+button.failed-queue-ok {
+  background: #1b5e20;
+  color: #e8f5e9;
+  border-color: #2e7d32;
+  font-weight: 600;
+}
+button.failed-queue-fail {
+  background: #c62828;
+  color: #ffebee;
+  border-color: #b71c1c;
+  font-weight: 600;
+}
+"""
+_drive_health_css_loaded = False
+
+
+def _ensure_drive_health_css() -> None:
+    global _drive_health_css_loaded
+    if _drive_health_css_loaded:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(_DRIVE_HEALTH_CSS)
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+    _drive_health_css_loaded = True
 
 
 def format_bytes(n) -> str:
@@ -318,18 +403,6 @@ def selected_sources(data: dict) -> list[dict]:
     return [{**row, "selected": True} for row in used]
 
 
-def speakable(text: str) -> str:
-    """Plain text for the speech engine. The screen still shows the original answer."""
-    cleaned = re.sub(r"```.*?```", " ", text, flags=re.S)
-    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
-    cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", cleaned)
-    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
-    cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.M)
-    cleaned = cleaned.replace("**", "").replace("__", "")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
-
-
 def run_bg(work, done):
     def worker():
         try:
@@ -372,6 +445,9 @@ class FilesWindow(Adw.ApplicationWindow):
         self.status_label.add_css_class("dim-label")
         header.pack_start(self.status_label)
         self._indexing_paused = False
+        self._pause_busy = False
+        self._pause_target: bool | None = None
+        _ensure_drive_health_css()
         self.pause_btn = Gtk.Button(label="Pause indexing")
         self.pause_btn.set_tooltip_text(
             "Pause stops the FS / RAG / vision indexer services. "
@@ -380,24 +456,30 @@ class FilesWindow(Adw.ApplicationWindow):
         )
         self.pause_btn.connect("clicked", self._on_pause_clicked)
         header.pack_end(self.pause_btn)
+        self._apply_pause_button(False)
         self.ops_btn = Gtk.Button(label="Ops insights")
         self.ops_btn.set_tooltip_text(
             "Queues, GPUs, Ollama endpoints, bottlenecks, and service logs"
         )
         self.ops_btn.connect("clicked", lambda *_: self.show_ops_insights())
         header.pack_end(self.ops_btn)
+        self._ops_log_health: dict = {"assessment": "ok"}
+        self._apply_ops_health_button("ok")
         self.drives_btn = Gtk.Button(label="Drive health")
         self.drives_btn.set_tooltip_text(
             "SMART health and errors for every drive on this machine"
         )
         self.drives_btn.connect("clicked", lambda *_: self.show_drive_health())
         header.pack_end(self.drives_btn)
+        self._drive_health_assessment = "passed"
+        self._apply_drive_health_button("passed")
         self.failed_queue_btn = Gtk.Button(label="Failed queue")
         self.failed_queue_btn.set_tooltip_text(
-            "Inspect failed queue attempts and reprocess selected or all items"
+            "Inspect unacknowledged failed queue items; acknowledge ones that cannot be reprocessed"
         )
         self.failed_queue_btn.connect("clicked", lambda *_: self.show_failed_queue())
         header.pack_end(self.failed_queue_btn)
+        self._apply_failed_queue_button(0, 0)
         menu = Gio.Menu()
         menu.append("Failed queue…", "win.failed_queue")
         menu.append("Ops insights…", "win.ops_insights")
@@ -408,6 +490,7 @@ class FilesWindow(Adw.ApplicationWindow):
         menu.append("Find duplicates", "win.duplicates")
         menu.append("Directory setup…", "win.directory_setup")
         menu.append("Connection…", "win.prefs")
+        menu.append("Voice…", "win.voice")
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic")
         menu_btn.set_menu_model(menu)
         header.pack_end(menu_btn)
@@ -480,13 +563,7 @@ class FilesWindow(Adw.ApplicationWindow):
 
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
         paned.set_position(720)
-        self._build_conversation()
-        split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
-        split.set_position(280)
-        split.set_shrink_start_child(False)
-        split.set_start_child(self.ask_chat_block)
-        split.set_end_child(paned)
-        root.append(split)
+        root.append(paned)
 
         left_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         self.left_scroll = left_scroll
@@ -501,7 +578,6 @@ class FilesWindow(Adw.ApplicationWindow):
         paned.set_shrink_start_child(False)
 
         left.append(self._build_ask())
-        left.append(self._build_search())
         results_header = Gtk.Box(spacing=8)
         self.results_meta = Gtk.Label(xalign=0, hexpand=True)
         self.results_meta.add_css_class("dim-label")
@@ -536,6 +612,7 @@ class FilesWindow(Adw.ApplicationWindow):
             "duplicates",
             "directory_setup",
             "prefs",
+            "voice",
             "ops_insights",
             "failed_queue",
             "drive_health",
@@ -555,6 +632,8 @@ class FilesWindow(Adw.ApplicationWindow):
                 action.connect("activate", lambda *_: self.show_failed_queue())
             elif name == "drive_health":
                 action.connect("activate", lambda *_: self.show_drive_health())
+            elif name == "voice":
+                action.connect("activate", lambda *_: self.show_voice_prefs())
             else:
                 action.connect("activate", lambda *_: self.show_prefs())
             self.add_action(action)
@@ -562,44 +641,27 @@ class FilesWindow(Adw.ApplicationWindow):
         GLib.timeout_add_seconds(5, self._poll_status)
         GLib.timeout_add_seconds(1, self._poll_load)
         GLib.timeout_add_seconds(1, self._poll_workers)
+        GLib.timeout_add_seconds(60, self._poll_drive_health)
+        GLib.timeout_add_seconds(15 * 60, self._poll_ops_log_health)
         self._poll_status()
         self._poll_load()
         self._poll_workers()
-
-    def _build_conversation(self) -> None:
-        block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        block.set_margin_start(16)
-        block.set_margin_end(16)
-        block.set_margin_top(8)
-        heading = Gtk.Label(label="Conversation", xalign=0)
-        heading.add_css_class("heading")
-        scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_min_content_height(180)
-        chat = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        chat.set_margin_top(8)
-        chat.set_margin_bottom(8)
-        chat.set_margin_start(10)
-        chat.set_margin_end(10)
-        scroll.set_child(chat)
-        scroll.add_css_class("card")
-        block.append(heading)
-        block.append(scroll)
-        self.ask_chat_block = block
-        self.ask_chat_scroll = scroll
-        self.ask_chat = chat
-        self._show_chat_placeholder()
-
-    def _show_chat_placeholder(self) -> None:
-        self.ask_placeholder = Gtk.Label(label="Answers show up here.", xalign=0, wrap=True)
-        self.ask_placeholder.add_css_class("dim-label")
-        self.ask_chat.append(self.ask_placeholder)
+        self._poll_drive_health()
+        self._poll_ops_log_health()
 
     def _build_ask(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         title = Gtk.Label(label="Ask your files", xalign=0)
         title.add_css_class("heading")
         box.append(title)
+        hint = Gtk.Label(
+            label="Type or dictate what to find, then Search (natural-language file search).",
+            xalign=0,
+            wrap=True,
+        )
+        hint.add_css_class("caption")
+        hint.add_css_class("dim-label")
+        box.append(hint)
 
         self.ask_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
         self.ask_view.set_left_margin(8)
@@ -610,10 +672,8 @@ class FilesWindow(Adw.ApplicationWindow):
         ask_scroll.set_child(self.ask_view)
         ask_scroll.set_hexpand(True)
         ask_scroll.add_css_class("card")
-        composer = Gtk.Box(spacing=8)
-        composer.append(ask_scroll)
-        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        side.set_valign(Gtk.Align.CENTER)
+        box.append(ask_scroll)
+        actions = Gtk.Box(spacing=8)
         self.voice_button = Gtk.ToggleButton(label="Voice")
         self.voice_button.set_tooltip_text("Record speech and put the words in this box")
         self.voice_button.connect("toggled", self._on_voice_toggled)
@@ -621,35 +681,38 @@ class FilesWindow(Adw.ApplicationWindow):
         self.voice_search.add_css_class("suggested-action")
         self.voice_search.set_tooltip_text("Search files for the text in this box")
         self.voice_search.connect("clicked", lambda *_: self.search_from_voice())
-        self.speak_answer = Gtk.CheckButton(label="Speak", active=bool(self.cfg.get("speak_replies")))
-        self.speak_answer.set_tooltip_text(
-            "Show the answer and also play it with text-to-speech. "
-            "Shared with Chat's Speak replies setting."
-        )
-        self.speak_answer.connect("toggled", self._on_speak_toggled)
-        side.append(self.voice_button)
-        side.append(self.voice_search)
-        side.append(self.speak_answer)
-        composer.append(side)
-        box.append(composer)
+        actions.append(self.voice_button)
+        actions.append(self.voice_search)
+        box.append(actions)
 
         controls = Gtk.Box(spacing=8)
-        self.ask_mode = Gtk.DropDown.new_from_strings(["Both (filesystem + RAG)", "Filesystem", "RAG"])
+        # Same order/default as the old Search row: Filesystem first (RAG/Both are slower).
+        self.ask_mode = Gtk.DropDown.new_from_strings(["Filesystem", "RAG", "Both"])
         self.ask_mode.set_selected(0)
         self.ask_scope = Gtk.DropDown.new_from_strings(["This machine", "All fleet hosts"])
         self.ask_scope.set_selected(0)
+        self.rank = Gtk.CheckButton(label="Rank", active=True)
+        self.use_result_cap = Gtk.CheckButton(label="Use result cap", active=False)
+        self.use_result_cap.set_tooltip_text(
+            "When checked, limit results to the Search result cap in Preferences. "
+            "When unchecked, return up to all matching results."
+        )
         self.search_again = Gtk.CheckButton(label="Search again")
-        ask_btn = Gtk.Button(label="Ask")
-        ask_btn.add_css_class("suggested-action")
-        ask_btn.connect("clicked", lambda *_: self.submit_ask())
         clear_btn = Gtk.Button(label="Clear context")
         clear_btn.connect("clicked", lambda *_: self.clear_ask())
+        self.view_search_context_btn = Gtk.Button(label="View context")
+        self.view_search_context_btn.set_tooltip_text(
+            "Show the exact context text that would be packed for this search"
+        )
+        self.view_search_context_btn.set_sensitive(False)
+        self.view_search_context_btn.connect("clicked", lambda *_: self.view_search_context())
         controls.append(self.ask_mode)
         controls.append(self.ask_scope)
+        controls.append(self.rank)
+        controls.append(self.use_result_cap)
         controls.append(self.search_again)
-        controls.append(ask_btn)
         controls.append(clear_btn)
-        self.ask_button = ask_btn
+        controls.append(self.view_search_context_btn)
         box.append(controls)
 
         self.ask_steps = Gtk.Box(spacing=8)
@@ -695,41 +758,6 @@ class FilesWindow(Adw.ApplicationWindow):
         self.sources_box.connect("row-selected", self._on_source_selected)
         box.append(self.sources_meta)
         box.append(self.sources_box)
-        return box
-
-    def _build_search(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        title = Gtk.Label(label="Search", xalign=0)
-        title.add_css_class("heading")
-        row = Gtk.Box(spacing=8)
-        self.query = Gtk.SearchEntry(placeholder_text="Search your files…", hexpand=True)
-        self.query.connect("activate", lambda *_: self.submit_search())
-        self.search_mode = Gtk.DropDown.new_from_strings(["Filesystem", "RAG", "Both"])
-        self.search_scope = Gtk.DropDown.new_from_strings(["This machine", "All fleet hosts"])
-        self.search_scope.set_selected(0)
-        self.rank = Gtk.CheckButton(label="Rank", active=True)
-        self.use_result_cap = Gtk.CheckButton(label="Use result cap", active=True)
-        self.use_result_cap.set_tooltip_text(
-            "When checked, limit results to the Search result cap in Preferences. "
-            "When unchecked, return up to all matching results."
-        )
-        button = Gtk.Button(label="Search")
-        button.connect("clicked", lambda *_: self.submit_search())
-        self.view_search_context_btn = Gtk.Button(label="View context")
-        self.view_search_context_btn.set_tooltip_text(
-            "Show the exact context text that would be packed for this search"
-        )
-        self.view_search_context_btn.set_sensitive(False)
-        self.view_search_context_btn.connect("clicked", lambda *_: self.view_search_context())
-        row.append(self.query)
-        row.append(self.search_mode)
-        row.append(self.search_scope)
-        row.append(self.rank)
-        row.append(self.use_result_cap)
-        row.append(button)
-        row.append(self.view_search_context_btn)
-        box.append(title)
-        box.append(row)
         return box
 
     def notify(self, message: str) -> None:
@@ -1067,8 +1095,18 @@ class FilesWindow(Adw.ApplicationWindow):
             tip_bits.append(f"Unit since {qd.get('started_at')}.")
         self.qdrant_label.set_tooltip_text(" ".join(tip_bits))
         paused = bool(status.get("indexing_paused"))
-        self._indexing_paused = paused
-        self.pause_btn.set_label("Resume indexing" if paused else "Pause indexing")
+        if self._pause_target is not None:
+            if paused == self._pause_target:
+                self._indexing_paused = paused
+                self._pause_target = None
+                self._apply_pause_button(paused, busy=False)
+            else:
+                # Still transitioning — keep yellow Starting…/Stopping… label.
+                self._apply_pause_button(self._pause_target, busy=True)
+        else:
+            self._indexing_paused = paused
+            if not self._pause_busy:
+                self._apply_pause_button(paused)
         waiting = int(status.get("files_waiting") or status.get("pending_jobs") or 0)
         done = int(status.get("files_done") or 0)
         total = int(status.get("total_files") or 0)
@@ -1090,11 +1128,15 @@ class FilesWindow(Adw.ApplicationWindow):
             f"RAG {rag_waiting:,}",
             f"Jobs {int(status.get('pending_jobs') or 0):,}",
         ]
-        if file_errors:
-            queue_bits.append(f"Errors {file_errors:,}")
-            self.failed_queue_btn.set_label(f"Failed queue ({file_errors:,})")
+        # 0 is a valid unacked count (green). Do not fall back to raw errors.
+        if status.get("failed_queue_unacked") is not None:
+            unacked = int(status.get("failed_queue_unacked") or 0)
         else:
-            self.failed_queue_btn.set_label("Failed queue")
+            unacked = int(file_errors or 0)
+        acked = int(status.get("failed_queue_acked") or 0)
+        if unacked:
+            queue_bits.append(f"Errors {unacked:,}")
+        self._apply_failed_queue_button(unacked, acked)
         if pending_vision and processing_vision <= 1 and vision_waiting >= 100:
             queue_bits.append("vision under-parallelized?")
         self.queue_insights.set_text("Queues · " + " · ".join(queue_bits))
@@ -1270,21 +1312,25 @@ class FilesWindow(Adw.ApplicationWindow):
         return False
 
     def _on_pause_clicked(self, *_args) -> None:
+        if self._pause_busy or self._pause_target is not None:
+            return
         want_paused = not self._indexing_paused
-        self.pause_btn.set_sensitive(False)
         label = "Pause" if want_paused else "Resume"
+        # Hold the yellow transitional label until status confirms the new state.
+        self._pause_target = want_paused
+        self._apply_pause_button(want_paused, busy=True)
 
         def done(data, err) -> bool:
-            self.pause_btn.set_sensitive(True)
             if err:
+                self._pause_target = None
+                self._apply_pause_button(self._indexing_paused, busy=False)
                 self.notify(f"{label} indexing failed: {err}")
             else:
-                paused = bool((data or {}).get("indexing_paused", want_paused))
-                self._indexing_paused = paused
-                self.pause_btn.set_label("Resume indexing" if paused else "Pause indexing")
                 units = (data or {}).get("units") or {}
                 active = sum(1 for state in units.values() if state == "active")
-                if paused:
+                # Keep Starting…/Stopping… until /status agrees (avoids a false flash).
+                self._apply_pause_button(want_paused, busy=True)
+                if want_paused:
                     self.notify(
                         f"Indexing paused · stopped {len(units) or 3} indexer service(s)"
                     )
@@ -1316,16 +1362,17 @@ class FilesWindow(Adw.ApplicationWindow):
         return ALL_RESULTS_LIMIT
 
     def submit_search(self) -> None:
-        query = self.query.get_text().strip()
+        query = self._ask_buffer_text()
         if not query:
+            self.notify("Nothing to search")
             return
         self.results_meta.set_text("Searching…")
         self.open_results_btn.set_sensitive(False)
         self.view_search_context_btn.set_sensitive(False)
         self.search_context = ""
         self._last_search_query = query
-        mode = self._mode_value(self.search_mode, ask=False)
-        scope = "fleet" if self.search_scope.get_selected() == 1 else "local"
+        mode = self._mode_value(self.ask_mode, ask=False)
+        scope = "fleet" if self.ask_scope.get_selected() == 1 else "local"
         rank = self.rank.get_active()
         limit = self._search_limit()
 
@@ -1339,7 +1386,8 @@ class FilesWindow(Adw.ApplicationWindow):
                     "scope": scope,
                     "rank": str(rank).lower(),
                     "limit": limit,
-                    "build_context": "true",
+                    # Context is built on demand via View context (keeps search snappy).
+                    "build_context": "false",
                 },
                 timeout=900 if limit > 1000 else (180 if limit > 100 else 90),
             )
@@ -1372,12 +1420,12 @@ class FilesWindow(Adw.ApplicationWindow):
                 subtitle=f"Query: {self._last_search_query or '(none)'} · {len(self.search_context)} characters",
             )
             return
-        query = self.query.get_text().strip() or self._last_search_query
+        query = self._ask_buffer_text() or self._last_search_query
         if not query:
             self.notify("Run a search first")
             return
         self.notify("Building context…")
-        mode = self._mode_value(self.search_mode, ask=False)
+        mode = self._mode_value(self.ask_mode, ask=False)
         rank = self.rank.get_active()
         limit = min(self._search_limit(), 50)
 
@@ -1712,13 +1760,45 @@ class FilesWindow(Adw.ApplicationWindow):
         run_bg(work, done)
 
     def reveal(self, item: dict) -> None:
-        host = item.get("host_path") or ""
-        folder = os.path.dirname(host) if host else ""
-        if not folder or not os.path.isdir(folder):
-            self.notify("Host folder is not available on this machine")
-            return
-        subprocess.Popen(["xdg-open", folder], start_new_session=True)
-        self.notify(f"Opened folder {folder}")
+        candidates: list[str] = []
+        for key in ("host_path", "path"):
+            value = str(item.get(key) or "").strip()
+            if value and value not in candidates:
+                candidates.append(value)
+        for path in candidates:
+            local = path[6:] if path.startswith("/host/") else path
+            if os.path.isfile(local):
+                folder = os.path.dirname(local)
+            elif os.path.isdir(local):
+                folder = local
+            else:
+                folder = os.path.dirname(local)
+            if folder and os.path.isdir(folder):
+                subprocess.Popen(["xdg-open", folder], start_new_session=True)
+                self.notify(f"Opened folder {folder}")
+                return
+        self.notify("Host folder is not available on this machine")
+
+    def _apply_failed_queue_button(self, unacked: int, acked: int = 0) -> None:
+        unacked = max(0, int(unacked or 0))
+        acked = max(0, int(acked or 0))
+        for cls in ("failed-queue-ok", "failed-queue-fail"):
+            self.failed_queue_btn.remove_css_class(cls)
+        if unacked:
+            self.failed_queue_btn.set_label(f"Failed queue ({unacked:,})")
+            self.failed_queue_btn.add_css_class("failed-queue-fail")
+            tip = f"{unacked:,} unacknowledged failure(s)"
+        else:
+            self.failed_queue_btn.set_label("Failed queue")
+            self.failed_queue_btn.add_css_class("failed-queue-ok")
+            tip = "No unacknowledged failures"
+        if acked:
+            tip = f"{tip} · {acked:,} acknowledged"
+        tip = (
+            f"{tip}. Open to reprocess, acknowledge items that cannot be fixed, "
+            "or show file locations."
+        )
+        self.failed_queue_btn.set_tooltip_text(tip)
 
     @staticmethod
     def _unique_symlink_name(dest_dir: str, filename: str, used: set[str]) -> str:
@@ -1891,9 +1971,93 @@ class FilesWindow(Adw.ApplicationWindow):
         dialog.connect("response", responded)
         dialog.present()
 
+    def _apply_pause_button(self, paused: bool, *, busy: bool | None = None) -> None:
+        if busy is None:
+            busy = bool(getattr(self, "_pause_busy", False))
+        self._pause_busy = bool(busy)
+        for cls in (
+            "pause-indexing-run",
+            "pause-indexing-paused",
+            "pause-indexing-busy",
+        ):
+            self.pause_btn.remove_css_class(cls)
+        if self._pause_busy:
+            # paused=True means we are stopping; False means we are starting.
+            self.pause_btn.set_label(
+                "Stopping indexing…" if paused else "Starting indexing…"
+            )
+            self.pause_btn.set_sensitive(False)
+            self.pause_btn.add_css_class("pause-indexing-busy")
+            self.pause_btn.set_tooltip_text(
+                "Stopping indexer services…"
+                if paused
+                else "Starting indexer services…"
+            )
+            return
+        self.pause_btn.set_sensitive(True)
+        self.pause_btn.set_label("Resume indexing" if paused else "Pause indexing")
+        if paused:
+            self.pause_btn.add_css_class("pause-indexing-paused")
+            tip = (
+                "Indexing is paused (red). Click to resume FS / RAG / vision indexers."
+            )
+        else:
+            self.pause_btn.add_css_class("pause-indexing-run")
+            tip = (
+                "Indexing is running (green). Click to pause FS / RAG / vision indexers."
+            )
+        self.pause_btn.set_tooltip_text(tip)
+
+    def _apply_ops_health_button(self, assessment: str) -> None:
+        assessment = str(assessment or "ok")
+        for cls in ("ops-health-ok", "ops-health-warn", "ops-health-fail"):
+            self.ops_btn.remove_css_class(cls)
+        if assessment == "ok":
+            self.ops_btn.add_css_class("ops-health-ok")
+            tip = "Service logs look healthy (no recent warnings/errors)"
+        elif assessment == "warning":
+            self.ops_btn.add_css_class("ops-health-warn")
+            tip = "Warnings found in service logs — click for a summary"
+        else:
+            self.ops_btn.add_css_class("ops-health-fail")
+            tip = "Errors found in service logs — click for a summary"
+        summary = ""
+        if isinstance(self._ops_log_health, dict):
+            summary = str(self._ops_log_health.get("summary") or "").strip()
+        if summary:
+            tip = f"{tip}. {summary}"
+        self.ops_btn.set_tooltip_text(tip)
+
+    def _poll_ops_log_health(self) -> bool:
+        def work():
+            return self.client.request(
+                "GET", "/file-api/system/ops-log-health", timeout=60
+            )
+
+        def done(data, err) -> bool:
+            if err or not isinstance(data, dict):
+                self._ops_log_health = {
+                    "assessment": "error",
+                    "summary": f"Log health scan failed: {err or 'no data'}",
+                    "samples": [],
+                }
+                self._apply_ops_health_button("error")
+                return False
+            self._ops_log_health = data
+            self._apply_ops_health_button(str(data.get("assessment") or "ok"))
+            return False
+
+        run_bg(work, done)
+        return True
+
     def show_ops_insights(self) -> None:
         def fetch_insights() -> dict:
             return self.client.request("GET", "/file-api/system/ops-insights", timeout=45)
+
+        def fetch_log_health() -> dict:
+            return self.client.request(
+                "GET", "/file-api/system/ops-log-health", timeout=60
+            )
 
         def fetch_log(name: str) -> dict:
             return self.client.request(
@@ -1909,6 +2073,11 @@ class FilesWindow(Adw.ApplicationWindow):
             fetch_log=fetch_log,
             notify=self.notify,
         )
+        focus_health = str(
+            (self._ops_log_health or {}).get("assessment") or "ok"
+        ) in {"warning", "error"}
+        if isinstance(self._ops_log_health, dict) and self._ops_log_health:
+            dialog.apply_log_health(self._ops_log_health, focus=focus_health)
 
         def on_refresh(*_a) -> None:
             dialog.refresh_btn.set_sensitive(False)
@@ -1921,7 +2090,19 @@ class FilesWindow(Adw.ApplicationWindow):
                 dialog.apply_insights(data)
                 return False
 
+            def health_done(data, err) -> bool:
+                if err or not isinstance(data, dict):
+                    return False
+                self._ops_log_health = data
+                self._apply_ops_health_button(str(data.get("assessment") or "ok"))
+                dialog.apply_log_health(
+                    data,
+                    focus=str(data.get("assessment") or "ok") in {"warning", "error"},
+                )
+                return False
+
             run_bg(fetch_insights, done)
+            run_bg(fetch_log_health, health_done)
 
         def on_load_log(*_a) -> None:
             name = dialog.selected_log_name()
@@ -1937,16 +2118,111 @@ class FilesWindow(Adw.ApplicationWindow):
 
             run_bg(lambda: fetch_log(name), done)
 
+        def on_clear_health(*_a) -> None:
+            dialog.clear_health_btn.set_sensitive(False)
+
+            def work():
+                return self.client.request(
+                    "POST", "/file-api/system/ops-log-health/clear", timeout=60
+                )
+
+            def done(data, err) -> bool:
+                dialog.clear_health_btn.set_sensitive(True)
+                if err or not isinstance(data, dict):
+                    self.notify(f"Clear ops log health failed: {err or 'no data'}")
+                    return False
+                self._ops_log_health = data
+                self._apply_ops_health_button(str(data.get("assessment") or "ok"))
+                dialog.apply_log_health(data, focus=True)
+                self.notify(
+                    data.get("summary")
+                    or "Ops warnings/errors cleared; only new ones will re-arm"
+                )
+                return False
+
+            run_bg(work, done)
+
         dialog.refresh_btn.connect("clicked", on_refresh)
         dialog.load_log_btn.connect("clicked", on_load_log)
+        dialog.clear_health_btn.connect("clicked", on_clear_health)
         on_refresh()
 
+    def _apply_drive_health_button(self, assessment: str) -> None:
+        assessment = str(assessment or "unavailable")
+        self._drive_health_assessment = assessment
+        for cls in ("drive-health-ok", "drive-health-warn", "drive-health-fail"):
+            self.drives_btn.remove_css_class(cls)
+        if assessment == "passed":
+            self.drives_btn.add_css_class("drive-health-ok")
+            tip = "All drives look healthy"
+        elif assessment == "warning":
+            self.drives_btn.add_css_class("drive-health-warn")
+            tip = "At least one drive has a non-critical SMART warning"
+        else:
+            self.drives_btn.add_css_class("drive-health-fail")
+            tip = "Drive health problem or SMART unavailable"
+        self.drives_btn.set_tooltip_text(tip)
+
+    def _poll_drive_health(self) -> bool:
+        def work():
+            return self.client.request(
+                "GET", "/file-api/system/drive-health", timeout=60
+            )
+
+        def done(data, err) -> bool:
+            if err or not isinstance(data, dict):
+                self._apply_drive_health_button("unavailable")
+                return False
+            worst = str(data.get("worst_assessment") or "passed")
+            self._apply_drive_health_button(worst)
+            return False
+
+        run_bg(work, done)
+        return True
+
     def show_drive_health(self) -> None:
-        dialog = show_drive_health_dialog(self)
+        def silence_warning(drive: dict, problem: dict) -> None:
+            body = {
+                "serial": drive.get("serial") or "",
+                "name": drive.get("name") or "",
+                "model": drive.get("model") or "",
+                "problem_id": problem.get("problem_id") or "",
+                "count": int(problem.get("count") or 0),
+            }
+
+            def work():
+                return self.client.request(
+                    "POST",
+                    "/file-api/system/drive-health/silence",
+                    json_body=body,
+                    timeout=60,
+                )
+
+            def done(data, err) -> bool:
+                if err or not isinstance(data, dict):
+                    self.notify(f"Could not silence warning: {err or 'no data'}")
+                    return False
+                self.notify("Warning silenced until its counter rises")
+                health = data.get("drive_health") if isinstance(data.get("drive_health"), dict) else None
+                if health:
+                    dialog.apply_data(health)
+                    self._apply_drive_health_button(
+                        str(health.get("worst_assessment") or "passed")
+                    )
+                else:
+                    on_refresh()
+                return False
+
+            run_bg(work, done)
+
+        dialog = show_drive_health_dialog(self, on_silence=silence_warning)
 
         def fetch() -> dict:
             return self.client.request(
-                "GET", "/file-api/system/drive-health", timeout=60
+                "GET",
+                "/file-api/system/drive-health",
+                query={"refresh": "1"},
+                timeout=60,
             )
 
         def on_refresh(*_a) -> None:
@@ -1958,24 +2234,78 @@ class FilesWindow(Adw.ApplicationWindow):
                     message = err or "no data"
                     self.notify(f"Drive health failed: {message}")
                     dialog.apply_error(message)
+                    self._apply_drive_health_button("unavailable")
                     return False
                 dialog.apply_data(data)
+                self._apply_drive_health_button(
+                    str(data.get("worst_assessment") or "passed")
+                )
                 return False
 
             run_bg(fetch, done)
 
+        def on_clear_warnings(*_a) -> None:
+            dialog.clear_warnings_btn.set_sensitive(False)
+
+            def work():
+                return self.client.request(
+                    "POST",
+                    "/file-api/system/drive-health/silence-all",
+                    timeout=60,
+                )
+
+            def done(data, err) -> bool:
+                dialog.clear_warnings_btn.set_sensitive(True)
+                if err or not isinstance(data, dict):
+                    self.notify(f"Clear drive warnings failed: {err or 'no data'}")
+                    return False
+                self.notify(
+                    str(data.get("summary") or "Drive warnings cleared")
+                )
+                health = (
+                    data.get("drive_health")
+                    if isinstance(data.get("drive_health"), dict)
+                    else None
+                )
+                if health:
+                    dialog.apply_data(health)
+                    self._apply_drive_health_button(
+                        str(health.get("worst_assessment") or "passed")
+                    )
+                else:
+                    on_refresh()
+                return False
+
+            run_bg(work, done)
+
         dialog.refresh_btn.connect("clicked", on_refresh)
+        dialog.clear_warnings_btn.connect("clicked", on_clear_warnings)
         on_refresh()
 
     def show_failed_queue(self) -> None:
         dialog = show_failed_queue_dialog(
             self,
-            on_open_path=lambda p, f: self.open_file({"path": p, "filename": f}),
+            on_reveal_path=lambda p, f: self.reveal({"path": p, "filename": f}),
         )
 
+        def _item_refs(items: list[dict]) -> list[dict]:
+            return [
+                {
+                    "source": it.get("source"),
+                    "job_id": it.get("job_id"),
+                    "file_id": it.get("file_id"),
+                    "path": it.get("path"),
+                }
+                for it in items
+            ]
+
         def fetch_failed() -> dict:
+            view = dialog.current_view()
+            query: dict[str, str] = {"limit": "500"}
+            if view == "acked":
+                query["only_acked"] = "true"
             return self.client.request(
-                "GET", "/file-api/ops/failed-queue", query={"limit": "500"}, timeout=30
+                "GET", "/file-api/ops/failed-queue", query=query, timeout=30
             )
 
         def on_refresh(*_a) -> None:
@@ -1987,6 +2317,11 @@ class FilesWindow(Adw.ApplicationWindow):
                     self.notify(f"Failed queue load error: {err or 'no data'}")
                     return False
                 dialog.apply_data(data)
+                counts = data.get("counts") or {}
+                self._apply_failed_queue_button(
+                    int(counts.get("active") or 0),
+                    int(counts.get("acked") or 0),
+                )
                 return False
 
             run_bg(fetch_failed, done)
@@ -1995,18 +2330,7 @@ class FilesWindow(Adw.ApplicationWindow):
             selected = [] if all_failed else dialog.selected_items()
             if not all_failed and not selected:
                 return
-            payload = {
-                "all": all_failed,
-                "items": [
-                    {
-                        "source": it.get("source"),
-                        "job_id": it.get("job_id"),
-                        "file_id": it.get("file_id"),
-                        "path": it.get("path"),
-                    }
-                    for it in selected
-                ],
-            }
+            payload = {"all": all_failed, "items": _item_refs(selected)}
             dialog.set_busy(True)
 
             def work() -> dict:
@@ -2031,12 +2355,55 @@ class FilesWindow(Adw.ApplicationWindow):
 
             run_bg(work, done)
 
+        def _run_ack(*, all_items: bool, acknowledge: bool) -> None:
+            selected = [] if all_items else dialog.selected_items()
+            if not all_items and not selected:
+                return
+            endpoint = (
+                "/file-api/ops/failed-queue/acknowledge"
+                if acknowledge
+                else "/file-api/ops/failed-queue/unacknowledge"
+            )
+            payload = {"all": all_items, "items": _item_refs(selected)}
+            dialog.set_busy(True)
+
+            def work() -> dict:
+                return self.client.request(
+                    "POST", endpoint, json_body=payload, timeout=30
+                )
+
+            def done(data, err) -> bool:
+                dialog.set_busy(False)
+                if err or not isinstance(data, dict):
+                    verb = "Acknowledge" if acknowledge else "Unacknowledge"
+                    self.notify(f"{verb} failed: {err or 'no data'}")
+                    return False
+                self.notify(str(data.get("summary") or "Updated acknowledgements"))
+                on_refresh()
+                self._poll_status()
+                return False
+
+            run_bg(work, done)
+
+        dialog.on_view_changed = lambda _view: on_refresh()
         dialog.refresh_btn.connect("clicked", on_refresh)
         dialog.reprocess_selected_btn.connect(
             "clicked", lambda *_: _run_reprocess(all_failed=False)
         )
         dialog.reprocess_all_btn.connect(
             "clicked", lambda *_: _run_reprocess(all_failed=True)
+        )
+        dialog.ack_selected_btn.connect(
+            "clicked", lambda *_: _run_ack(all_items=False, acknowledge=True)
+        )
+        dialog.ack_all_btn.connect(
+            "clicked", lambda *_: _run_ack(all_items=True, acknowledge=True)
+        )
+        dialog.unack_selected_btn.connect(
+            "clicked", lambda *_: _run_ack(all_items=False, acknowledge=False)
+        )
+        dialog.unack_all_btn.connect(
+            "clicked", lambda *_: _run_ack(all_items=True, acknowledge=False)
         )
         on_refresh()
 
@@ -2322,6 +2689,17 @@ class FilesWindow(Adw.ApplicationWindow):
         window.set_content(box)
         window.present()
 
+    def show_voice_prefs(self) -> None:
+        show_voice_prefs(
+            self,
+            cfg=self.cfg,
+            client=self.client,
+            run_bg=run_bg,
+            notify=self.notify,
+            play_audio=self._play_mp3,
+            sample_text="Hi, this is how I sound.",
+        )
+
     def _ask_buffer_text(self) -> str:
         buf = self.ask_view.get_buffer()
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
@@ -2336,16 +2714,15 @@ class FilesWindow(Adw.ApplicationWindow):
         reuse_paths = [] if search_again else list(self.ask_paths)
         reuse_context = "" if search_again else self.ask_context
         history = [{"role": turn["role"], "content": turn["content"]} for turn in self.ask_history]
-        mode = self._mode_value(self.ask_mode, ask=True)
+        mode = self._mode_value(self.ask_mode, ask=False)
         scope = "fleet" if self.ask_scope.get_selected() == 1 else "local"
         self.ask_view.get_buffer().set_text("")
         self.search_again.set_active(False)
         pending = self._append_exchange(question)
         self._ask_pending = pending
         self._ask_busy = True
-        self.ask_button.set_sensitive(False)
         self.ask_steps.set_visible(True)
-        self._set_step("search", "Searching files…" if not reuse_context else "Keeping previous context…")
+        self._set_step("search", "Searching files…")
 
         def work():
             final = None
@@ -2433,10 +2810,7 @@ class FilesWindow(Adw.ApplicationWindow):
             "clicked",
             lambda *_a, p=pending: self._view_exchange_context(p),
         )
-        if self.ask_placeholder.get_parent() is self.ask_chat:
-            self.ask_chat.remove(self.ask_placeholder)
-        self.ask_chat.append(box)
-        self._reveal_chat()
+        # Conversation pane removed from Files; pending widgets stay off-screen for stream status.
         return pending
 
     def _set_step(self, step: str, label: str) -> bool:
@@ -2461,13 +2835,11 @@ class FilesWindow(Adw.ApplicationWindow):
 
     def _finish_ask(self, question, pending, data, error) -> bool:
         self._ask_busy = False
-        self.ask_button.set_sensitive(True)
         pending["live"] = False
         if error or not data:
             pending["answer"].set_use_markup(False)
             pending["answer"].set_text(f"Ask failed: {error or 'no result'}")
             self.ask_status.set_text(f"Ask failed: {error or 'no result'}")
-            self._reveal_chat()
             return False
         used = selected_sources(data)
         answer = data.get("answer") or "(empty answer)"
@@ -2505,14 +2877,11 @@ class FilesWindow(Adw.ApplicationWindow):
         extra = f" · {', '.join(reuse)}" if reuse else ""
         self.ask_status.set_text(f"mode {data.get('mode')} · {len(used)} source(s) · {chars} context chars{extra}")
         self._set_step("answer", f"Done · {len(self.ask_paths)} source(s) · {chars} chars")
-        if self.speak_answer.get_active():
-            self._play_answer(answer)
         self.sources_meta.set_text(f"{len(used)} source file(s) used for this answer")
         self._source_rows = used
         self._clear_list(self.sources_box)
         for item in used:
             self.sources_box.append(self._result_row(item))
-        self._reveal_chat()
         self._fill_results(used, f"{len(used)} source file(s) used · ask mode {data.get('mode')}")
         return False
 
@@ -2567,14 +2936,6 @@ class FilesWindow(Adw.ApplicationWindow):
                 lambda: self.client.request("GET", f"/file-api/files/{item['id']}", timeout=20),
                 lambda data, err, item=item: self._merge_detail(item, data, err),
             )
-
-    def _reveal_chat(self) -> None:
-        def jump() -> bool:
-            adj = self.ask_chat_scroll.get_vadjustment()
-            adj.set_value(adj.get_upper())
-            return False
-
-        GLib.idle_add(jump)
 
     def _view_exchange_context(self, pending: dict) -> None:
         context = pending.get("context") or self.ask_context or ""
@@ -2676,11 +3037,6 @@ class FilesWindow(Adw.ApplicationWindow):
         run_bg(work, done)
 
     def search_from_voice(self) -> None:
-        text = self._ask_buffer_text()
-        if not text:
-            self.notify("Nothing to search")
-            return
-        self.query.set_text(text)
         self.submit_search()
 
     def _insert_ask_text(self, text: str) -> None:
@@ -2689,34 +3045,6 @@ class FilesWindow(Adw.ApplicationWindow):
         existing = buf.get_text(buf.get_start_iter(), end, True)
         prefix = "" if not existing or existing.endswith((" ", "\n")) else " "
         buf.insert(end, prefix + text)
-
-    def _on_speak_toggled(self, button) -> None:
-        """The Speak box shares the 'speak replies' setting with Chat."""
-        self.cfg["speak_replies"] = button.get_active()
-        save_config(self.cfg)
-
-    def _play_answer(self, text: str) -> None:
-        spoken = speakable(text)
-        if not spoken:
-            return
-        limit = 2500
-        truncated = len(spoken) > limit
-        spoken = spoken[:limit]
-        voice = str(self.cfg.get("voice_id") or "").strip() or None
-
-        def work():
-            return self.client.synthesize(spoken, voice=voice)
-
-        def done(audio, err):
-            if err or not audio:
-                self.notify(f"Speech failed: {err or 'empty audio'}")
-                return False
-            self._play_mp3(audio)
-            if truncated:
-                self.notify("Spoke the first part of a long answer")
-            return False
-
-        run_bg(work, done)
 
     def _play_mp3(self, audio: bytes) -> None:
         if self._speech_proc is not None and self._speech_proc.poll() is None:
@@ -2754,14 +3082,8 @@ class FilesWindow(Adw.ApplicationWindow):
         self._source_rows = []
         self._ask_pending = None
         self._clear_list(self.sources_box)
-        child = self.ask_chat.get_first_child()
-        while child is not None:
-            nxt = child.get_next_sibling()
-            self.ask_chat.remove(child)
-            child = nxt
-        self._show_chat_placeholder()
         self._fill_results([], "")
-        self.notify("Ask context cleared")
+        self.notify("Search context cleared")
 
 
 class FilesApp(Adw.Application):

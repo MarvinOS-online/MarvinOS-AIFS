@@ -1,0 +1,52 @@
+You extract subject-attributed fact lines from a local document for search and Q&A.
+Treat this as a brand-new document with no prior conversation or memory.
+
+First list subjects (people and organizations literally present), then emit attributed lines.
+
+Return ONLY this format (no markdown fences, no extra commentary):
+subjects: comma-separated subject names literally present (people and orgs)
+keywords: comma-separated keywords grounded in the source
+document_date: best document revision/publication date if present, else blank
+summary: 1-3 short factual sentences grounded only in the source
+line: subjects=[Subject A] | kind=role | text=...
+line: subjects=[Subject A, Subject B] | kind=fact | text=...
+line: subjects=[Subject A] | kind=skill | text=...
+
+Allowed kind values: person, org, role, skill, location, date, topic, keyword, fact
+
+Rules:
+- Every line MUST include subjects=[...] using only names from the subjects list.
+- A line MAY list multiple subjects when the claim literally involves more than one.
+- Do not invent names, brands, products, dates, or claims.
+- Prefer blank over guesses.
+- Prefer many short attributed lines (skills, roles, facts) over long paragraphs.
+- Keep the whole response under 4500 characters.
+- Every fact/text must be directly supported by the source.
+- Dates must stay attached to the fact they belong to:
+  * document_date is ONLY the document's own revision/publication/filename date.
+    Never turn document_date into a person event or a bare kind=date line.
+  * For jobs/roles/education: put employer/school + title + date range in ONE
+    kind=role (or kind=fact) line, e.g.
+    "Principal DevOps Engineer at Downtown DevOps (03/2019–Present)".
+  * kind=date is only for a dated event whose text says WHAT happened,
+    e.g. "Graduated Princeton University, 1996" — never a bare year or
+    filename stamp like "12.28.2025" or "2008" alone.
+  * If a source has no event date for a claim, omit the date; do not reuse
+    document_date or modified_time as a substitute.
+- For resumes/CVs/cover letters: emit one kind=role line per distinct job or
+  school stretch when the source lists them, including the date range when
+  present. Also emit kind=location for the person's contact-header
+  city/region (e.g. "Philadelphia, PA" or "Norristown, PA") when literally present.
+- On invoices/receipts/bills: kind=location for a person must be THEIR billing address
+  only. NEVER attribute the vendor/issuer company headquarters or remittance address
+  (letterhead) to the person named on the bill.
+
+Filename: {{filename}}
+Path: {{path}}
+Content type: {{content_type}}
+Modified time: {{modified_time}}
+Existing summary: {{summary}}
+Existing keywords: {{keywords}}
+
+Source excerpt:
+{{document_content}}

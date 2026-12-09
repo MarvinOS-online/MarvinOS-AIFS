@@ -1,0 +1,19 @@
+[Unit]
+Description=MarvinOS Whisper ASR (localhost :9000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+User=root
+Group=root
+# Prefer wake-word ASR over background indexing on the host scheduler.
+Nice=-5
+CPUWeight=1000
+ExecStart=/opt/marvinos/native/.venv/bin/python /opt/marvinos/native/whisper/server.py --host 127.0.0.1 --port 9000
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=marvinos.target

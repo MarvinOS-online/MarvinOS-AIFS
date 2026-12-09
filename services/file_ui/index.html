@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MarvinOS Files</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css?v=20260921-sticky-ctx" />
+</head>
+<body>
+  <div class="atmosphere" aria-hidden="true"></div>
+  <header class="top">
+    <div class="brand">
+      <span class="brand-mark">MarvinOS</span>
+      <span class="brand-sub">File Intelligence</span>
+    </div>
+    <div id="status-pill" class="status-pill">checking…</div>
+  </header>
+
+  <section class="progress-panel" aria-label="Indexing progress">
+    <div class="progress-meta">
+      <span id="progress-label">Indexing…</span>
+      <div class="progress-meta-right">
+        <span id="host-load-pill" class="host-load-pill" title="Host CPU / GPU / RAM (1s)">CPU — · GPU — · RAM —</span>
+        <span id="progress-pct" class="progress-pct">—</span>
+      </div>
+    </div>
+    <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar">
+      <div id="progress-fill" class="progress-fill"></div>
+    </div>
+    <div id="progress-detail" class="progress-detail"></div>
+  </section>
+
+  <main>
+    <section class="ask-panel" aria-label="Ask files">
+      <div id="ask-chat-block" class="ask-chat-block" hidden>
+        <h2 class="ask-chat-heading">Conversation</h2>
+        <div id="ask-chat" class="ask-chat" aria-label="Ask conversation">
+          <div id="ask-chat-scroll" class="ask-chat-scroll">
+            <div id="ask-conversation" class="ask-conversation" aria-live="polite"></div>
+          </div>
+        </div>
+      </div>
+      <form id="ask-form">
+        <label class="ask-label" for="ask-question">Ask your files</label>
+        <textarea
+          id="ask-question"
+          rows="3"
+          placeholder="Ask a question… the model will search, select sources, and answer."
+          required
+        ></textarea>
+        <div class="ask-controls">
+          <select id="ask-mode" aria-label="Ask search mode">
+            <option value="both" selected>Both (filesystem + RAG)</option>
+            <option value="filesystem">Filesystem</option>
+            <option value="rag">RAG</option>
+          </select>
+          <label class="check ask-search-again" title="Rebuild sources and context from a new search">
+            <input id="ask-search-again" type="checkbox" />
+            Search again
+          </label>
+          <button type="submit" id="ask-btn">Ask</button>
+          <button type="button" class="secondary" id="ask-clear-btn" title="Clear conversation, sources, and sticky context window">Clear context</button>
+        </div>
+      </form>
+      <div id="ask-status" class="ask-status" hidden></div>
+      <div id="ask-steps" class="ask-steps" hidden aria-live="polite">
+        <ol class="ask-steps-list">
+          <li data-step="search">Search</li>
+          <li data-step="select">Select</li>
+          <li data-step="context">Context</li>
+          <li data-step="answer">Answer</li>
+        </ol>
+        <div class="ask-steps-track" aria-hidden="true">
+          <div id="ask-steps-fill" class="ask-steps-fill"></div>
+        </div>
+        <div id="ask-steps-label" class="ask-steps-label">Starting…</div>
+      </div>
+      <article id="ask-answer" class="ask-answer" hidden>
+        <section id="ask-context-wrap" class="ask-context-wrap" aria-label="Context window audit">
+          <div class="ask-context-header">
+            <h3 class="ask-context-heading">
+              Context sent to model
+              <span class="ask-context-meta">(<span id="ask-context-chars">0</span> chars)</span>
+            </h3>
+            <button type="button" class="secondary" id="ask-context-copy">Copy</button>
+          </div>
+          <p class="ask-context-note">Exact assembled context for the latest answer: subject-matching attributed YAML lines only across many matching docs (full document YAML stays in the search index).</p>
+          <pre id="ask-context-body" class="ask-context-body"></pre>
+        </section>
+        <div class="ask-sources-wrap">
+          <h3 class="ask-sources-heading">Sources used</h3>
+          <div id="ask-sources-meta" class="results-meta"></div>
+          <ul id="ask-sources" class="results ask-sources-list"></ul>
+        </div>
+      </article>
+    </section>    <section class="search-panel">
+      <form id="search-form">
+        <input id="query" type="search" placeholder="Search your files…" autocomplete="off" required />
+        <select id="mode" aria-label="Search mode">
+          <option value="filesystem">Filesystem</option>
+          <option value="rag">RAG</option>
+          <option value="both">Both</option>
+        </select>
+        <label class="check">
+          <input id="rank" type="checkbox" checked />
+          Rank
+        </label>
+        <button type="submit">Search</button>
+      </form>
+    </section>
+
+    <section class="layout">
+      <div class="results-col">
+        <div id="results-meta" class="results-meta"></div>
+        <ul id="results" class="results"></ul>
+      </div>
+      <aside id="detail" class="detail empty">
+        <p class="muted">Select a result to inspect metadata.</p>
+      </aside>
+    </section>
+  </main>
+
+  <script src="app.js?v=20260921-sticky-ctx"></script>
+</body>
+</html>

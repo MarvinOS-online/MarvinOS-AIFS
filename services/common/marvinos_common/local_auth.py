@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import hmac
 import os
+import pwd
+import re
 import secrets
+import subprocess
 from pathlib import Path
 
 DEFAULT_TOKEN_PATHS = (
@@ -23,6 +26,11 @@ TOKEN_HEADER = "x-marvinos-token"
 TOKEN_QUERY = "marvinos_token"
 ENV_TOKEN = "MARVINOS_LOCAL_API_TOKEN"
 ENV_TOKEN_FILE = "MARVINOS_LOCAL_API_TOKEN_FILE"
+
+# GET paths that may carry marvinos_token= for <img>/media that cannot set headers.
+_QUERY_TOKEN_PATH_RE = re.compile(
+    r"^/files/\d+/(content|text)$|^/files/by-path$"
+)
 
 
 def token_candidates() -> list[Path]:
@@ -89,3 +97,70 @@ def ensure_local_api_token_file(
     except OSError:
         pass
     return token
+
+
+def resolve_token_file() -> Path | None:
+    """Return the first existing local API token path, if any."""
+    for path in token_candidates():
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def token_readable_by_user(username: str) -> bool:
+    """True when ``username`` owns the token file or has a POSIX ACL read grant.
+
+    Used to bind ``/ops`` admin to users that setup actually authorized to hold
+    the local API token (typically ``SUDO_USER`` via setfacl), not arbitrary
+    header-spoofed identities.
+    """
+    name = (username or "").strip()
+    if not name:
+        return False
+    path = resolve_token_file()
+    if path is None:
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        return False
+    if st.st_uid == pw.pw_uid:
+        return True
+    # Root-owned token with ACL grant for the desktop user is the normal case.
+    try:
+        out = subprocess.run(
+            ["getfacl", "-cp", str(path)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if out.returncode != 0:
+        return False
+    # Lines like: user:john:r--  or user:john:rw-
+    needle = f"user:{name}:"
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith(needle):
+            continue
+        perms = line[len(needle) :].split("\t", 1)[0].strip()
+        if perms[:1] == "r" or "r" in perms[:3]:
+            return True
+    return False
+
+
+def query_token_allowed(method: str, path: str) -> bool:
+    """Whether ``marvinos_token`` may appear in the query string for this route."""
+    if (method or "").upper() != "GET":
+        return False
+    clean = (path or "").split("?", 1)[0]
+    return bool(_QUERY_TOKEN_PATH_RE.match(clean))

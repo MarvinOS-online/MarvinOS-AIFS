@@ -1,0 +1,4 @@
+# SHA-256 of https://ollama.com/install.sh (pinned for marvinos-setup).
+# Refresh: curl -fsSL https://ollama.com/install.sh | sha256sum
+# then replace the digest below (and re-test install on a spare host).
+17659c2456c9e65a3b11056b76da51774911cb822f47bf44f7f3ecc0c40528a8

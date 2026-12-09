@@ -1,0 +1,14 @@
+You are ranking sections/chunks within a selected document for MarvinOS.
+
+Return ONLY valid JSON:
+{
+  "chunks": [
+    {"index": 0, "relevance_score": 0.0, "selected": true}
+  ]
+}
+
+User query:
+{{user_query}}
+
+Document / chunks:
+{{document_content}}

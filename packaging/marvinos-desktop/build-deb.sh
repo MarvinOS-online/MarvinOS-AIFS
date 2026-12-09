@@ -38,6 +38,8 @@ install -m 0644 \
   "${APP_SRC}/net.py" \
   "${APP_SRC}/markdown.py" \
   "${APP_SRC}/wake_audio.py" \
+  "${APP_SRC}/voice_tts.py" \
+  "${APP_SRC}/voice_prefs.py" \
   "${LIB_DIR}/"
 
 chmod 0755 "${LIB_DIR}/chat_app.py" "${LIB_DIR}/files_app.py"
@@ -102,8 +104,8 @@ copy_tree "${ROOT}/docs" "${OPT_DIR}/docs"
 copy_tree "${ROOT}/native" "${OPT_DIR}/native"
 # Drop local venv / logs / build artifacts from the package copy if present.
 rm -rf "${OPT_DIR}/native/.venv" "${OPT_DIR}/native/logs" || true
-# native.env is generated per-host by install-systemd.sh (marvinos-setup). The repo copy
-# holds this dev machine's /home/john paths and must never ship in the package.
+# native.env is generated per-host by install-systemd.sh (marvinos-setup).
+# Never ship a developer machine's native.env in the package.
 rm -f "${OPT_DIR}/native/env/native.env" || true
 rm -rf "${OPT_DIR}/services/common/build" "${OPT_DIR}/services/common/*.egg-info" || true
 # Service cwd copies of marvinos_common shadow the real package — never ship them.
@@ -166,9 +168,9 @@ case "${cmd}" in
     ;;
   start)
     if [ -d "${DATA_ROOT}" ] && [ -f "${STACK_ROOT}/native/env/native.env" ]; then
+      # Legacy path rewrites for older lab installs; no-op on fresh hosts.
       sed -i \
-        -e "s|/home/john/john's playland/MarvinOS_Data|${DATA_ROOT}|g" \
-        -e "s|HOST_HOME=/home/john|HOST_HOME=${HOME}|g" \
+        -e "s|HOST_HOME=/home/[^[:space:]]*|HOST_HOME=${HOME}|g" \
         "${STACK_ROOT}/native/env/native.env" || true
     fi
     exec bash "${STACK_ROOT}/native/bin/start-native.sh"

@@ -1,0 +1,13 @@
+[Unit]
+Description=MarvinOS Desktop Agent
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+ExecStart=/usr/bin/python3 %h/path/to/fitlab-core-main/desktop_agent/agent.py --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

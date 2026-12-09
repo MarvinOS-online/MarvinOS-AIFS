@@ -1,0 +1,15 @@
+[Unit]
+Description=MarvinOS TTS (localhost :8000)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+User=root
+Group=root
+ExecStart=/opt/marvinos/native/bin/run-tts.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=marvinos.target

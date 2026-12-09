@@ -308,10 +308,31 @@ class Client:
         """Installed TTS voices: {"voices": [{id, label, engine, available}], "default": id}."""
         return self.request("GET", "/speech/v1/voices", timeout=15) or {}
 
-    def synthesize(self, text: str, voice: str | None = None) -> bytes:
-        body = json.dumps(
-            {"model": "tts-1", "input": text, "voice": (voice or "alloy")}
-        ).encode()
+    def synthesize(
+        self,
+        text: str,
+        voice: str | None = None,
+        *,
+        speed: int | None = None,
+        pitch: int | None = None,
+        amplitude: int | None = None,
+        speaker: int | None = None,
+    ) -> bytes:
+        # Empty / None voice → speech service default (not a hard-coded "alloy" label).
+        payload: dict[str, Any] = {
+            "model": "tts-1",
+            "input": text,
+            "voice": (voice or "").strip() or "",
+        }
+        if speed is not None:
+            payload["speed"] = int(speed)
+        if pitch is not None:
+            payload["pitch"] = int(pitch)
+        if amplitude is not None:
+            payload["amplitude"] = int(amplitude)
+        if speaker is not None:
+            payload["speaker"] = int(speaker)
+        body = json.dumps(payload).encode()
         # Prefer mp3; native Piper/espeak shim may return wav — still playable by mpv.
         raw, _ctype = self.raw(
             "POST",

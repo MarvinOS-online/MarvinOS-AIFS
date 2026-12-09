@@ -1,0 +1,24 @@
+[Unit]
+Description=MarvinOS Fleet Sync (SQLite & Qdrant replication + signed roster sync)
+After=network-online.target marvinos-file-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
+User=root
+Group=marvinos
+UMask=0007
+Nice=15
+CPUSchedulingPolicy=idle
+CPUWeight=10
+IOSchedulingClass=idle
+IOSchedulingPriority=6
+WorkingDirectory=/opt/marvinos/services/fleet_sync
+ExecStart=/opt/marvinos/native/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=marvinos.target

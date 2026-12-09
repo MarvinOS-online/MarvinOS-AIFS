@@ -72,7 +72,7 @@ def append_peer_sharing_prefs(
 
     fg_join_row = Gtk.Box(spacing=6)
     fg_join_prov = Gtk.Entry()
-    fg_join_prov.set_placeholder_text("Any thick host (e.g. 10.9.0.132)")
+    fg_join_prov.set_placeholder_text("Any thick host (e.g. 192.168.1.10)")
     fg_join_prov.set_hexpand(True)
     fg_join_code = Gtk.Entry()
     fg_join_code.set_placeholder_text("Group invite code")
@@ -149,7 +149,7 @@ def append_peer_sharing_prefs(
 
     join_row = Gtk.Box(spacing=6)
     provider_entry = Gtk.Entry()
-    provider_entry.set_placeholder_text("Provider host (e.g. omen.marvinos.online)")
+    provider_entry.set_placeholder_text("Provider host (e.g. provider.example.lan)")
     provider_entry.set_hexpand(True)
     code_entry = Gtk.Entry()
     code_entry.set_placeholder_text("Pairing code (MVO-XXXX-XXXX)")
@@ -234,8 +234,12 @@ def append_peer_sharing_prefs(
             use_chk = Gtk.CheckButton(label="Use")
             use_chk.set_active(bool(link.get("use_gpu", True)) and bool(link.get("enabled", True)))
             use_chk.connect("toggled", lambda b, t=target: _set_use(t, b.get_active()))
+            fleet_tag = " · fleet" if link.get("fleet") else (" · legacy" if link.get("legacy") else "")
             info = Gtk.Label(
-                label=f"{link.get('name') or link.get('url')}  ({link.get('url')})\n{_link_summary(link)}",
+                label=(
+                    f"{link.get('name') or link.get('url')}  ({link.get('url')})"
+                    f"{fleet_tag}\n{_link_summary(link)}"
+                ),
                 xalign=0,
                 hexpand=True,
                 wrap=True,
@@ -244,6 +248,11 @@ def append_peer_sharing_prefs(
             if not link.get("reachable"):
                 info.add_css_class("dim-label")
             unlink_btn = Gtk.Button(label="Unlink")
+            unlink_btn.set_tooltip_text(
+                "Stop using this host's GPUs. Fleet members stay in the group until Revoke."
+                if link.get("fleet")
+                else "Forget this GPU link."
+            )
             unlink_btn.connect("clicked", lambda _b, t=target: _unlink(t))
             row.append(use_chk)
             row.append(info)
@@ -276,7 +285,11 @@ def append_peer_sharing_prefs(
             if err:
                 notify(f"Unlink failed: {err}")
             else:
-                notify(f"Unlinked {target} · services restarting")
+                note = ""
+                if isinstance(data, dict) and data.get("note"):
+                    note = f" · {data['note']}"
+                name = (data or {}).get("name") if isinstance(data, dict) else None
+                notify(f"Unlinked {name or target}{note} · services restarting")
                 _refresh()
             return False
 

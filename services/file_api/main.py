@@ -57,10 +57,20 @@ settings.ensure_dirs()
 log = setup_logging(settings.logs_dir, "file_api")
 repo = FSIRepository(settings.db_path)
 # Native/CPU hosts often need long windows for RAG embed + rank + answer.
+# Prefer role-ranked endpoints (e.g. RTX 3090 for text) over the bare primary
+# URL, which may be a smaller RAG-only card on multi-GPU hosts.
+_text_urls = settings.resolved_ollama_urls(role="text")
+_rag_urls = settings.resolved_ollama_urls(role="rag")
 ollama = OllamaClient(
-    settings.ollama_base_url,
+    (_text_urls[0] if _text_urls else settings.ollama_base_url),
     timeout=600.0,
     role="text",
+    priority="interactive",
+)
+ollama_rag = OllamaClient(
+    (_rag_urls[0] if _rag_urls else settings.ollama_base_url),
+    timeout=600.0,
+    role="rag",
     priority="interactive",
 )
 
@@ -164,8 +174,12 @@ def _path_requires_identity(path: str) -> bool:
         "/system/load",
         "/system/worker-activity",
         "/system/ops-insights",
+        "/system/ops-log-health",
+        "/system/ops-log-health/clear",
         "/system/logs",
         "/system/drive-health",
+        "/system/drive-health/silence",
+        "/system/drive-health/silence-all",
     }:
         return False
     return True
@@ -177,8 +191,12 @@ def _path_requires_admin(path: str) -> bool:
         return True
     return path in {
         "/system/ops-insights",
+        "/system/ops-log-health",
+        "/system/ops-log-health/clear",
         "/system/logs",
         "/system/drive-health",
+        "/system/drive-health/silence",
+        "/system/drive-health/silence-all",
     }
 
 
@@ -475,6 +493,11 @@ class FailedQueueReprocessRequest(BaseModel):
     items: list[FailedQueueItemRef] = Field(default_factory=list)
 
 
+class FailedQueueAckRequest(BaseModel):
+    all: bool = False
+    items: list[FailedQueueItemRef] = Field(default_factory=list)
+
+
 class PeerAllowRequest(BaseModel):
     name: str = ""
     host: str = ""
@@ -522,12 +545,30 @@ _INTENT_WORDS = frozenset(
     {
         "skill",
         "skills",
+        "expertise",
+        "expert",
+        "experts",
+        "specialize",
+        "specializes",
+        "specialized",
+        "specialization",
         "experience",
         "experiences",
+        "professional",
+        "profession",
+        "career",
+        "employment",
+        "employer",
+        "employers",
         "background",
+        "qualification",
+        "qualifications",
+        "strength",
+        "strengths",
         "resume",
         "resumes",
         "cv",
+        "vitae",
         "bio",
         "biography",
         "about",
@@ -542,6 +583,14 @@ _INTENT_WORDS = frozenset(
         "title",
         "titles",
         "education",
+        "health",
+        "healthy",
+        "medical",
+        "medicine",
+        "insurance",
+        "diagnosis",
+        "condition",
+        "conditions",
         "history",
         "summary",
         "overview",
@@ -554,6 +603,20 @@ _INTENT_WORDS = frozenset(
         "find",
         "tell",
         "give",
+        "kind",
+        "kinds",
+        "type",
+        "types",
+        "voices",
+        "that",
+        "has",
+        "have",
+        "had",
+        "been",
+        "being",
+        "done",
+        "doing",
+        "ell",
         "get",
         "know",
         "info",
@@ -610,6 +673,35 @@ _INTENT_WORDS = frozenset(
         "actually",
         "maybe",
         "perhaps",
+        "there",
+        "here",
+        "area",
+        "areas",
+        "currently",
+        "current",
+        "invoice",
+        "invoices",
+        "receipt",
+        "receipts",
+        "statement",
+        "statements",
+        "document",
+        "documents",
+        "file",
+        "files",
+        "where",
+        "does",
+        "what",
+        "which",
+        "when",
+        "why",
+        "how",
+        "are",
+        "is",
+        "was",
+        "were",
+        "any",
+        "some",
     }
 )
 
@@ -698,17 +790,208 @@ def _subject_tokens(query: str) -> list[str]:
     ]
 
 
-def _context_covers_question(context: str, question: str) -> bool:
-    """True when the kept context is about this question (follow-ups), not a new topic.
+# Topical facets: if the user asks about these, sticky context must mention them
+# (or we re-search). Broader than "who is X" identity overlap on a name alone.
+_TOPIC_FACET_WORDS = frozenset(
+    {
+        "ethic",
+        "ethics",
+        "ethical",
+        "belief",
+        "beliefs",
+        "believe",
+        "believes",
+        "believed",
+        "value",
+        "values",
+        "religion",
+        "religious",
+        "faith",
+        "philosophy",
+        "philosophical",
+        "politics",
+        "political",
+        "opinion",
+        "opinions",
+        "morale",
+        "morals",
+        "moral",
+        "principle",
+        "principles",
+        "ideology",
+        "salary",
+        "compensation",
+        "wage",
+        "wages",
+        "hobby",
+        "hobbies",
+        "family",
+        "spouse",
+        "marriage",
+        "children",
+        "skill",
+        "skills",
+        "expertise",
+        "expert",
+        "experts",
+        "specialize",
+        "specializes",
+        "specialized",
+        "specialization",
+        "experience",
+        "experiences",
+        "professional",
+        "profession",
+        "career",
+        "employment",
+        "employer",
+        "employers",
+        "education",
+        "background",
+        "qualification",
+        "qualifications",
+        "strength",
+        "strengths",
+        "certification",
+        "certifications",
+        "license",
+        "licenses",
+        "publication",
+        "publications",
+        "patent",
+        "patents",
+        "award",
+        "awards",
+        "hobby",
+        "volunteer",
+        "volunteering",
+        "security",
+        "clearance",
+        "health",
+        "healthy",
+        "medical",
+        "medicine",
+        "insurance",
+        "diagnosis",
+        "diagnoses",
+        "condition",
+        "conditions",
+        "treatment",
+        "therapy",
+        "illness",
+        "disease",
+    }
+)
 
-    A question with no subject of its own ("tell me more") may keep the context. One that
-    names a subject ("the American Revolution") must find it in the kept context.
-    """
-    tokens = [t.lower() for t in _subject_tokens(question) if len(t) > 2]
-    if not tokens:
+# Soft ask verbs / fillers — not facets and not entity names.
+_ASK_FILLER_WORDS = frozenset(
+    {
+        "what",
+        "whats",
+        "which",
+        "when",
+        "where",
+        "why",
+        "how",
+        "does",
+        "did",
+        "do",
+        "is",
+        "are",
+        "was",
+        "were",
+        "can",
+        "could",
+        "would",
+        "should",
+        "please",
+        "more",
+        "else",
+        "also",
+        "another",
+        "other",
+        "into",
+        "onto",
+        "than",
+        "then",
+        "just",
+        "like",
+        "versus",
+        "vs",
+    }
+)
+
+
+def _facet_tokens(query: str) -> list[str]:
+    """Aspects the answer must cover (ethics, skills, …), distinct from the entity name."""
+    out: list[str] = []
+    for t in _query_content_tokens(query):
+        tl = t.lower()
+        if tl in _PRONOUN_WORDS or tl in _ASK_FILLER_WORDS:
+            continue
+        if tl in _TOPIC_FACET_WORDS or any(
+            tl.startswith(f) or f.startswith(tl) for f in _TOPIC_FACET_WORDS if len(f) >= 4
+        ):
+            out.append(tl)
+    # De-dupe preserving order
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for t in out:
+        if t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    return uniq
+
+
+def _entity_tokens(query: str) -> list[str]:
+    """Named subject tokens with facet words removed (john, vincent — not ethics)."""
+    facets = set(_facet_tokens(query))
+    return [t for t in _subject_tokens(query) if t not in facets]
+
+
+def _token_mentions(token: str, haystack: str) -> bool:
+    """Substring match with light stemming (ethic↔ethics, believe↔belief)."""
+    t = (token or "").lower()
+    h = (haystack or "").lower()
+    if not t or not h:
+        return False
+    if t in h:
         return True
+    if len(t) >= 5 and t.endswith("s") and t[:-1] in h:
+        return True
+    if len(t) >= 4 and (t + "s") in h:
+        return True
+    if len(t) >= 5 and t.endswith("ed") and t[:-2] in h:
+        return True
+    if len(t) >= 5 and t.endswith("es") and t[:-2] in h:
+        return True
+    return False
+
+
+def _context_covers_question(context: str, question: str) -> bool:
+    """True when kept context can answer this question without a new corpus search.
+
+    - Pronoun / \"tell me more\" follow-ups (no entity, no facet) may keep context.
+    - Named entities in the question must appear in the kept window.
+    - Topical facets (ethics, skills, salary, …) must also appear; otherwise we
+      re-search so a bio dump is not reused for an uncovered angle.
+    """
     haystack = (context or "").lower()
-    return any(t in haystack for t in tokens)
+    if not haystack.strip():
+        return False
+    entity = [t.lower() for t in _entity_tokens(question) if len(t) > 2]
+    facets = _facet_tokens(question)
+    if entity:
+        if len(entity) >= 2:
+            if not _name_tokens_in_text(entity, haystack):
+                # Fall back: every entity token present somehow
+                if not all(_token_mentions(t, haystack) for t in entity):
+                    return False
+        elif not _token_mentions(entity[0], haystack):
+            return False
+    if facets:
+        return any(_token_mentions(f, haystack) for f in facets)
+    return True
 
 
 def _subjects_from_history(history: list[AskHistoryTurn] | None) -> list[str]:
@@ -773,9 +1056,19 @@ def _name_tokens_in_text(tokens: list[str], text: str) -> bool:
     return all(t in blob for t in toks)
 
 
+def _match_name_tokens(query: str) -> list[str]:
+    """Person/entity tokens for matching — facets like expertise stay out."""
+    return (
+        _entity_tokens(query)
+        or [t for t in _subject_tokens(query) if t not in _TOPIC_FACET_WORDS]
+        or _subject_tokens(query)
+        or _query_content_tokens(query)
+    )
+
+
 def _filename_query_boost(query: str, filename: str) -> float:
     """Fraction of subject tokens that appear in the filename."""
-    tokens = _subject_tokens(query) or _query_content_tokens(query)
+    tokens = _match_name_tokens(query)
     if not tokens:
         tokens = [t for t in re.findall(r"[a-z0-9]+", (query or "").lower()) if len(t) >= 3]
     if not tokens:
@@ -789,7 +1082,7 @@ def _filename_query_boost(query: str, filename: str) -> float:
 
 def _is_strong_filename_hit(hit: SearchHit, query: str) -> bool:
     """True when the filename covers all subject tokens (e.g. john + vincent)."""
-    tokens = _subject_tokens(query)
+    tokens = _match_name_tokens(query)
     if len(tokens) < 2:
         # Single-token subject: require a clear filename hit, not intent-only.
         tokens = _query_content_tokens(query)
@@ -806,7 +1099,7 @@ def _mentions_query_subject(hit: SearchHit, query: str) -> bool:
     Non-media person/topic queries prefer fact-card subjects/keywords — not the
     identity filename line. Media queries may still match filenames.
     """
-    tokens = _subject_tokens(query) or _query_content_tokens(query)
+    tokens = _match_name_tokens(query)
     if not tokens:
         return False
     if _fact_card_subject_hit(hit, query):
@@ -833,6 +1126,365 @@ def _looks_like_tabular_file(hit: SearchHit) -> bool:
 def _looks_like_resume_file(hit: SearchHit) -> bool:
     name = (hit.filename or "").lower()
     return any(tok in name for tok in ("resume", "cv", "curriculum", "vitae"))
+
+
+_MEDICAL_TOPIC_RE = re.compile(
+    r"\b(?:health|medical|doctor|hospital|diagnos|psychiatr|suicid|"
+    r"bipolar|medication|therapy|inpatient|hipaa|clinic)\b",
+    re.IGNORECASE,
+)
+_MONEY_TOPIC_RE = re.compile(
+    r"\b(?:tax|1099|w-?2|invoice|receipt|payment|salary|income|bank|"
+    r"financial|finance|billing|unclaimed|irs|payroll)\b",
+    re.IGNORECASE,
+)
+_CREDENTIAL_TOPIC_RE = re.compile(
+    r"\b(?:password|passwd|credential|login|1password|emergency\s+kit|"
+    r"secret|api\s*key)\b",
+    re.IGNORECASE,
+)
+
+
+def _ask_doc_class(hit: SearchHit) -> str:
+    """Coarse document class for dirty-bag demotion (filename/path cues only)."""
+    blob = f"{hit.filename or ''} {hit.path or ''}".lower()
+    # Social-export / web dumps drown career answers even when a resume is attached.
+    if (
+        "facebook-" in blob
+        or "/your_facebook_activity/" in blob
+        or "unclaimed" in blob
+        or blob.endswith((".html", ".htm", ".tsx", ".ts", ".js", ".css"))
+    ):
+        return "noise"
+    if _looks_like_resume_file(hit) or "cover.letter" in blob or "cover_letter" in blob:
+        if "cover" in (hit.filename or "").lower():
+            return "cover_letter"
+        return "resume"
+    if any(
+        tok in blob
+        for tok in (
+            "password",
+            "passwd",
+            "emergency kit",
+            "emergency_kit",
+            "1password emergency",
+        )
+    ):
+        return "credential"
+    if any(
+        tok in blob
+        for tok in ("1095", "marketplace", "health-insurance", "insurance plan")
+    ):
+        return "insurance"
+    if any(tok in blob for tok in ("1099", "w-2", "w2", "tax return", "tax-return")):
+        return "tax"
+    try:
+        from marvinos_common.yaml_doc import looks_like_vendor_doc
+
+        if looks_like_vendor_doc(hit.filename, hit.path):
+            return "invoice"
+    except Exception:
+        if any(
+            tok in blob
+            for tok in ("invoice", "receipt", "billing", "ez-pay", "kubra", "vzbill")
+        ):
+            return "invoice"
+    # Phone/utility bill filenames (VZBill_…) even when vendor regex misses.
+    if re.search(r"\bvzbill\b|\bbill[_\s-]?\d|\b(?:verizon|comcast)_?bill\b", blob):
+        return "invoice"
+    if any(
+        tok in blob
+        for tok in (
+            "notefordoctor",
+            "doctor",
+            "medical",
+            "hipaa",
+            "psychiatr",
+            "clinic",
+            "treatment plan",
+            "treatment_plan",
+        )
+    ):
+        return "clinical"
+    # Prompt/templates and SOW drafts drown career answers — treat as noise for Ask.
+    name = (hit.filename or "").lower()
+    if name in {"retrieval_plan.txt", "answer.txt", "pairwise_rank.txt"} or (
+        "/prompts/" in blob and name.endswith(".txt")
+    ):
+        return "noise"
+    # SOW_DDO_PC.pdf uses underscore after SOW — \bsow\b alone misses it.
+    if re.search(r"\bsow\b|\bsow[\s_-]|statement[_\s-]?of[_\s-]?work", blob):
+        return "noise"
+    ct = (hit.content_type or "").lower()
+    if ct in {"image", "audio", "video"} or blob.endswith(
+        (".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp3", ".mp4", ".mkv", ".wav")
+    ):
+        return "media"
+    if "screenshot" in blob:
+        return "media"
+    if _looks_like_code_file(hit):
+        return "noise"
+    return "document"
+
+
+def _career_topic_query(query: str) -> bool:
+    q = (query or "").lower()
+    if any(
+        w in q
+        for w in (
+            "professional",
+            "profession",
+            "expertise",
+            "expert",
+            "specialize",
+            "skill",
+            "skills",
+            "experience",
+            "career",
+            "employment",
+            "employer",
+            "resume",
+            "cv",
+            "vitae",
+            "qualification",
+            "strength",
+            "job history",
+            "work history",
+            "work experience",
+            "background",
+            "current job",
+            "current role",
+            "current employer",
+            "works at",
+            "work at",
+            "working at",
+        )
+    ):
+        return True
+    # "Where does X currently work?" / "Where does X work now?"
+    return bool(
+        re.search(
+            r"\b(?:where\s+does\b.+\bwork|\bcurrently\s+work|"
+            r"work(?:s|ing)?\s+now|current(?:ly)?\s+(?:job|role|employer))\b",
+            q,
+            re.I,
+        )
+    )
+
+
+def _insurance_topic_query(query: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:insurance|1095|marketplace|premium|coverage\s+plan)\b",
+            query or "",
+            re.I,
+        )
+    )
+
+
+def _hit_entity_blob(hit: SearchHit) -> str:
+    return " ".join(
+        [
+            hit.path or "",
+            hit.filename or "",
+            hit.summary or "",
+            (hit.fact_card or "")[:4_000],
+        ]
+    ).lower()
+
+
+def _query_entity_coverage(hit: SearchHit, query: str) -> float:
+    """Fraction of distinctive query entities present in the hit (path/body)."""
+    tokens = _match_name_tokens(query)
+    if not tokens:
+        return 0.0
+    blob = _hit_entity_blob(hit)
+    hits = sum(1 for t in tokens if t in blob)
+    return hits / len(tokens)
+
+
+def _topic_allows_doc_class(
+    query: str,
+    doc_class: str,
+    hit: SearchHit | None = None,
+) -> bool:
+    """Whether a dirty-bag class may enter Ask context for this question."""
+    if doc_class in {"resume", "cover_letter", "document"}:
+        return True
+    q = query or ""
+    if doc_class == "media":
+        return bool(_media_content_types_for_query(q))
+    if doc_class == "clinical":
+        return bool(_MEDICAL_TOPIC_RE.search(q))
+    if doc_class == "insurance":
+        # Insurance forms are not clinical notes — only when asked about insurance.
+        return _insurance_topic_query(q)
+    if doc_class in {"tax", "invoice"}:
+        # Career/employer asks must not drown in phone bills that merely name the person.
+        if _career_topic_query(q) and not _MONEY_TOPIC_RE.search(q):
+            return False
+        # Money words, or the invoice/statement names an entity from the question
+        # (e.g. Tamman invoices when asking what John did for TAMMAN).
+        if _MONEY_TOPIC_RE.search(q):
+            return True
+        return bool(hit is not None and _query_entity_coverage(hit, q) >= 0.5)
+    if doc_class == "credential":
+        return bool(_CREDENTIAL_TOPIC_RE.search(q))
+    if doc_class == "noise":
+        return False
+    return True
+
+
+def _ask_class_priority(hit: SearchHit, query: str) -> int:
+    """Lower is better when packing Ask sources."""
+    cls = _ask_doc_class(hit)
+    if not _topic_allows_doc_class(query, cls, hit):
+        return 50
+    # Org/person entity coverage beats generic class order when the question
+    # names a company (TAMMAN invoices over Facebook dumps).
+    cov = _query_entity_coverage(hit, query)
+    if cov >= 1.0:
+        return -1
+    if cov >= 0.5:
+        return 0
+    if _career_topic_query(query) and cls in {"resume", "cover_letter"}:
+        return 0
+    if bool(_MEDICAL_TOPIC_RE.search(query or "")) and cls == "clinical":
+        return 0
+    order = {
+        "resume": 0,
+        "cover_letter": 1,
+        "clinical": 2,
+        "document": 3,
+        "insurance": 4,
+        "tax": 5,
+        "invoice": 6,
+        "credential": 7,
+        "media": 8,
+        "noise": 9,
+    }
+    return order.get(cls, 4)
+
+
+def _hit_content_blob(hit: SearchHit) -> str:
+    return "\n".join(
+        part
+        for part in (hit.fact_card or "", hit.summary or "", hit.snippet or "")
+        if part
+    )
+
+
+def _subject_named_resume(hit: SearchHit, query: str) -> bool:
+    """Resume/CV whose filename covers the person subject (e.g. John.C.Vincent.resume)."""
+    return _looks_like_resume_file(hit) and _is_strong_filename_hit(hit, query)
+
+
+_RESUME_FILENAME_NOISE = frozenset(
+    {
+        "resume",
+        "cv",
+        "curriculum",
+        "vitae",
+        "final",
+        "current",
+        "copy",
+        "draft",
+        "new",
+        "old",
+        "updated",
+        "latest",
+        "doc",
+        "docx",
+        "pdf",
+        "odt",
+        "rtf",
+        "txt",
+        "wipro",
+        "google",
+        "amazon",
+        "microsoft",
+        "meta",
+        "apple",
+        "target",
+        "version",
+        "rev",
+        "v1",
+        "v2",
+        "v3",
+    }
+)
+
+
+def _filename_suggests_other_person(hit: SearchHit, query: str) -> bool:
+    """True when the filename looks like someone else's named resume (e.g. MikeHelmsResume)."""
+    subject = {t.lower() for t in _subject_tokens(query) if len(t) >= 2}
+    if len(subject) < 2:
+        return False
+    stem = Path(hit.filename or hit.path or "").stem.lower()
+    tokens = [t for t in re.findall(r"[a-z0-9]+", stem) if len(t) >= 3]
+    other = [
+        t
+        for t in tokens
+        if t not in subject and t not in _RESUME_FILENAME_NOISE and not t.isdigit()
+    ]
+    # Two+ leftover name-like tokens → likely another person's resume.
+    return len(other) >= 2
+
+
+def _resume_identity_matches_subject(hit: SearchHit, query: str) -> bool:
+    """True when this resume's owner identity is the query subject (not a mention)."""
+    tokens = _subject_tokens(query)
+    if len(tokens) < 2:
+        return False
+    # Owner line is almost always the start of the summary / extracted bio.
+    summary_prefix = (hit.summary or "")[:240]
+    if summary_prefix and _name_tokens_in_text(tokens, summary_prefix):
+        return True
+    # llm-v3 identity block: ``subjects: john c. vincent, …`` near the card head.
+    fact_head = (hit.fact_card or "")[:800]
+    if re.search(
+        r"(?is)\[\[section:identity\]\].{0,400}subjects?\s*:\s*[^\n]*"
+        + re.escape(tokens[0]),
+        fact_head,
+    ) and tokens[-1].lower() in fact_head.lower():
+        return True
+    return False
+
+
+def _foreign_resume_for_subject(
+    hit: SearchHit,
+    query: str,
+    *,
+    have_subject_resume: bool,
+) -> bool:
+    """Third-party resume that only *mentions* the subject (employer, internship, etc.).
+
+    When a subject-named resume is already in the pool, drop resumes that are clearly
+    about someone else (e.g. MikeHelmsResume citing an internship with the subject).
+    Do **not** drop the subject's own generically named files (resume-wipro.docx).
+    Other-person filenames are always foreign, even before an own resume is found.
+    """
+    if len(_subject_tokens(query)) < 2:
+        return False
+    if not _looks_like_resume_file(hit):
+        try:
+            from marvinos_common.yaml_doc import looks_like_resume_doc
+
+            if not looks_like_resume_doc(hit.filename, hit.path):
+                return False
+        except Exception:
+            return False
+    if _is_strong_filename_hit(hit, query) or _is_own_resume_hit(hit, query):
+        return False
+    # Someone else's named resume (MikeHelmsResume) — always drop for this subject.
+    if _filename_suggests_other_person(hit, query):
+        return True
+    if not have_subject_resume:
+        return False
+    if _resume_identity_matches_subject(hit, query):
+        return False
+    # Unnamed resume that never identifies the subject as owner — treat as foreign.
+    return True
 
 
 def _looks_like_code_file(hit: SearchHit) -> bool:
@@ -906,19 +1558,28 @@ def _fact_card_subject_hit(hit: SearchHit, query: str) -> bool:
     """True when query tokens fuzzy-match fact-card subjects/keywords (≥90%)."""
     from marvinos_common.db import _query_matches_fact_subjects_keywords
 
-    tokens = _subject_tokens(query) or _query_content_tokens(query)
+    tokens = _match_name_tokens(query)
     if not tokens:
         return False
     return _query_matches_fact_subjects_keywords(tokens, hit.fact_card)
 
 
-def _person_doc_rank_key(hit: SearchHit, query: str) -> tuple:
-    """Lower is better: docs/resumes mentioning the subject beat media noise."""
+def _person_doc_rank_key(
+    hit: SearchHit,
+    query: str,
+    *,
+    have_subject_resume: bool = False,
+) -> tuple:
+    """Lower is better: subject-named resumes beat docs that only mention them."""
     subject = _subject_tokens(query)
     media_q = bool(_media_content_types_for_query(query))
     person_q = len(subject) >= 2 and not media_q
     ct = (hit.content_type or "").lower()
     resume = _looks_like_resume_file(hit)
+    subj_resume = person_q and _subject_named_resume(hit, query)
+    foreign_resume = person_q and _foreign_resume_for_subject(
+        hit, query, have_subject_resume=have_subject_resume or subj_resume
+    )
     is_doc = ct == "document" or resume
     is_text = ct == "text"
     is_media = ct in {"audio", "video", "image"}
@@ -926,12 +1587,13 @@ def _person_doc_rank_key(hit: SearchHit, query: str) -> tuple:
     mentions = fact_hit or _mentions_query_subject(hit, query)
     strong_name = _is_strong_filename_hit(hit, query) if media_q else False
     return (
-        0 if (person_q and fact_hit and resume) else 1,
-        0 if (person_q and fact_hit and is_doc) else 1,
-        0 if (person_q and fact_hit) else 1,
+        0 if subj_resume else 1,
+        0 if (person_q and fact_hit and is_doc and not foreign_resume) else 1,
+        0 if (person_q and fact_hit and not foreign_resume) else 1,
         0 if strong_name else 1,
-        0 if (person_q and is_doc and mentions) else 1,
-        0 if (person_q and mentions) else 1,
+        0 if (person_q and is_doc and mentions and not foreign_resume) else 1,
+        0 if (person_q and mentions and not foreign_resume) else 1,
+        1 if foreign_resume else 0,
         1 if (person_q and is_media) else 0,
         1 if (person_q and is_text and not resume) else 0,
         -(_filename_query_boost(query, hit.filename or "") if media_q else 0.0),
@@ -940,19 +1602,43 @@ def _person_doc_rank_key(hit: SearchHit, query: str) -> tuple:
 
 
 def _sort_filesystem_hits(hits: list[SearchHit], query: str) -> None:
+    have_subj_resume = any(_subject_named_resume(h, query) for h in hits)
     hits.sort(
         key=lambda h: (
-            *_person_doc_rank_key(h, query),
+            *_person_doc_rank_key(h, query, have_subject_resume=have_subj_resume),
             h.fts_score if h.fts_score is not None else 999.0,
         )
     )
 
 
+def _ask_simple_rank_key(hit: SearchHit, query: str) -> tuple:
+    """Simple Ask ordering: entity coverage, then FTS/RAG, then recency.
+
+    Replaces the LLM pairwise bubble ranker, which was promoting Facebook/HTML
+    noise over org-named invoices and resumes.
+    """
+    cls = _ask_doc_class(hit)
+    noise = 1 if cls == "noise" else 0
+    cov = _query_entity_coverage(hit, query)
+    fts = hit.fts_score if hit.fts_score is not None else 999.0
+    rag = -(hit.rag_score or 0.0)
+    return (
+        noise,
+        -cov,
+        0 if cls in {"resume", "cover_letter", "document", "invoice"} else 1,
+        fts,
+        rag,
+        _recency_lower_better(hit),
+    )
+
+
 def _sort_both_hits(hits: list[SearchHit], query: str) -> None:
-    """Prefer strong filename / subject docs, then RAG strength, then FTS."""
+    """Prefer entity coverage / subject docs, then RAG strength, then FTS."""
+    have_subj_resume = any(_subject_named_resume(h, query) for h in hits)
     hits.sort(
         key=lambda h: (
-            *_person_doc_rank_key(h, query),
+            *_ask_simple_rank_key(h, query),
+            *_person_doc_rank_key(h, query, have_subject_resume=have_subj_resume),
             -(h.rag_score or 0.0),
             h.fts_score if h.fts_score is not None else 999.0,
         )
@@ -1006,6 +1692,9 @@ def _supplement_score(hit: SearchHit, query: str) -> float:
     dual = 1.0 if sources >= {"fsi", "rag"} else 0.0
     resume_boost = 1.5 if _looks_like_resume_file(hit) else 0.0
     doc_boost = 0.75 if (hit.content_type or "") in {"document", "text"} else 0.0
+    # Freshness: newer (more negative _recency_lower_better) scores higher.
+    fresh = max(0.0, min(3.0, -_recency_lower_better(hit) / 1_000_000_000.0))
+    class_pen = 0.0 if _topic_allows_doc_class(query, _ask_doc_class(hit), hit) else -5.0
     return (
         dual * 2.0
         + float(hit.rag_score or 0.0)
@@ -1014,6 +1703,8 @@ def _supplement_score(hit: SearchHit, query: str) -> float:
         + doc_boost
         + (0.5 if hit.relevance_score else 0.0)
         + float(hit.relevance_score or 0.0) * 0.25
+        + fresh * 0.15
+        + class_pen
     )
 
 
@@ -1217,6 +1908,185 @@ def _location_intent_query(query: str) -> bool:
     return "location" in intent_kinds(query or "")
 
 
+def _is_own_resume_hit(hit: SearchHit, query: str) -> bool:
+    """True when this hit is the query subject's own CV (named or identity match)."""
+    if not _looks_like_resume_file(hit):
+        return False
+    return _subject_named_resume(hit, query) or _resume_identity_matches_subject(
+        hit, query
+    )
+
+
+def _keep_freshest_own_resumes(
+    hits: list[SearchHit],
+    query: str,
+    *,
+    keep: int = 1,
+) -> list[SearchHit]:
+    """Drop stale own-resume copies so Downtown–Present cannot drown Wipro current.
+
+    Selection may correctly rank resume-wipro.docx first, but packing a dozen older
+    CVs still feeds the answer model conflicting ``…–Present`` employment lines.
+    """
+    own = [h for h in hits if _is_own_resume_hit(h, query)]
+    if len(own) <= keep:
+        return hits
+    keep_paths = {
+        h.path for h in sorted(own, key=_recency_lower_better)[: max(1, keep)]
+    }
+    own_paths = {h.path for h in own}
+    return [h for h in hits if h.path not in own_paths or h.path in keep_paths]
+
+
+def _supplement_career_resume_hits(
+    hits: list[SearchHit], query: str, *, limit: int = 16
+) -> list[SearchHit]:
+    """Pull own/named resumes into the Ask pool for career asks.
+
+    Generic files like ``resume-wipro.docx`` often lose FTS races against phone
+    bills or a stale named CV, so packing must actively fetch the freshest own
+    resume even when an older own resume is already in the hit list.
+    """
+    if not _career_topic_query(query):
+        return hits
+    seen = {h.path for h in hits}
+    extra: list[SearchHit] = []
+    tokens = _match_name_tokens(query)
+    try:
+        from marvinos_common.yaml_doc import looks_like_resume_doc
+
+        fts_q = " ".join(list(tokens[:3]) + ["resume"]).strip() or "resume"
+        for rec, score in repo.search_fts(fts_q, limit=limit):
+            if rec.path in seen:
+                continue
+            hit = _hit_from_record(rec, sources=["fsi"], fts_score=score)
+            if not (
+                _looks_like_resume_file(hit)
+                or looks_like_resume_doc(hit.filename, hit.path)
+            ):
+                continue
+            if _filename_suggests_other_person(hit, query) and not _is_own_resume_hit(
+                hit, query
+            ):
+                continue
+            extra.append(hit)
+            seen.add(hit.path)
+        # Filename sweep catches generic own CVs FTS ranked behind a stale named CV.
+        for rec in repo.search_filename_matches("resume", limit=max(limit, 25)):
+            if rec.path in seen:
+                continue
+            hit = _hit_from_record(rec, sources=["fsi"])
+            if not _is_own_resume_hit(hit, query) and not _subject_named_resume(
+                hit, query
+            ):
+                continue
+            extra.append(hit)
+            seen.add(hit.path)
+            if len(extra) >= limit:
+                break
+    except Exception as exc:
+        log.info(f"career resume supplement skipped err={exc}")
+        return hits
+    if not extra:
+        return hits
+    return list(hits) + extra
+
+
+def _inject_freshest_own_resume(
+    paths: list[str],
+    pool: list[SearchHit],
+    by_path: dict[str, SearchHit],
+    query: str,
+) -> list[str]:
+    """For career asks, guarantee the newest own resume is in the packed set."""
+    if not _career_topic_query(query):
+        return paths
+    # Union packed pool + wider by_path so a stale named CV already in `pool`
+    # cannot hide a newer generic own resume (resume-wipro.docx) sitting in by_path.
+    own_by_path: dict[str, SearchHit] = {}
+    for h in list(pool) + list(by_path.values()):
+        if _is_own_resume_hit(h, query):
+            own_by_path[h.path] = h
+    own = list(own_by_path.values())
+    if not own:
+        return paths
+    best = sorted(own, key=_recency_lower_better)[0]
+    if best.path in paths:
+        # Move freshest resume to the front.
+        return [best.path] + [p for p in paths if p != best.path]
+    return [best.path] + paths
+
+
+def _pack_ask_selected_paths(
+    paths: list[str],
+    by_path: dict[str, SearchHit],
+    query: str,
+    *,
+    limit: int,
+    prefer_doc_classes: list[str] | None = None,
+) -> list[str]:
+    """Cap Ask sources, drop dirty-bag noise for the question, prefer newest."""
+    hits = [by_path[p] for p in paths if p in by_path]
+    if not hits:
+        return paths[:limit]
+    filtered = [
+        h for h in hits if _topic_allows_doc_class(query, _ask_doc_class(h), h)
+    ]
+    # Keep at least something if filters emptied the pool (edge queries).
+    pool = filtered or hits
+    prefer_list = [c.lower() for c in (prefer_doc_classes or []) if c]
+    # Career/employer asks default to resumes even when the planner left prefer empty.
+    if not prefer_list and _career_topic_query(query):
+        prefer_list = ["resume"]
+    prefer = set(prefer_list)
+    if prefer:
+        preferred = [h for h in pool if _ask_doc_class(h) in prefer]
+        # Guided career/identity plans: if preferred classes matched the subject,
+        # drop competing papers/Facebook dumps from the packed context.
+        preferred_hits = [
+            h
+            for h in preferred
+            if _mentions_query_subject(h, query) or _is_own_resume_hit(h, query)
+        ]
+        # When the question names an org/person, also keep high-coverage docs
+        # even if they are outside prefer_doc_classes (Tamman invoices vs resume).
+        # Career asks: do not re-open the door to invoices/bills via entity coverage.
+        entity_hits = [
+            h
+            for h in pool
+            if _query_entity_coverage(h, query) >= 0.5
+            and h.path not in {p.path for p in preferred_hits}
+            and not (
+                _career_topic_query(query)
+                and _ask_doc_class(h) in {"invoice", "tax", "noise"}
+            )
+        ]
+        if preferred_hits and _career_topic_query(query) and (
+            prefer & {"resume", "cover_letter"}
+        ):
+            # Don't dilute career context with READMEs/SOWs that merely name the person.
+            pool = preferred_hits
+        elif preferred_hits or entity_hits:
+            pool = preferred_hits + entity_hits
+    pool.sort(
+        key=lambda h: (
+            _ask_class_priority(h, query),
+            # Higher entity coverage first (john+tamman docs before john-only noise).
+            -_query_entity_coverage(h, query),
+            # Own resumes (named OR identity) share a tier — then newest wins so
+            # Documents/resume-wipro.docx (ended Downtown 12/2025) beats a stale
+            # John.C.Vincent.resume that still says Present.
+            0 if _is_own_resume_hit(h, query) else 1,
+            _recency_lower_better(h),
+            # Pairwise bubble ranker writes relevance_score (higher = better).
+            -(h.relevance_score or 0.0),
+        )
+    )
+    pool = _keep_freshest_own_resumes(pool, query, keep=1)
+    paths = _unique_paths(pool, limit=limit)
+    return _inject_freshest_own_resume(paths, pool, by_path, query)[:limit]
+
+
 def _both_mode_selected(
     pool: list[SearchHit],
     query: str,
@@ -1224,6 +2094,7 @@ def _both_mode_selected(
     ranker_selected: list[str] | None = None,
     per_channel: int = 2,
     limit: int = 4,
+    prefer_doc_classes: list[str] | None = None,
 ) -> list[str]:
     """
     Gather many subject-matching documents for Ask.
@@ -1232,6 +2103,7 @@ def _both_mode_selected(
     """
     from marvinos_common.yaml_doc import looks_like_resume_doc, looks_like_vendor_doc
 
+    pool = _supplement_career_resume_hits(list(pool), query)
     media_types = _media_content_types_for_query(query)
     if media_types:
         media_pool = [h for h in pool if _hit_matches_content_types(h, media_types)]
@@ -1251,6 +2123,10 @@ def _both_mode_selected(
             resumes = [
                 h for h in ranked_pool if looks_like_resume_doc(h.filename, h.path)
             ]
+            subj_resumes = [h for h in resumes if _subject_named_resume(h, query)]
+            other_resumes = [h for h in resumes if h.path not in {r.path for r in subj_resumes}]
+            # Prefer subject-named resumes; keep other resumes only if none exist.
+            resume_first = subj_resumes or other_resumes
             non_vendor = [
                 h
                 for h in ranked_pool
@@ -1260,11 +2136,28 @@ def _both_mode_selected(
             vendors = [
                 h for h in ranked_pool if looks_like_vendor_doc(h.filename, h.path)
             ]
-            if resumes or non_vendor:
-                ranked_pool = resumes + non_vendor + vendors
+            if resume_first or non_vendor:
+                ranked_pool = resume_first + non_vendor + vendors
+                if subj_resumes:
+                    # Drop third-party resumes from the location pool entirely.
+                    ranked_pool = [
+                        h
+                        for h in ranked_pool
+                        if not _foreign_resume_for_subject(
+                            h, query, have_subject_resume=True
+                        )
+                    ]
 
     # Person/topic: strong = fact-card subjects/keywords (≥90% fuzzy).
     # Media: strong = filename token coverage.
+    # When subject-named resumes exist, drop third-party resumes that only mention
+    # the subject (internship/employer lines) so their education is not attributed
+    # to the query subject.
+    have_subj_resume = (
+        len(subject) >= 2
+        and not media_types
+        and any(_subject_named_resume(h, query) for h in ranked_pool)
+    )
     if media_types:
         strong = [h for h in ranked_pool if _is_strong_filename_hit(h, query)]
     elif len(subject) >= 2:
@@ -1274,6 +2167,10 @@ def _both_mode_selected(
             if _fact_card_subject_hit(h, query)
             and not _looks_like_code_file(h)
             and (h.content_type or "").lower() not in {"audio", "video", "image"}
+            and not _foreign_resume_for_subject(
+                h, query, have_subject_resume=have_subj_resume
+            )
+            and _topic_allows_doc_class(query, _ask_doc_class(h), h)
         ]
     else:
         strong = [h for h in ranked_pool if _is_strong_filename_hit(h, query)]
@@ -1288,6 +2185,12 @@ def _both_mode_selected(
                 continue
             if not _mentions_query_subject(h, query):
                 continue
+            if _foreign_resume_for_subject(
+                h, query, have_subject_resume=have_subj_resume
+            ):
+                continue
+            if not _topic_allows_doc_class(query, _ask_doc_class(h), h):
+                continue
             if _looks_like_code_file(h) and any(not _looks_like_code_file(s) for s in strong):
                 continue
             if _looks_like_tabular_file(h) and len(subject) >= 2:
@@ -1299,7 +2202,13 @@ def _both_mode_selected(
                 ct = (h.content_type or "").lower()
                 if _fact_card_subject_hit(h, query):
                     pass
-                elif _looks_like_resume_file(h) and _name_tokens_in_text(subject, body):
+                elif _subject_named_resume(h, query) and _name_tokens_in_text(subject, body):
+                    pass
+                elif (
+                    _looks_like_resume_file(h)
+                    and not have_subj_resume
+                    and _name_tokens_in_text(subject, body)
+                ):
                     pass
                 elif ct in {"document", "text"} and _name_tokens_in_text(subject, body):
                     pass
@@ -1322,12 +2231,18 @@ def _both_mode_selected(
             if _mentions_query_subject(h, query)
             and not (_looks_like_code_file(h) and len(subject) >= 2)
             and (h.content_type or "").lower() not in {"audio", "video", "image"}
+            and not _foreign_resume_for_subject(
+                h, query, have_subject_resume=have_subj_resume
+            )
+            and _topic_allows_doc_class(query, _ask_doc_class(h), h)
         ]
         if body_hits:
             body_hits.sort(
                 key=lambda h: (
+                    0 if _subject_named_resume(h, query) else 1,
                     0 if _looks_like_resume_file(h) else 1,
                     0 if (h.content_type or "") in {"document", "text"} else 1,
+                    _recency_lower_better(h),
                     -_supplement_score(h, query),
                 )
             )
@@ -1335,12 +2250,24 @@ def _both_mode_selected(
         for h in _top_fsi_hits(ranked_pool, query, max(per_channel * 3, 8)):
             if h.path in {c.path for c in chosen}:
                 continue
+            if _foreign_resume_for_subject(
+                h, query, have_subject_resume=have_subj_resume
+            ):
+                continue
+            if not _topic_allows_doc_class(query, _ask_doc_class(h), h):
+                continue
             if _mentions_query_subject(h, query) or _filename_query_boost(query, h.filename or "") > 0:
                 if _looks_like_code_file(h) and len(subject) >= 2:
                     continue
                 chosen.append(h)
         for h in _top_rag_hits(ranked_pool, max(per_channel * 2, 6)):
             if h.path in {c.path for c in chosen}:
+                continue
+            if _foreign_resume_for_subject(
+                h, query, have_subject_resume=have_subj_resume
+            ):
+                continue
+            if not _topic_allows_doc_class(query, _ask_doc_class(h), h):
                 continue
             if _mentions_query_subject(h, query):
                 if _looks_like_code_file(h) and len(subject) >= 2:
@@ -1354,16 +2281,28 @@ def _both_mode_selected(
             continue
         if path in paths:
             continue
+        if _foreign_resume_for_subject(
+            hit, query, have_subject_resume=have_subj_resume
+        ):
+            continue
+        if not _topic_allows_doc_class(query, _ask_doc_class(hit), hit):
+            continue
         if _is_strong_filename_hit(hit, query) or _mentions_query_subject(hit, query):
             paths.append(path)
-    return paths[:limit]
+    return _pack_ask_selected_paths(
+        paths,
+        by_path,
+        query,
+        limit=limit,
+        prefer_doc_classes=prefer_doc_classes,
+    )
 
 
 def _qdrant_search(query: str, limit: int) -> list[SearchHit]:
     if not settings.rag_enabled:
         return []
     try:
-        vector = ollama.embed(settings.embedding_model, query)
+        vector = ollama_rag.embed(settings.embedding_model, query, role="rag")
     except Exception as exc:
         log.info(f"embedding failed err={exc}")
         return []
@@ -1666,12 +2605,26 @@ _STATUS_CACHE: dict[str, Any] = {"at": 0.0, "payload": None, "refreshing": False
 _STATUS_CACHE_TTL_SEC = 10.0
 
 
+def _invalidate_status_cache() -> None:
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE["at"] = 0.0
+        _STATUS_CACHE["payload"] = None
+        _STATUS_CACHE["refreshing"] = False
+
+
 def _compute_status_payload() -> dict[str, Any]:
     stats = repo.stats(vision_pipeline=bool(settings.vision_enabled))
     stats["rag_enabled"] = settings.rag_enabled
     stats["vision_enabled"] = settings.vision_enabled
     stats["scan_roots"] = [str(p) for p in settings.resolved_scan_roots()]
     stats["qdrant"] = _qdrant_status()
+    try:
+        fq = _failed_queue_with_acks(include_acked=False, limit=2000)
+        stats["failed_queue_unacked"] = int((fq.get("counts") or {}).get("active") or 0)
+        stats["failed_queue_acked"] = int((fq.get("counts") or {}).get("acked") or 0)
+    except Exception:
+        stats["failed_queue_unacked"] = int(stats.get("errors") or 0)
+        stats["failed_queue_acked"] = 0
     return stats
 
 
@@ -1982,6 +2935,260 @@ def system_logs(
     }
 
 
+_LOG_LEVEL_JSON_RE = re.compile(
+    r'"level"\s*:\s*"(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)"',
+    re.IGNORECASE,
+)
+_LOG_LEVEL_PLAIN_RE = re.compile(
+    r"(?:^|[\s\|])(CRITICAL|ERROR|WARNING|WARN)(?:[\s\|:]|$)",
+    re.IGNORECASE,
+)
+
+
+def _classify_log_line(line: str) -> str | None:
+    """Return 'error', 'warning', or None for a single log line."""
+    text = (line or "").strip()
+    if not text:
+        return None
+    m = _LOG_LEVEL_JSON_RE.search(text)
+    if m:
+        level = m.group(1).upper()
+        if level in {"ERROR", "CRITICAL"}:
+            return "error"
+        if level in {"WARNING", "WARN"}:
+            return "warning"
+        return None
+    m = _LOG_LEVEL_PLAIN_RE.search(text)
+    if not m:
+        return None
+    level = m.group(1).upper()
+    if level in {"ERROR", "CRITICAL"}:
+        return "error"
+    return "warning"
+
+
+def _tail_log_text(path: Path, *, lines: int = 400) -> str:
+    max_bytes = max(65536, int(lines) * 1024)
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            data = fh.read()
+        text = data.decode("utf-8", errors="replace")
+        return "\n".join(text.splitlines()[-int(lines) :])
+    except OSError:
+        return ""
+
+
+def _ops_log_ack_path() -> Path:
+    return Path(settings.config_dir) / "ops_log_health_ack.json"
+
+
+def _load_ops_log_ack() -> dict[str, Any]:
+    path = _ops_log_ack_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_ops_log_ack(payload: dict[str, Any]) -> None:
+    path = _ops_log_ack_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _ops_log_baselines(ack: dict[str, Any]) -> dict[str, int]:
+    raw = ack.get("baselines") if isinstance(ack, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for name, meta in raw.items():
+        key = str(name or "").strip()
+        if not key:
+            continue
+        if isinstance(meta, dict):
+            try:
+                out[key] = max(0, int(meta.get("size") or 0))
+            except (TypeError, ValueError):
+                continue
+        else:
+            try:
+                out[key] = max(0, int(meta))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _read_log_since(
+    path: Path,
+    *,
+    since_size: int = 0,
+    lines: int = 400,
+) -> str:
+    """Read log text newer than ``since_size`` (byte offset), capped to a tail window."""
+    max_bytes = max(65536, int(lines) * 1024)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return ""
+    # Rotated / truncated: treat the whole current file as new.
+    start = 0 if size < since_size else max(0, int(since_size))
+    if size <= start:
+        return ""
+    unread = size - start
+    if unread > max_bytes:
+        start = size - max_bytes
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return ""
+    text = data.decode("utf-8", errors="replace")
+    return "\n".join(text.splitlines()[-int(lines) :])
+
+
+def _scan_ops_log_health(
+    *,
+    lines_per_log: int = 400,
+    max_samples: int = 60,
+) -> dict[str, Any]:
+    """Scan service logs for WARNING/ERROR, honoring the clear/ack byte baselines."""
+    logs_dir = Path(settings.logs_dir)
+    files = sorted(p for p in logs_dir.glob("*.log") if p.is_file())[:32]
+    ack = _load_ops_log_ack()
+    baselines = _ops_log_baselines(ack)
+    cleared_at = str(ack.get("cleared_at") or "").strip() or None
+    by_file: list[dict[str, Any]] = []
+    samples: list[dict[str, str]] = []
+    error_count = 0
+    warning_count = 0
+    for path in files:
+        since = baselines.get(path.name, 0)
+        body = _read_log_since(path, since_size=since, lines=lines_per_log)
+        file_errors = 0
+        file_warnings = 0
+        for raw in body.splitlines():
+            kind = _classify_log_line(raw)
+            if kind == "error":
+                file_errors += 1
+                error_count += 1
+            elif kind == "warning":
+                file_warnings += 1
+                warning_count += 1
+            else:
+                continue
+            if len(samples) < max_samples:
+                samples.append(
+                    {
+                        "level": kind,
+                        "log": path.name,
+                        "line": raw.strip()[:500],
+                    }
+                )
+        if file_errors or file_warnings:
+            by_file.append(
+                {
+                    "name": path.name,
+                    "errors": file_errors,
+                    "warnings": file_warnings,
+                }
+            )
+    if error_count:
+        assessment = "error"
+    elif warning_count:
+        assessment = "warning"
+    else:
+        assessment = "ok"
+    if error_count or warning_count:
+        summary = (
+            f"{error_count} new error(s), {warning_count} new warning(s) "
+            f"across {len(by_file)} log file(s)"
+        )
+        if cleared_at:
+            summary += f" since clear at {cleared_at}"
+    elif cleared_at:
+        summary = (
+            f"No new warnings or errors since clear at {cleared_at} "
+            f"({len(files)} log file(s) scanned)"
+        )
+    else:
+        summary = (
+            f"No warnings or errors in the last {lines_per_log} lines "
+            f"of {len(files)} log file(s)"
+        )
+    return {
+        "assessment": assessment,
+        "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "logs_dir": str(logs_dir),
+        "files_scanned": len(files),
+        "lines_per_log": lines_per_log,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "by_file": by_file,
+        "samples": samples,
+        "summary": summary,
+        "cleared_at": cleared_at,
+    }
+
+
+def _snapshot_ops_log_baselines() -> dict[str, dict[str, int]]:
+    logs_dir = Path(settings.logs_dir)
+    baselines: dict[str, dict[str, int]] = {}
+    for path in sorted(p for p in logs_dir.glob("*.log") if p.is_file())[:32]:
+        try:
+            size = int(path.stat().st_size)
+        except OSError:
+            continue
+        baselines[path.name] = {"size": size}
+    return baselines
+
+
+@app.get("/system/ops-log-health")
+def ops_log_health(
+    lines_per_log: int = Query(400, ge=50, le=2000),
+    max_samples: int = Query(60, ge=5, le=200),
+) -> dict[str, Any]:
+    """Scan service log tails for WARNING/ERROR and return a traffic-light summary."""
+    return _scan_ops_log_health(
+        lines_per_log=lines_per_log,
+        max_samples=max_samples,
+    )
+
+
+@app.post("/system/ops-log-health/clear")
+def ops_log_health_clear() -> dict[str, Any]:
+    """Acknowledge current log tails so only newer WARNING/ERROR lines re-arm the button."""
+    cleared_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    payload = {
+        "cleared_at": cleared_at,
+        "baselines": _snapshot_ops_log_baselines(),
+        "updated_at": cleared_at,
+    }
+    try:
+        _save_ops_log_ack(payload)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    health = _scan_ops_log_health()
+    health["cleared"] = True
+    health["cleared_at"] = cleared_at
+    health["summary"] = (
+        f"Cleared ops log health at {cleared_at}. "
+        "Only new warnings/errors after this point will re-arm the button."
+    )
+    health["assessment"] = "ok"
+    health["error_count"] = 0
+    health["warning_count"] = 0
+    health["by_file"] = []
+    health["samples"] = []
+    return health
+
+
 # Attributes whose raw count means the disk is in trouble. Seagate packs some of
 # these (command timeout is "8 8 8"); the leading integer is the count that matters.
 _SMART_PROBLEM_ATTRS = {
@@ -2001,6 +3208,69 @@ _SKIP_DISK_PREFIXES = ("loop", "ram", "zram", "dm-", "sr", "fd")
 # would pile blocked threads onto the file API.
 _stuck_smart_devices: set[str] = set()
 _drive_health_lock = threading.Lock()
+_drive_health_cache: dict[str, Any] | None = None
+_drive_health_cache_at = 0.0
+_DRIVE_HEALTH_CACHE_TTL_SEC = 90.0
+
+
+def _drive_silence_path() -> Path:
+    return Path(settings.config_dir) / "drive_health_silences.json"
+
+
+def _load_drive_silences() -> list[dict[str, Any]]:
+    path = _drive_silence_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return []
+    items = raw.get("silences") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict) and item.get("problem_id"):
+            out.append(item)
+    return out
+
+
+def _save_drive_silences(items: list[dict[str, Any]]) -> None:
+    path = _drive_silence_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    payload = {"silences": items, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _drive_match_key(serial: str | None, name: str | None, model: str | None) -> str:
+    serial_s = str(serial or "").strip()
+    if serial_s:
+        return f"serial:{serial_s}"
+    return f"name:{(name or '').strip()}|model:{(model or '').strip()}"
+
+
+def _find_silence(
+    silences: list[dict[str, Any]],
+    *,
+    serial: str | None,
+    name: str | None,
+    model: str | None,
+    problem_id: str,
+) -> dict[str, Any] | None:
+    want = _drive_match_key(serial, name, model)
+    for item in silences:
+        if str(item.get("problem_id") or "") != problem_id:
+            continue
+        have = _drive_match_key(item.get("serial"), item.get("name"), item.get("model"))
+        if have == want:
+            return item
+    return None
+
+
+def _invalidate_drive_health_cache() -> None:
+    global _drive_health_cache, _drive_health_cache_at
+    _drive_health_cache = None
+    _drive_health_cache_at = 0.0
 
 
 def _raw_count(row: dict) -> int | None:
@@ -2089,7 +3359,15 @@ def summarize_smart(data: dict | None, err: str | None) -> dict[str, Any]:
         return {
             "assessment": "unavailable",
             "summary": message,
-            "problems": [{"severity": "failing", "text": message}],
+            "problems": [
+                {
+                    "severity": "failing",
+                    "text": message,
+                    "problem_id": "smart:unavailable",
+                    "count": None,
+                    "silenceable": False,
+                }
+            ],
             "attributes": [],
             "error_count": None,
             "recent_errors": [],
@@ -2124,15 +3402,29 @@ def summarize_smart(data: dict | None, err: str | None) -> dict[str, Any]:
         label, severity = kind
         failed = row["when_failed"].strip()
         count = row["count"] or 0
+        problem_id = f"attr:{row['id']}"
         if failed:
             problems.append(
                 {
                     "severity": "failing",
                     "text": f"{label}: {row['raw']} ({failed})",
+                    "problem_id": problem_id,
+                    "attr_id": row["id"],
+                    "count": count,
+                    "silenceable": False,
                 }
             )
         elif count > 0:
-            problems.append({"severity": severity, "text": f"{label}: {row['raw']}"})
+            problems.append(
+                {
+                    "severity": severity,
+                    "text": f"{label}: {row['raw']}",
+                    "problem_id": problem_id,
+                    "attr_id": row["id"],
+                    "count": count,
+                    "silenceable": severity == "warning",
+                }
+            )
 
     nvme = data.get("nvme_smart_health_information_log") or {}
     if nvme:
@@ -2144,13 +3436,33 @@ def summarize_smart(data: dict | None, err: str | None) -> dict[str, Any]:
         used = nvme.get("percentage_used")
         if warning:
             problems.append(
-                {"severity": "failing", "text": f"NVMe critical warning 0x{warning:02x}"}
+                {
+                    "severity": "failing",
+                    "text": f"NVMe critical warning 0x{warning:02x}",
+                    "problem_id": "nvme:critical_warning",
+                    "count": warning,
+                    "silenceable": False,
+                }
             )
         if media:
-            problems.append({"severity": "failing", "text": f"NVMe media errors: {media}"})
+            problems.append(
+                {
+                    "severity": "failing",
+                    "text": f"NVMe media errors: {media}",
+                    "problem_id": "nvme:media_errors",
+                    "count": media,
+                    "silenceable": False,
+                }
+            )
         if err_entries:
             problems.append(
-                {"severity": "warning", "text": f"NVMe error log entries: {err_entries}"}
+                {
+                    "severity": "warning",
+                    "text": f"NVMe error log entries: {err_entries}",
+                    "problem_id": "nvme:num_err_log_entries",
+                    "count": err_entries,
+                    "silenceable": True,
+                }
             )
         if (
             isinstance(spare, int)
@@ -2161,11 +3473,20 @@ def summarize_smart(data: dict | None, err: str | None) -> dict[str, Any]:
                 {
                     "severity": "failing",
                     "text": f"NVMe spare {spare}% at or below threshold {spare_limit}%",
+                    "problem_id": "nvme:available_spare",
+                    "count": spare,
+                    "silenceable": False,
                 }
             )
         if isinstance(used, int) and used >= 90:
             problems.append(
-                {"severity": "warning", "text": f"NVMe life used: {used}%"}
+                {
+                    "severity": "warning",
+                    "text": f"NVMe life used: {used}%",
+                    "problem_id": "nvme:percentage_used",
+                    "count": used,
+                    "silenceable": True,
+                }
             )
         for label, key in (
             ("media errors", "media_errors"),
@@ -2185,11 +3506,25 @@ def summarize_smart(data: dict | None, err: str | None) -> dict[str, Any]:
     error_count, recent_errors = _recent_ata_errors(data)
     if error_count:
         problems.append(
-            {"severity": "warning", "text": f"SMART error log: {error_count} entr{'y' if error_count == 1 else 'ies'}"}
+            {
+                "severity": "warning",
+                "text": f"SMART error log: {error_count} entr{'y' if error_count == 1 else 'ies'}",
+                "problem_id": "ata:error_log",
+                "count": int(error_count),
+                "silenceable": True,
+            }
         )
     self_test = _last_self_test(data)
     if self_test and "without error" not in self_test.lower() and "passed" not in self_test.lower():
-        problems.append({"severity": "warning", "text": f"last self-test: {self_test}"})
+        problems.append(
+            {
+                "severity": "warning",
+                "text": f"last self-test: {self_test}",
+                "problem_id": "ata:self_test",
+                "count": None,
+                "silenceable": False,
+            }
+        )
 
     temp = (data.get("temperature") or {}).get("current")
     if temp is None and nvme.get("temperature") is not None:
@@ -2232,6 +3567,87 @@ def summarize_smart(data: dict | None, err: str | None) -> dict[str, Any]:
         "model": data.get("model_name") or data.get("model_family"),
         "serial": data.get("serial_number"),
     }
+
+
+def _apply_drive_silences(
+    drive: dict[str, Any],
+    silences: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Mark silenced / re-triggered warnings and recompute assessment for the UI."""
+    original = str(drive.get("assessment") or "unavailable")
+    serial = drive.get("serial")
+    name = drive.get("name")
+    model = drive.get("model")
+    active: list[dict[str, Any]] = []
+    for problem in drive.get("problems") or []:
+        if not isinstance(problem, dict):
+            continue
+        item = dict(problem)
+        problem_id = str(item.get("problem_id") or "")
+        count = item.get("count")
+        try:
+            count_i = int(count) if count is not None else None
+        except (TypeError, ValueError):
+            count_i = None
+        silence = (
+            _find_silence(
+                silences, serial=serial, name=name, model=model, problem_id=problem_id
+            )
+            if problem_id
+            else None
+        )
+        item["silenced"] = False
+        item["retriggered"] = False
+        if (
+            silence
+            and item.get("silenceable")
+            and item.get("severity") == "warning"
+            and count_i is not None
+        ):
+            try:
+                silenced_at = int(silence.get("silenced_count"))
+            except (TypeError, ValueError):
+                silenced_at = None
+            if silenced_at is not None and count_i <= silenced_at:
+                item["silenced"] = True
+                item["silenced_count"] = silenced_at
+                item["text"] = f"{item.get('text')} (silenced at count {silenced_at})"
+            elif silenced_at is not None and count_i > silenced_at:
+                item["retriggered"] = True
+                item["silenced_count"] = silenced_at
+                item["text"] = (
+                    f"{item.get('text')} — warning re-triggered: count rose "
+                    f"from silenced baseline {silenced_at} to {count_i}"
+                )
+        active.append(item)
+
+    drive["problems"] = active
+    visible = [p for p in active if not p.get("silenced")]
+    if original == "unavailable":
+        assessment = "unavailable"
+    elif any(p.get("severity") == "failing" for p in visible):
+        assessment = "failing"
+    elif any(p.get("severity") == "warning" for p in visible):
+        assessment = "warning"
+    else:
+        assessment = "passed"
+
+    bits = [assessment.upper()]
+    if drive.get("temperature_c") is not None:
+        bits.append(f"{drive['temperature_c']}°C")
+    if drive.get("power_on_hours") is not None:
+        bits.append(f"{int(drive['power_on_hours']):,} h")
+    if visible:
+        bits.append(str(visible[0].get("text") or ""))
+    elif any(p.get("silenced") for p in active):
+        bits.append("silenced warning(s)")
+    drive["assessment"] = assessment
+    drive["summary"] = " · ".join(bits)
+    drive["active_warning_count"] = sum(
+        1 for p in visible if p.get("severity") == "warning"
+    )
+    drive["silenced_warning_count"] = sum(1 for p in active if p.get("silenced"))
+    return drive
 
 
 def _smartctl_json(device: str, extra: list[str], seconds: float = 8.0) -> tuple[dict | None, str | None]:
@@ -2285,8 +3701,17 @@ def _needs_sat_retry(data: dict | None, transport: str) -> bool:
     return (transport or "").lower() == "usb"
 
 
-def collect_drive_health() -> dict[str, Any]:
+def collect_drive_health(*, force: bool = False) -> dict[str, Any]:
     """SMART health for every real disk. One stuck drive cannot stall the others."""
+    global _drive_health_cache, _drive_health_cache_at
+    now = time.time()
+    if (
+        not force
+        and _drive_health_cache is not None
+        and (now - _drive_health_cache_at) < _DRIVE_HEALTH_CACHE_TTL_SEC
+    ):
+        return _drive_health_cache
+
     generated = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         listed = subprocess.run(
@@ -2309,6 +3734,7 @@ def collect_drive_health() -> dict[str, Any]:
         }
 
     smartctl_ok = True
+    silences = _load_drive_silences()
     drives: list[dict[str, Any]] = []
     for dev in devices:
         name = str(dev.get("name") or "")
@@ -2339,38 +3765,199 @@ def collect_drive_health() -> dict[str, Any]:
             smartctl_ok = False
             err = "smartctl is not installed (package smartmontools)"
         summary = summarize_smart(data, err)
-        drives.append(
-            {
-                "name": name,
-                "path": path,
-                "model": summary.get("model") or dev.get("model") or "",
-                "serial": summary.get("serial") or dev.get("serial") or "",
-                "size_bytes": size,
-                "transport": transport,
-                "rotational": bool(dev.get("rota")),
-                "assessment": summary["assessment"],
-                "summary": summary["summary"],
-                "problems": summary["problems"],
-                "attributes": summary["attributes"],
-                "error_count": summary["error_count"],
-                "recent_errors": summary["recent_errors"],
-                "self_test": summary["self_test"],
-                "temperature_c": summary["temperature_c"],
-                "power_on_hours": summary["power_on_hours"],
-            }
-        )
-    return {
+        drive = {
+            "name": name,
+            "path": path,
+            "model": summary.get("model") or dev.get("model") or "",
+            "serial": summary.get("serial") or dev.get("serial") or "",
+            "size_bytes": size,
+            "transport": transport,
+            "rotational": bool(dev.get("rota")),
+            "assessment": summary["assessment"],
+            "summary": summary["summary"],
+            "problems": summary["problems"],
+            "attributes": summary["attributes"],
+            "error_count": summary["error_count"],
+            "recent_errors": summary["recent_errors"],
+            "self_test": summary["self_test"],
+            "temperature_c": summary["temperature_c"],
+            "power_on_hours": summary["power_on_hours"],
+        }
+        drives.append(_apply_drive_silences(drive, silences))
+
+    rank = {"passed": 0, "warning": 1, "unavailable": 2, "failing": 3}
+    worst = "passed"
+    for drive in drives:
+        a = str(drive.get("assessment") or "unavailable")
+        if rank.get(a, 0) > rank.get(worst, 0):
+            worst = a
+    if not drives:
+        worst = "unavailable"
+
+    result = {
         "generated_at": generated,
         "smartctl": smartctl_ok,
+        "worst_assessment": worst,
         "drives": drives,
     }
+    _drive_health_cache = result
+    _drive_health_cache_at = now
+    return result
+
+
+class DriveHealthSilenceRequest(BaseModel):
+    serial: str | None = None
+    name: str | None = None
+    model: str | None = None
+    problem_id: str = Field(..., min_length=1, max_length=128)
+    count: int = Field(..., ge=0)
+    unmute: bool = False
 
 
 @app.get("/system/drive-health")
-def drive_health() -> dict[str, Any]:
+def drive_health(refresh: bool = Query(False)) -> dict[str, Any]:
     """SMART assessment for every disk on this machine."""
     with _drive_health_lock:
-        return collect_drive_health()
+        return collect_drive_health(force=bool(refresh))
+
+
+@app.post("/system/drive-health/silence")
+def drive_health_silence(req: DriveHealthSilenceRequest) -> dict[str, Any]:
+    """Silence a non-critical warning at the current count (re-arms if it rises)."""
+    problem_id = str(req.problem_id or "").strip()
+    if not problem_id:
+        raise HTTPException(status_code=400, detail="problem_id required")
+    if not (req.serial or req.name):
+        raise HTTPException(status_code=400, detail="serial or name required")
+
+    with _drive_health_lock:
+        items = _load_drive_silences()
+        existing = _find_silence(
+            items,
+            serial=req.serial,
+            name=req.name,
+            model=req.model,
+            problem_id=problem_id,
+        )
+        if req.unmute:
+            if existing:
+                items = [i for i in items if i is not existing]
+                _save_drive_silences(items)
+            _invalidate_drive_health_cache()
+            return {"ok": True, "unmuted": True, "silences": items}
+
+        # Only allow silencing problems currently reported as silenceable warnings.
+        snapshot = collect_drive_health(force=True)
+        match_drive = None
+        match_problem = None
+        want = _drive_match_key(req.serial, req.name, req.model)
+        for drive in snapshot.get("drives") or []:
+            if _drive_match_key(drive.get("serial"), drive.get("name"), drive.get("model")) != want:
+                continue
+            match_drive = drive
+            for problem in drive.get("problems") or []:
+                if str(problem.get("problem_id") or "") != problem_id:
+                    continue
+                match_problem = problem
+                break
+            break
+        if not match_drive or not match_problem:
+            raise HTTPException(status_code=404, detail="Drive warning not found")
+        if not match_problem.get("silenceable") or match_problem.get("severity") != "warning":
+            raise HTTPException(
+                status_code=400,
+                detail="Only non-critical (warning) counters can be silenced",
+            )
+        try:
+            current = int(match_problem.get("count"))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Warning has no countable baseline")
+        baseline = max(int(req.count), current)
+        entry = {
+            "serial": match_drive.get("serial") or req.serial or "",
+            "name": match_drive.get("name") or req.name or "",
+            "model": match_drive.get("model") or req.model or "",
+            "problem_id": problem_id,
+            "silenced_count": baseline,
+            "label": str(match_problem.get("text") or problem_id),
+            "silenced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        items = [
+            i
+            for i in items
+            if not (
+                str(i.get("problem_id") or "") == problem_id
+                and _drive_match_key(i.get("serial"), i.get("name"), i.get("model")) == want
+            )
+        ]
+        items.append(entry)
+        _save_drive_silences(items)
+        _invalidate_drive_health_cache()
+        refreshed = collect_drive_health(force=True)
+        return {"ok": True, "silence": entry, "drive_health": refreshed}
+
+
+@app.post("/system/drive-health/silence-all")
+def drive_health_silence_all() -> dict[str, Any]:
+    """Silence every currently silenceable warning so the button goes green until counts rise."""
+    with _drive_health_lock:
+        snapshot = collect_drive_health(force=True)
+        items = _load_drive_silences()
+        added = 0
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for drive in snapshot.get("drives") or []:
+            for problem in drive.get("problems") or []:
+                if not problem.get("silenceable") or problem.get("severity") != "warning":
+                    continue
+                if problem.get("silenced"):
+                    continue
+                problem_id = str(problem.get("problem_id") or "").strip()
+                if not problem_id:
+                    continue
+                try:
+                    current = int(problem.get("count"))
+                except (TypeError, ValueError):
+                    continue
+                want = _drive_match_key(
+                    drive.get("serial"), drive.get("name"), drive.get("model")
+                )
+                items = [
+                    i
+                    for i in items
+                    if not (
+                        str(i.get("problem_id") or "") == problem_id
+                        and _drive_match_key(
+                            i.get("serial"), i.get("name"), i.get("model")
+                        )
+                        == want
+                    )
+                ]
+                items.append(
+                    {
+                        "serial": drive.get("serial") or "",
+                        "name": drive.get("name") or "",
+                        "model": drive.get("model") or "",
+                        "problem_id": problem_id,
+                        "silenced_count": current,
+                        "label": str(problem.get("text") or problem_id),
+                        "silenced_at": now,
+                    }
+                )
+                added += 1
+        _save_drive_silences(items)
+        _invalidate_drive_health_cache()
+        refreshed = collect_drive_health(force=True)
+        return {
+            "ok": True,
+            "silenced_count": added,
+            "drive_health": refreshed,
+            "summary": (
+                f"Cleared {added} drive warning(s). "
+                "The button stays green until a silenced counter rises or a new warning appears."
+                if added
+                else "No silenceable drive warnings to clear."
+            ),
+        }
 
 
 @app.get("/system/worker-activity")
@@ -2710,6 +4297,7 @@ def _run_search(
     rank_query: str | None = None,
     semantic_q: str | None = None,
     scope: Literal["local", "fleet"] = "local",
+    prefer_doc_classes: list[str] | None = None,
 ) -> SearchResponse:
     fsi_hits: list[SearchHit] = []
     rag_hits: list[SearchHit] = []
@@ -2807,7 +4395,8 @@ def _run_search(
 
     candidates = list(merged.values())
     candidates = _filter_hits_by_media_types(candidates, media_types)
-    # Prefer filename matches before ranker / default FTS order
+    # Prefer content/fact-card matches before ranker / default FTS order.
+    # (No resume filename injection — content beats basename.)
     if mode == "both":
         _sort_both_hits(candidates, ranking_query)
     elif mode == "rag":
@@ -2818,14 +4407,17 @@ def _run_search(
         candidates = _demote_media_for_person_query(candidates, ranking_query)
     selected_paths: list[str] = []
     context: str | None = None
-    merged_pool = list(candidates) if media_types else list(merged.values())
-    if media_types:
-        merged_pool = _filter_hits_by_media_types(merged_pool, media_types)
 
-    should_rank = rank and candidates and (force_rank or mode == "both")
-    # Ranker only inspects a small head; never POST tens of thousands of candidates.
+    # Ask (force_rank): skip the LLM pairwise bubble ranker. It was O(n²) slow and
+    # promoted Facebook/HTML noise over entity-matching invoices/resumes. Use a
+    # simple entity-coverage + FTS/RAG heuristic, then pack with _both_mode_selected.
+    if force_rank and mode in ("both", "filesystem", "rag"):
+        candidates.sort(key=lambda h: _ask_simple_rank_key(h, ranking_query))
+        should_rank = False
+    else:
+        should_rank = rank and candidates and (force_rank or mode == "both")
     ranker_budget = 80
-    if should_rank and len(candidates) > 2000 and not force_rank:
+    if should_rank and len(candidates) > 2000:
         log.info(
             "skipping ranker for large result set count=%s limit=%s",
             len(candidates),
@@ -2835,11 +4427,12 @@ def _run_search(
     if should_rank:
         try:
             rank_slice = candidates[:ranker_budget]
-            with httpx.Client(timeout=240.0) as client:
+            with httpx.Client(timeout=600.0) as client:
                 payload = {
                     "user_query": ranking_query,
                     "candidates": [c.model_dump() for c in rank_slice],
                     "limit": min(limit, ranker_budget),
+                    "strategy": "batch",
                 }
                 resp = client.post(f"{settings.ranker_url.rstrip('/')}/rank", json=payload)
                 resp.raise_for_status()
@@ -2902,14 +4495,19 @@ def _run_search(
         _sort_filesystem_hits(candidates, ranking_query)
     elif mode == "rag":
         _sort_rag_hits(candidates, ranking_query, media_types)
-    elif mode == "both":
+    elif mode == "both" and not force_rank:
         _sort_both_hits(candidates, ranking_query)
 
+    # Pool for Ask selection follows the heuristic / ranked candidate order.
+    merged_pool = list(candidates)
+    if media_types:
+        merged_pool = _filter_hits_by_media_types(merged_pool, media_types)
+
     if mode == "both":
-        # Ask (force_rank) gathers many subject-matching docs; line-only context
-        # keeps the prompt small even with 20+ sources.
+        # Ask: expansive retrieval for ranking, then a tight packed evidence set.
+        # Search limit stays large (64+); packing must not pass all of that to the LLM.
         select_limit = (
-            max(limit, 24)
+            min(max(limit, 8), 12)
             if force_rank
             else (4 if build_context else min(max(limit, 4), 6))
         )
@@ -2919,6 +4517,7 @@ def _run_search(
             ranker_selected=selected_paths,
             per_channel=2,
             limit=select_limit,
+            prefer_doc_classes=prefer_doc_classes,
         )
         # Ensure selected docs stay visible in results even if ranker truncated them.
         by_path = {c.path: c for c in candidates}
@@ -2926,16 +4525,12 @@ def _run_search(
             if path not in by_path and path in merged:
                 candidates.append(merged[path])
                 by_path[path] = merged[path]
-        # Selected / strong filename matches first, then remaining ranked order.
+        # Selected first, then simple entity/FTS order (no LLM relevance scores).
         selected_set = set(selected_paths)
         candidates.sort(
             key=lambda h: (
                 0 if h.path in selected_set else 1,
-                0 if _is_strong_filename_hit(h, ranking_query) else 1,
-                -_filename_query_boost(ranking_query, h.filename or ""),
-                -(h.relevance_score or 0.0),
-                -(h.rag_score or 0.0),
-                h.fts_score if h.fts_score is not None else 999.0,
+                *_ask_simple_rank_key(h, ranking_query),
             )
         )
         for c in candidates:
@@ -3077,6 +4672,16 @@ class AskResponse(BaseModel):
     opened_path: str | None = None
     citations: list[dict[str, str]] = Field(default_factory=list)
     grounded: bool = True
+    # Diagnostics for Chat transcript / RAG debugging
+    retrieval_query: str | None = None
+    question_for_retrieval: str | None = None
+    fts_tokens: list[str] = Field(default_factory=list)
+    subject_tokens: list[str] = Field(default_factory=list)
+    retrieval_plan: dict[str, Any] | None = None
+    prefer_doc_classes: list[str] = Field(default_factory=list)
+    search_again: bool = False
+    scope: str | None = None
+    answer_model: str | None = None
 
 
 AskStepCallback = Callable[[dict[str, Any]], None]
@@ -3120,10 +4725,13 @@ _FILEISH_INTENT_RE = re.compile(
     r"(?:"
     r"\b(?:find|search|locate|look\s+up|look\s+for)\b"
     r"|\b(?:show|open|play|display|launch|view|bring\s+up|pull\s+up)\b"
-    r"|\b(?:resume|cv|document|documents|file|files|folder|folders|pdf|photo|photos|picture|pictures|image|images|video|videos|music|song|songs)\b"
+    r"|\b(?:resume|cv|document|documents|file|files|folder|folders|pdf|"
+    r"photo|photos|picture|pictures|image|images|video|videos|music|song|songs|"
+    r"invoice|invoices|receipt|receipts|statement|statements|timesheet|nda)\b"
     r"|\bin\s+my\s+(?:files|documents|downloads|photos|folders)\b"
     r"|\bfrom\s+my\s+(?:disk|drive|computer|files)\b"
     r"|\bwhat(?:'s|\s+is)\s+in\b"
+    r"|\bare\s+there\s+(?:any\s+)?(?:invoices?|receipts?|statements?|files?|documents?|photos?)\b"
     r")",
     re.IGNORECASE,
 )
@@ -3179,12 +4787,16 @@ def _is_casual_chat_intent(question: str) -> bool:
         return False
     if _is_health_intent(text) or _is_open_intent(text) or _is_fileish_intent(text):
         return False
+    # Proper nouns / org names (Tamman, Vincent) → file search, not chit-chat.
+    if re.search(r"\b[A-Z]{2,}[A-Za-z0-9]*\b|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", text):
+        return False
     if _CASUAL_CHAT_RE.search(text):
         return True
     # Short chit-chat without a content interrogative → converse, don't search files.
     words = text.split()
     if len(words) <= 8 and not re.search(
-        r"\b(?:who|what|where|when|why|how|summar(?:y|ize)|explain|list|about)\b",
+        r"\b(?:who|what|where|when|why|how|summar(?:y|ize)|explain|list|about|"
+        r"are\s+there|do\s+you\s+have|any)\b",
         text,
         re.IGNORECASE,
     ):
@@ -3238,16 +4850,25 @@ def _open_search_query(question: str, assistant_name: str | None = None) -> str:
 
 
 def _hit_recency_key(hit: SearchHit) -> tuple:
-    """Newer documents sort higher (document_date, then modified_time)."""
-    from marvinos_common.yaml_doc import fact_recency_key
+    """Newer documents sort higher.
 
-    return fact_recency_key(hit.document_date, hit.modified_time)
+    Age is the later of filesystem modified time, document_date, and the latest
+    concrete year/date in the file body. ``Present`` in a role range is ignored
+    so an end-dated revision outranks a stale ``…–Present`` copy.
+    """
+    from marvinos_common.yaml_doc import freshness_stamp
+
+    stamp = freshness_stamp(
+        hit.document_date,
+        hit.modified_time,
+        _hit_content_blob(hit),
+    )
+    return (stamp,)
 
 
 def _recency_lower_better(hit: SearchHit) -> float:
     """Ascending sort key: newer docs get smaller (more negative) values."""
-    doc, mod = _hit_recency_key(hit)
-    best = doc or mod or ""
+    best = (_hit_recency_key(hit)[0] or "")
     m = re.match(
         r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})",
         best,
@@ -3458,7 +5079,7 @@ def _try_local_ask_intent(
     search_result = _run_search(
         q=search_q,
         mode=req.mode if req.mode in ("filesystem", "rag", "both") else "both",
-        limit=max(req.limit, 24),
+        limit=max(req.limit, 64),
         rank=True,
         build_context=False,
         force_rank=True,
@@ -3556,10 +5177,9 @@ def _build_ask_context(question: str, search_result: SearchResponse) -> str:
         search_result.selected_paths = [h.path for h in hits]
         for h in hits:
             h.selected = True
-    else:
-        hits = hits[:16]
-    # Newer documents first — updated facts fill the context budget first.
-    hits = _sort_hits_newest_first(hits)
+    # Newer documents first — then cap. Truncating before the sort used to keep
+    # stale named resumes and drop the freshest Documents CV.
+    hits = _sort_hits_newest_first(hits)[:10]
     search_result.selected_paths = [h.path for h in hits]
 
     # Prefer attributed lines (with resume location synthesis) over raw card dumps.
@@ -3575,19 +5195,35 @@ def _build_ask_context(question: str, search_result: SearchResponse) -> str:
             raw_body,
             question,
             subject_tokens=subject,
-            max_lines=40,
-            max_chars=2_500,
+            max_lines=200,
+            max_chars=max(2_500, budget - used),
             filename=hit.filename,
             path=hit.path,
         )
         if not yaml_rows:
-            # Subject was asked but this card has nothing about them — omit.
-            # (Do not dump Helms's whole resume because keywords mention Vincent.)
-            if subject:
+            # Subject was asked but this card has nothing about them — omit
+            # non-media docs (don't dump Helms because keywords mention Vincent).
+            # Media/vision cards still contribute summary/tags as context.
+            # Filename/path entity hits still get a stub (existence asks like
+            # "are there invoices for Tamman?" need the selected filenames).
+            entity_blob = f"{hit.filename or ''} {hit.path or ''}".lower()
+            entity_name_hit = any(
+                len(t) >= 4 and t not in _INTENT_WORDS and t in entity_blob
+                for t in subject
+            )
+            if subject and not _is_media_hit(hit) and not entity_name_hit:
                 continue
-            body = strip_fact_card_chunks(raw_body, max_chars=2_500) if raw_body else ""
+            # Prefer the full card body for diagnosis (chunks still stripped).
+            body = (
+                strip_fact_card_chunks(raw_body, max_chars=max(8_000, budget - used))
+                if raw_body
+                else ""
+            )
             if not body:
-                body = (hit.summary or "(none)")[:800]
+                tags = ""
+                if isinstance(hit.tags, list) and hit.tags:
+                    tags = "tags: " + ", ".join(str(t) for t in hit.tags[:24])
+                body = hit.summary or tags or hit.filename or "(none)"
             line_note = ""
         else:
             body = "\n".join(yaml_rows)
@@ -3634,6 +5270,7 @@ def _build_ask_context(question: str, search_result: SearchResponse) -> str:
 
 def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
     """Yield NDJSON-ready Ask progress events, ending with result or error."""
+    from marvinos_common.ask_retrieval_plan import plan_ask_retrieval
     from marvinos_common.db import _fts_tokens
     from marvinos_common.prompts import PromptLoader
 
@@ -3641,28 +5278,59 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
     assistant_name = (req.assistant_name or "").strip() or None
     name_tokens = _assistant_name_tokens(assistant_name)
     question_for_retrieval = _strip_assistant_name(req.question, assistant_name) or req.question
+    # Spoken spelling like T-A-M-M-A-N → TAMMAN before token/plan extraction.
+    try:
+        from marvinos_common.ask_retrieval_plan import collapse_spelled_letters
+
+        question_for_retrieval = collapse_spelled_letters(question_for_retrieval)
+    except Exception:
+        pass
     fts_tokens = [
         t
         for t in _fts_tokens(question_for_retrieval)
         if t not in _PRONOUN_WORDS and t not in _INTENT_WORDS and t not in name_tokens
+    ]
+    # Person/entity names only — facets like health/professional stay out of the
+    # vector/FTS query so we search "john vincent", not "john vincent health".
+    entity = [
+        t
+        for t in _entity_tokens(question_for_retrieval)
+        if t not in name_tokens
     ]
     subject = [
         t
         for t in _effective_subject_tokens(question_for_retrieval, req.history)
         if t not in name_tokens
     ]
-    # Prefer subject-focused retrieval for person/topic questions so intent words
-    # like "skills" don't drown filename matches in FTS OR scoring.
-    if subject:
-        retrieval_query = " ".join(subject)
+    hist_subj = [
+        t for t in _subjects_from_history(req.history) if t not in name_tokens
+    ]
+    # Prefer a stable multi-token person name for retrieval.
+    if len(entity) >= 2:
+        retrieval_query = " ".join(entity)
+    elif len(hist_subj) >= 2:
+        retrieval_query = " ".join(hist_subj)
+    elif entity and hist_subj:
+        # "John's experience" + prior "John Vincent" → search the full name.
+        merged: list[str] = []
+        for t in list(entity) + list(hist_subj):
+            if t not in merged:
+                merged.append(t)
+        retrieval_query = " ".join(merged)
+    elif entity:
+        retrieval_query = " ".join(entity)
+    elif subject:
+        retrieval_query = " ".join(_entity_tokens(" ".join(subject)) or subject)
     elif fts_tokens:
         retrieval_query = " ".join(fts_tokens)
     else:
-        # Last resort: if this is a pronoun follow-up, recover query from history.
-        hist_subj = _subjects_from_history(req.history)
         retrieval_query = (
             " ".join(hist_subj) if hist_subj else question_for_retrieval.strip()
         )
+    prefer_doc_classes: list[str] = []
+    semantic_query = question_for_retrieval
+    retrieval_plan = None
+
     if assistant_name:
         identity = (
             f'Your spoken name is "{assistant_name}". '
@@ -3703,16 +5371,112 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         )
         yield {"type": "result", "data": chat.model_dump()}
         return
+
+    # Pre-RAG plan: the model decides what file *content* would answer this.
+    yield {
+        "type": "status",
+        "step": "plan",
+        "label": "Planning retrieval…",
+    }
+    try:
+        plan_prompt, _plan_ver = prompts.render(
+            "retrieval_plan.txt",
+            user_query=question_for_retrieval,
+        )
+    except FileNotFoundError:
+        plan_prompt = ""
+    retrieval_plan = plan_ask_retrieval(
+        question_for_retrieval,
+        history_subjects=hist_subj,
+        llm_generate=ollama.generate if plan_prompt else None,
+        model=settings.ranking_model if plan_prompt else None,
+        prompt_text=plan_prompt or None,
+    )
+    if retrieval_plan.search_keywords.strip():
+        retrieval_query = retrieval_plan.search_keywords.strip()
+    prefer_doc_classes = list(retrieval_plan.prefer_doc_classes or [])
+    if not prefer_doc_classes and _career_topic_query(question_for_retrieval):
+        prefer_doc_classes = ["resume"]
+    semantic_query = (
+        retrieval_plan.semantic_query.strip()
+        or question_for_retrieval
+    )
+    if retrieval_plan.subject_tokens:
+        from marvinos_common.ask_retrieval_plan import flatten_subject_tokens
+
+        subject = [
+            t
+            for t in flatten_subject_tokens(retrieval_plan.subject_tokens)
+            if t not in name_tokens
+            and t not in _INTENT_WORDS
+            and t not in _PRONOUN_WORDS
+        ] or subject
+    yield {
+        "type": "status",
+        "step": "plan",
+        "label": (
+            "Need a clearer question…"
+            if retrieval_plan.needs_clarification
+            else f"Retrieval plan: {retrieval_plan.intent}"
+        ),
+        "retrieval_plan": retrieval_plan.as_status(),
+        "retrieval_query": retrieval_query,
+        "prefer_doc_classes": prefer_doc_classes,
+    }
+
+    # Model could not tell what information to retrieve — ask instead of guessing.
+    if retrieval_plan.needs_clarification and retrieval_plan.clarify_question.strip():
+        clarify = retrieval_plan.clarify_question.strip()
+        yield {
+            "type": "status",
+            "step": "answer",
+            "label": "Asking a follow-up…",
+        }
+        result = AskResponse(
+            question=req.question,
+            mode=req.mode,
+            answer=clarify,
+            selected_paths=[],
+            results=[],
+            context_chars=0,
+            assembled_context="",
+            reused_sources=False,
+            reused_context=False,
+            local_intent="clarify",
+            grounded=True,
+            retrieval_query=None,
+            question_for_retrieval=question_for_retrieval,
+            fts_tokens=list(fts_tokens),
+            subject_tokens=list(subject),
+            retrieval_plan=retrieval_plan.as_status(),
+            prefer_doc_classes=[],
+            search_again=bool(req.search_again),
+            scope=getattr(req, "scope", None) or "local",
+            answer_model=settings.ranking_model.strip() or settings.summary_model,
+        )
+        yield {"type": "result", "data": result.model_dump()}
+        return
+
     reuse_paths = [p for p in (req.reuse_paths or []) if p]
     sticky_context = (req.reuse_context or "").strip()
-    # Sticky assembled context wins until the user clears it or checks Search again.
-    use_sticky_context = (
+    sticky_covers = (
         bool(sticky_context)
-        and not req.search_again
         and _context_covers_question(sticky_context, question_for_retrieval)
     )
+    # Sticky assembled context wins until clear / Search again / uncovered facet.
+    use_sticky_context = bool(sticky_context) and not req.search_again and sticky_covers
     reused = bool(reuse_paths) and not req.search_again
     if (
+        sticky_context
+        and not req.search_again
+        and not sticky_covers
+    ):
+        # Kept window lacks this question's facets (e.g. ethics after a bio ask) —
+        # force a fresh RAG/filesystem search instead of re-reading the same dump.
+        reused = False
+        reuse_paths = []
+        use_sticky_context = False
+    elif (
         reused
         and not use_sticky_context
         and not _paths_cover_subject(reuse_paths, question_for_retrieval, req.history)
@@ -3727,6 +5491,7 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         and reuse_paths
         and req.history
         and not _subject_tokens(question_for_retrieval)
+        and not _facet_tokens(question_for_retrieval)
     ):
         reused = True
     if use_sticky_context:
@@ -3794,17 +5559,25 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 "step": "search",
                 "label": "Searching files…",
                 "mode": req.mode,
+                "retrieval_query": retrieval_query,
+                "question_for_retrieval": question_for_retrieval,
+                "fts_tokens": list(fts_tokens),
+                "subject_tokens": list(subject),
+                "scope": req.scope,
             }
             search_result = _run_search(
                 q=retrieval_query,
                 mode=req.mode,
-                limit=max(req.limit, 24),
+                # Expansive FTS+RAG pool; pairwise bubble sort ranks the head.
+                limit=max(req.limit, 64),
                 rank=True,
                 build_context=False,
                 force_rank=True,
+                # Rank against the natural question; embed with the guided semantic query.
                 rank_query=question_for_retrieval,
-                semantic_q=question_for_retrieval,
+                semantic_q=semantic_query,
                 scope=req.scope,
+                prefer_doc_classes=prefer_doc_classes,
             )
             selected = list(search_result.selected_paths or [])
             if not selected and search_result.results:
@@ -3914,12 +5687,22 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         answer = ollama.generate(
             settings.answer_model.strip() or settings.summary_model,
             prompt,
-            options={"temperature": 0.2, "num_predict": 1024},
+            options={
+                "temperature": 0.2,
+                "num_predict": 768,
+                "repeat_penalty": 1.25,
+                "presence_penalty": 0.8,
+            },
         ).strip()
         if not answer:
             answer = "I could not generate an answer from the available files."
-        from marvinos_common.ask_grounding import ask_citations, verify_ask_grounding
+        from marvinos_common.ask_grounding import (
+            ask_citations,
+            collapse_repeated_answer,
+            verify_ask_grounding,
+        )
 
+        answer = collapse_repeated_answer(answer)
         answer, grounded = verify_ask_grounding(
             answer,
             context or "",
@@ -3929,6 +5712,8 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
 
         log.info(
             f"ask retrieval_query={retrieval_query!r} mode={req.mode} "
+            f"intent={(retrieval_plan.intent if retrieval_plan else None)!r} "
+            f"prefer={prefer_doc_classes!r} "
             f"hits={len(search_result.results)} selected={len(selected)} "
             f"reused={reused} sticky_context={use_sticky_context} grounded={grounded}"
         )
@@ -3944,6 +5729,15 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
             reused_context=use_sticky_context,
             citations=citations,
             grounded=grounded,
+            retrieval_query=retrieval_query,
+            question_for_retrieval=question_for_retrieval,
+            fts_tokens=list(fts_tokens),
+            subject_tokens=list(subject),
+            retrieval_plan=retrieval_plan.as_status() if retrieval_plan else None,
+            prefer_doc_classes=list(prefer_doc_classes),
+            search_again=bool(req.search_again),
+            scope=getattr(req, "scope", None) or "local",
+            answer_model=settings.answer_model.strip() or settings.summary_model,
         )
         yield {"type": "result", "data": result.model_dump()}
     except HTTPException as exc:
@@ -4236,12 +6030,31 @@ def apply_ollama_gpus(req: OllamaGpusApplyRequest | None = None) -> dict[str, An
         )
         indexer_units = {unit: _unit_active(unit) for unit in _INDEXER_UNITS}
 
+    # Ask/ranker hold long-lived OllamaClient URLs from process start. After a GPU
+    # role/port change (e.g. dropping :11435), bounce them so the next Ask does
+    # not hit Connection refused on a stopped worker.
+    def _bounce_ask_stack() -> None:
+        time.sleep(0.5)
+        subprocess.run(
+            [
+                "systemctl",
+                "restart",
+                "marvinos-ranker.service",
+                "marvinos-context-builder.service",
+                "marvinos-file-api.service",
+            ],
+            check=False,
+        )
+
+    threading.Thread(target=_bounce_ask_stack, daemon=True).start()
+
     log.info("ollama GPUs applied units=%s indexers=%s", units, indexer_units)
     return {
         "status": "applied",
         "output": (proc.stdout or "").strip()[-2000:],
         "ollama_units": units,
         "indexer_units": indexer_units,
+        "ask_stack_restarting": True,
     }
 
 
@@ -4283,10 +6096,148 @@ def reprocess(req: ReprocessRequest) -> dict[str, Any]:
     )
 
 
+def _failed_queue_ack_path() -> Path:
+    return Path(settings.config_dir) / "failed_queue_acks.json"
+
+
+def _failed_item_key(item: dict[str, Any]) -> str:
+    return "|".join(
+        [
+            str(item.get("source") or ""),
+            str(item.get("job_id") if item.get("job_id") is not None else ""),
+            str(item.get("file_id") if item.get("file_id") is not None else ""),
+            str(item.get("path") or ""),
+            str(item.get("job_type") or ""),
+        ]
+    )
+
+
+def _load_failed_queue_acks() -> dict[str, dict[str, Any]]:
+    path = _failed_queue_ack_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    items = raw.get("acks") if isinstance(raw, dict) else None
+    if not isinstance(items, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, meta in items.items():
+        k = str(key or "").strip()
+        if not k:
+            continue
+        out[k] = meta if isinstance(meta, dict) else {"acked_at": str(meta or "")}
+    return out
+
+
+def _save_failed_queue_acks(acks: dict[str, dict[str, Any]]) -> None:
+    path = _failed_queue_ack_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    payload = {
+        "acks": acks,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _failed_queue_with_acks(
+    *,
+    include_acked: bool = False,
+    only_acked: bool = False,
+    limit: int = 500,
+) -> dict[str, Any]:
+    raw = repo.list_failed_queue(limit=limit)
+    acks = _load_failed_queue_acks()
+    items_out: list[dict[str, Any]] = []
+    active = 0
+    acked = 0
+    # Drop stale ack keys that no longer appear in the live failed set.
+    live_keys: set[str] = set()
+    for item in raw.get("items") or []:
+        key = _failed_item_key(item)
+        live_keys.add(key)
+        is_acked = key in acks
+        if is_acked:
+            acked += 1
+        else:
+            active += 1
+        row = dict(item)
+        row["acknowledged"] = is_acked
+        row["ack_key"] = key
+        if only_acked and not is_acked:
+            continue
+        if not include_acked and not only_acked and is_acked:
+            continue
+        items_out.append(row)
+    stale = [k for k in acks if k not in live_keys]
+    if stale:
+        for k in stale:
+            acks.pop(k, None)
+        try:
+            _save_failed_queue_acks(acks)
+        except OSError:
+            pass
+        acked = sum(1 for it in (raw.get("items") or []) if _failed_item_key(it) in acks)
+        active = max(0, len(raw.get("items") or []) - acked)
+    counts = dict(raw.get("counts") or {})
+    counts["active"] = active
+    counts["acked"] = acked
+    counts["total"] = active if not include_acked and not only_acked else len(items_out)
+    return {
+        "items": items_out,
+        "counts": counts,
+        "include_acked": bool(include_acked),
+        "only_acked": bool(only_acked),
+    }
+
+
+def _match_failed_refs(
+    live_items: list[dict[str, Any]],
+    refs: list[FailedQueueItemRef],
+    *,
+    all_items: bool,
+) -> list[dict[str, Any]]:
+    if all_items:
+        return list(live_items)
+    wanted: set[str] = set()
+    for ref in refs:
+        wanted.add(
+            _failed_item_key(
+                {
+                    "source": ref.source,
+                    "job_id": ref.job_id,
+                    "file_id": ref.file_id,
+                    "path": ref.path or "",
+                    "job_type": "",
+                }
+            )
+        )
+        # Also match without job_type (refs don't carry it).
+        for it in live_items:
+            if (
+                str(it.get("source") or "") == ref.source
+                and (it.get("job_id") == ref.job_id or (ref.job_id is None and it.get("job_id") is None))
+                and (it.get("file_id") == ref.file_id or (ref.file_id is None and it.get("file_id") is None))
+                and (not ref.path or str(it.get("path") or "") == ref.path)
+            ):
+                wanted.add(_failed_item_key(it))
+    return [it for it in live_items if _failed_item_key(it) in wanted]
+
+
 @app.get("/ops/failed-queue")
-def get_failed_queue(limit: int = Query(500, ge=1, le=2000)) -> dict[str, Any]:
-    """List failed jobs and error file rows so users can inspect and selectively retry them."""
-    return repo.list_failed_queue(limit=limit)
+def get_failed_queue(
+    limit: int = Query(500, ge=1, le=2000),
+    include_acked: bool = Query(False),
+    only_acked: bool = Query(False),
+) -> dict[str, Any]:
+    """List failed jobs/files. Default hides acknowledged items."""
+    return _failed_queue_with_acks(
+        include_acked=bool(include_acked),
+        only_acked=bool(only_acked),
+        limit=limit,
+    )
 
 
 @app.post("/ops/failed-queue/reprocess")
@@ -4294,11 +6245,90 @@ def reprocess_failed_queue(req: FailedQueueReprocessRequest) -> dict[str, Any]:
     """Requeue selected failed items (or all failed items) for immediate retry."""
     if not req.all and not req.items:
         raise HTTPException(status_code=400, detail="Provide items or set all=true")
+    # Reprocess clears acknowledgements for matched items so retries show again if they fail.
+    live = repo.list_failed_queue(limit=2000).get("items") or []
+    matched = _match_failed_refs(
+        live, req.items, all_items=bool(req.all)
+    )
+    if matched:
+        acks = _load_failed_queue_acks()
+        changed = False
+        for it in matched:
+            key = _failed_item_key(it)
+            if key in acks:
+                acks.pop(key, None)
+                changed = True
+        if changed:
+            try:
+                _save_failed_queue_acks(acks)
+            except OSError:
+                pass
     result = repo.requeue_failed_items(
         items=[it.model_dump() for it in req.items],
         all_failed=bool(req.all),
     )
+    _invalidate_status_cache()
     return {"status": "requeued", **result}
+
+
+@app.post("/ops/failed-queue/acknowledge")
+def acknowledge_failed_queue(req: FailedQueueAckRequest) -> dict[str, Any]:
+    """Mark selected (or all active) failed items as acknowledged / won't reprocess for now."""
+    if not req.all and not req.items:
+        raise HTTPException(status_code=400, detail="Provide items or set all=true")
+    payload = _failed_queue_with_acks(include_acked=True, limit=2000)
+    live = payload.get("items") or []
+    active = [it for it in live if not it.get("acknowledged")]
+    matched = _match_failed_refs(active, req.items, all_items=bool(req.all))
+    acks = _load_failed_queue_acks()
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for it in matched:
+        key = _failed_item_key(it)
+        acks[key] = {
+            "acked_at": now,
+            "path": it.get("path") or "",
+            "filename": it.get("filename") or "",
+            "source": it.get("source") or "",
+            "job_type": it.get("job_type") or "",
+            "error": str(it.get("error") or "")[:500],
+        }
+    try:
+        _save_failed_queue_acks(acks)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    refreshed = _failed_queue_with_acks(include_acked=False, limit=500)
+    _invalidate_status_cache()
+    return {
+        "ok": True,
+        "acknowledged": len(matched),
+        "failed_queue": refreshed,
+        "summary": f"Acknowledged {len(matched)} failed item(s)",
+    }
+
+
+@app.post("/ops/failed-queue/unacknowledge")
+def unacknowledge_failed_queue(req: FailedQueueAckRequest) -> dict[str, Any]:
+    """Restore acknowledged items to the active failed queue list."""
+    if not req.all and not req.items:
+        raise HTTPException(status_code=400, detail="Provide items or set all=true")
+    payload = _failed_queue_with_acks(only_acked=True, limit=2000)
+    acked_items = payload.get("items") or []
+    matched = _match_failed_refs(acked_items, req.items, all_items=bool(req.all))
+    acks = _load_failed_queue_acks()
+    for it in matched:
+        acks.pop(_failed_item_key(it), None)
+    try:
+        _save_failed_queue_acks(acks)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    refreshed = _failed_queue_with_acks(only_acked=True, limit=500)
+    _invalidate_status_cache()
+    return {
+        "ok": True,
+        "unacknowledged": len(matched),
+        "failed_queue": refreshed,
+        "summary": f"Unacknowledged {len(matched)} item(s)",
+    }
 
 
 def _read_env_key(path: Path, key: str) -> str:
@@ -4381,10 +6411,14 @@ def _probe_link(link: dict[str, Any]) -> dict[str, Any]:
 
 
 def _peer_links_view() -> list[dict[str, Any]]:
-    """Outgoing links (hosts whose GPUs this host can use) with live reachability."""
+    """Outgoing links (hosts whose GPUs this host can use) with live reachability.
+
+    Disabled links (including fleet members the user Unlinked) are omitted so the
+    panel matches what sticky workers will actually use.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
-    links = peer_links.load_links()
+    links = [x for x in peer_links.load_links() if x.get("enabled", True)]
     if not links:
         return []
     with ThreadPoolExecutor(max_workers=min(8, len(links))) as pool:
@@ -4399,6 +6433,7 @@ def _peer_links_view() -> list[dict[str, Any]]:
                 "enabled": bool(link.get("enabled", True)),
                 "use_gpu": bool(link.get("use_gpu", True)),
                 "legacy": bool(link.get("legacy")),
+                "fleet": bool(link.get("fleet")),
                 "added_at": str(link.get("added_at") or ""),
                 **probe,
             }
@@ -5080,17 +7115,35 @@ def ops_peer_link_use(req: PeerLinkUseRequest) -> dict[str, Any]:
 
 @app.post("/ops/peer/unlink")
 def ops_peer_unlink(req: PeerRevokeRequest) -> dict[str, Any]:
-    """Forget an outgoing link: stop using that host's GPUs."""
+    """Forget an outgoing link: stop using that host's GPUs.
+
+    Works for manual peer-links, legacy peer.env, and fleet-roster thick members
+    (fleet membership itself is unchanged — revoke under Fleet Group for that).
+    """
     target = (req.target or "").strip()
     link = next((x for x in peer_links.load_links() if peer_links._match(x, target)), None)
-    if link is None or not peer_links.remove_link(target):
+    if link is None:
+        raise HTTPException(status_code=404, detail=f"No link matching '{target}'")
+    was_fleet = bool(link.get("fleet"))
+    if not peer_links.remove_link(target):
         raise HTTPException(status_code=404, detail=f"No link matching '{target}'")
     try:
         peer_links.purge_manual_endpoint(link["url"], settings.config_dir)
     except Exception:
         pass
     _restart_peer_dependents_later()
-    return {"status": "unlinked", "name": link.get("name"), "url": link["url"]}
+    out: dict[str, Any] = {
+        "status": "unlinked",
+        "name": link.get("name"),
+        "url": link["url"],
+        "fleet": was_fleet,
+    }
+    if was_fleet:
+        out["note"] = (
+            "Stopped using this host's GPUs. It remains a Fleet Group member until "
+            "revoked (requires unlocked cluster root key)."
+        )
+    return out
 
 
 @app.post("/ops/peer/revoke")

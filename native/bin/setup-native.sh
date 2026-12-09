@@ -255,11 +255,18 @@ EOF
 
 apply_service_limits() {
   local mode="$1"
+  # Vision/RAG import OpenCV + OpenBLAS, which otherwise spawn ~nproc threads per
+  # call. A hard TasksMax of 64 on a 32-core box rejects those forks and SEGV's
+  # the worker (cgroup pids controller), leaving images stuck in processing_vision.
+  local cpus tasks_vision tasks_rag
+  cpus="$(nproc 2>/dev/null || echo 4)"
   if [ "${mode}" = "thin" ]; then
+    tasks_vision=128
+    tasks_rag=64
     # Tight cgroup ceilings so MarvinOS can never starve a thin desktop or thrash swap.
     write_unit_limit marvinos-indexer.service         512M 768M 256M 64
-    write_unit_limit marvinos-rag-indexer.service     384M 640M 256M 32
-    write_unit_limit marvinos-vision-indexer.service  512M 768M 256M 32
+    write_unit_limit marvinos-rag-indexer.service     384M 640M 256M "${tasks_rag}"
+    write_unit_limit marvinos-vision-indexer.service  512M 768M 256M "${tasks_vision}"
     write_unit_limit marvinos-file-api.service        384M 512M 256M 64
     write_unit_limit marvinos-ranker.service          384M 512M 256M 64
     write_unit_limit marvinos-context-builder.service 384M 512M 256M 64
@@ -268,10 +275,17 @@ apply_service_limits() {
     write_unit_limit marvinos-fleet-sync.service      256M 384M 128M 32
     write_unit_limit marvinos-tts.service             128M 256M 128M 32
   else
+    # Scale PID budget with cores; floor high enough for BLAS/OpenCV + sticky workers.
+    tasks_vision=$(( cpus * 16 ))
+    if [ "${tasks_vision}" -lt 512 ]; then tasks_vision=512; fi
+    if [ "${tasks_vision}" -gt 2048 ]; then tasks_vision=2048; fi
+    tasks_rag=$(( cpus * 8 ))
+    if [ "${tasks_rag}" -lt 256 ]; then tasks_rag=256; fi
+    if [ "${tasks_rag}" -gt 1024 ]; then tasks_rag=1024; fi
     # Generous upper guardrails on full hosts so a leak cannot lock up the machine.
-    write_unit_limit marvinos-indexer.service         2G 4G 1G 128
-    write_unit_limit marvinos-rag-indexer.service     2G 4G 1G 64
-    write_unit_limit marvinos-vision-indexer.service  2G 4G 1G 64
+    write_unit_limit marvinos-indexer.service         2G 4G 1G 256
+    write_unit_limit marvinos-rag-indexer.service     2G 4G 1G "${tasks_rag}"
+    write_unit_limit marvinos-vision-indexer.service  2G 4G 1G "${tasks_vision}"
     write_unit_limit marvinos-file-api.service        768M 1G 512M 128
     write_unit_limit marvinos-ranker.service          768M 1G 512M 64
     write_unit_limit marvinos-context-builder.service 768M 1G 512M 64
@@ -279,6 +293,25 @@ apply_service_limits() {
     write_unit_limit marvinos-desktop-agent.service   256M 512M 256M 64
     write_unit_limit marvinos-fleet-sync.service      512M 1G 256M 64
   fi
+  # Cap native math/CV thread pools so they cannot exhaust TasksMax on big CPUs.
+  mkdir -p /etc/systemd/system/marvinos-vision-indexer.service.d
+  cat > /etc/systemd/system/marvinos-vision-indexer.service.d/20-thread-caps.conf <<EOF
+[Service]
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=NUMEXPR_NUM_THREADS=4
+Environment=OPENCV_FOR_THREADS_NUM=4
+Environment=VECLIB_MAXIMUM_THREADS=4
+EOF
+  mkdir -p /etc/systemd/system/marvinos-rag-indexer.service.d
+  cat > /etc/systemd/system/marvinos-rag-indexer.service.d/20-thread-caps.conf <<EOF
+[Service]
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=NUMEXPR_NUM_THREADS=4
+EOF
   systemctl daemon-reload
 }
 
@@ -380,6 +413,14 @@ if [ -x "${ROOT}/native/bin/bench-rag-parallel.py" ] && [ "${MARVINOS_SKIP_RAG_B
   INDEXER_CONFIG_DIR="${DATA_ROOT}/indexer/config" \
     "${ROOT}/native/.venv/bin/python" "${ROOT}/native/bin/bench-rag-parallel.py" \
     || echo "    (RAG concurrency benchmark skipped or incomplete; using default)"
+fi
+
+# Size Qdrant search/index threads + collection HNSW thresholds from CPU/RAM, and
+# write FS indexer / peer RAG slot budgets into system.env.
+if [ -x "${ROOT}/native/bin/tune-rag-performance.py" ] && [ "${MARVINOS_SKIP_RAG_TUNE:-0}" != "1" ]; then
+  systemctl start marvinos-qdrant.service >/dev/null 2>&1 || true
+  "${ROOT}/native/.venv/bin/python" "${ROOT}/native/bin/tune-rag-performance.py" \
+    || echo "    (RAG performance tune incomplete; Qdrant defaults remain)"
 fi
 
 # Flag a driver/Ollama mismatch instead of silently running on CPU/Vulkan.

@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Fetch the default Piper neural TTS voice used by marvinos-tts on full hosts.
-#   en_US-libritts_r-medium.onnx       (~79 MB)
-#   en_US-libritts_r-medium.onnx.json  (~20 KB, required next to the model)
+# Fetch curated high-quality Piper neural TTS voices for marvinos-tts on full hosts.
 # Thin clients skip this (espeak-ng only). Existing files are kept. Downloads go
 # to *.part first so a dropped connection never leaves a truncated model in place.
+#
+# Default (also MARVINOS_PIPER_MODEL):
+#   en_US-libritts_r-medium   multi-speaker, natural US English (~79 MB)
+# Extra curated voices:
+#   en_US-lessac-high         high-quality US female (~100 MB+)
+#   en_US-amy-medium          clear US female
+#   en_US-ryan-high           high-quality US male
+#   en_GB-northern_english_male-medium
 set -euo pipefail
 
 DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
 VOICE_DIR="${MARVINOS_PIPER_VOICES_DIR:-${DATA_ROOT}/openedai-speech}"
-VOICE_STEM="en_US-libritts_r-medium"
-BASE_URL="https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium"
+HF="https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 
 mkdir -p "${VOICE_DIR}"
 
@@ -33,16 +38,33 @@ fetch() {
   chmod 644 "${dest}"
 }
 
-echo "==> Piper TTS voice in ${VOICE_DIR}"
+fetch_pair() {
+  local stem="$1" rel="$2" onnx_min="$3"
+  local base="${HF}/${rel}"
+  local st=0
+  fetch "${stem}.onnx" "${base}/${stem}.onnx" "${onnx_min}" || st=1
+  fetch "${stem}.onnx.json" "${base}/${stem}.onnx.json" 1000 || st=1
+  return "${st}"
+}
+
+echo "==> Piper TTS voices in ${VOICE_DIR}"
 status=0
-fetch "${VOICE_STEM}.onnx" \
-  "${BASE_URL}/${VOICE_STEM}.onnx" \
-  70000000 || status=1
-fetch "${VOICE_STEM}.onnx.json" \
-  "${BASE_URL}/${VOICE_STEM}.onnx.json" \
-  1000 || status=1
+fetch_pair "en_US-libritts_r-medium" \
+  "en/en_US/libritts_r/medium" 70000000 || status=1
+fetch_pair "en_US-lessac-high" \
+  "en/en_US/lessac/high" 90000000 || status=1
+fetch_pair "en_US-amy-medium" \
+  "en/en_US/amy/medium" 50000000 || status=1
+fetch_pair "en_US-ryan-high" \
+  "en/en_US/ryan/high" 90000000 || status=1
+fetch_pair "en_GB-northern_english_male-medium" \
+  "en/en_GB/northern_english_male/medium" 50000000 || status=1
 
 if [ "${status}" -ne 0 ]; then
-  echo "WARN: Piper voice incomplete; TTS falls back to espeak-ng until the model is present." >&2
+  echo "WARN: One or more Piper voices incomplete; TTS still works with whatever is present (espeak-ng fallback)." >&2
+fi
+# Keep exit 0 when the default voice is present so setup is not blocked by extras.
+if [ -f "${VOICE_DIR}/en_US-libritts_r-medium.onnx" ]; then
+  exit 0
 fi
 exit "${status}"

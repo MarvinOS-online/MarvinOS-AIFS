@@ -86,21 +86,18 @@ def ensure_gpus_config() -> dict:
             existing = json.loads(GPUS_JSON.read_text(encoding="utf-8"))
         except Exception:
             existing = {}
+    # Match saved prefs by UUID only. Index fallback wrongly reuses a removed
+    # card's roles when a different GPU lands in the same slot (e.g. 970→3090).
     by_uuid: dict[str, dict] = {}
-    by_index: dict[int, dict] = {}
     for item in existing.get("gpus") or []:
         if not isinstance(item, dict):
             continue
         if item.get("uuid"):
             by_uuid[str(item["uuid"])] = item
-        try:
-            by_index[int(item["index"])] = item
-        except (TypeError, ValueError, KeyError):
-            pass
 
     gpus: list[dict] = []
     for ord_i, hw in enumerate(hardware):
-        prev = by_uuid.get(hw["uuid"]) or by_index.get(int(hw["index"])) or {}
+        prev = by_uuid.get(hw["uuid"]) or {}
         enabled = bool(prev["enabled"]) if "enabled" in prev else True
         mem = int(hw.get("memory_mib") or prev.get("memory_mib") or 0)
         if any(k in prev for k in ("text", "rag", "vision")):
@@ -182,6 +179,7 @@ def apply_systemd(cfg: dict) -> dict:
             "Environment=OLLAMA_HOST=127.0.0.1:11434\n"
             "Environment=OLLAMA_MODELS=/var/lib/marvinos/ollama/models\n"
             "Environment=HOME=/usr/share/ollama\n"
+            # GPU-only (num_gpu=999) is enforced by marvinos ollama_client, not here.
             "Environment=OLLAMA_KEEP_ALIVE=15m\n",
             encoding="utf-8",
         )

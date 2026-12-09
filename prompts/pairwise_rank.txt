@@ -1,0 +1,14 @@
+You compare two documents for a user question.
+Reply with ONLY one letter: A or B.
+- A = Document A is more relevant to answering the question
+- B = Document B is more relevant to answering the question
+No explanation. No punctuation. Just A or B.
+
+Question:
+{{user_query}}
+
+Document A:
+{{doc_a}}
+
+Document B:
+{{doc_b}}

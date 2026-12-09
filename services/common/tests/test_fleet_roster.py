@@ -108,6 +108,15 @@ def test_add_thick_and_thin_and_peer_links_integration():
     gpu_urls = {l["url"] for l in pl.enabled_gpu_links()}
     assert gpu_urls == {"https://omen.marvinos.online:8443"}
 
+    # Unlink must work on fleet-derived links (UI lists them; previously 404'd)
+    assert pl.remove_link("omen") is True
+    assert {l["url"] for l in pl.enabled_gpu_links()} == set()
+    # Still visible in load_links as a disabled override, not deleted from the roster
+    assert any(
+        l.get("url") == "https://omen.marvinos.online:8443" and l.get("enabled") is False
+        for l in pl.load_links()
+    )
+
 
 def test_thin_join_merge_and_revocation(tmp_path, monkeypatch):
     # Initialize fleet on thick host A

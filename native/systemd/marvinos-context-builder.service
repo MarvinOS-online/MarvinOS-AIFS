@@ -1,0 +1,18 @@
+[Unit]
+Description=MarvinOS Context Builder (localhost :8092)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
+User=root
+Group=root
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+ExecStart=/opt/marvinos/native/bin/run-context-builder.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=marvinos.target

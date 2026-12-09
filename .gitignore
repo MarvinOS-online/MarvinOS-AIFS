@@ -1,4 +1,57 @@
+# Local / generated env (keep templates tracked)
 .env
+.env.*
+!.env.example
+native/env/native.env
+native/logs/
+native/.venv/
+**/.venv/
+
+# Build artifacts
 dist/
+*.deb
+*.rpm
+
+# Python
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editor / agent local state
+.cursor/
+*.swp
+*.swo
+*~
+
+# Local-only desktop launchers (absolute paths); packaging generates real ones
+desktop/gnome/com.marvinos.*.desktop
+
+# Lab-only helper (host MAC / LAN broadcast)
+scripts/wake-minibox.sh
+
+# Local eval dumps (can contain private filenames / paths)
+docs/ask-mode-eval-raw.json
+docs/ask-mode-eval-scores.json
+docs/ask-mode-eval-metrics.json
+
+# MarvinOS sidecar / local index noise
 **/.*.marvinos.json
 **/*.marvinos.json
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Models / large local caches (keep scripts that fetch them)
+**/*.gguf
+**/*.onnx
+**/*.safetensors
+**/piper-voices/
+**/whisper-models/

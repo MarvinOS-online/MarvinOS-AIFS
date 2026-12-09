@@ -1,0 +1,9 @@
+Rewrite the user question into 3-8 search keywords for local file retrieval.
+Rules:
+- Return ONLY a single line of keywords separated by spaces
+- Keep proper nouns and product names (e.g. MarvinOS)
+- No punctuation, no quotes, no labels like "Rewritten query"
+- Do not answer the question
+
+User query:
+{{user_query}}

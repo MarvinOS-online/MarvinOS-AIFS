@@ -1,0 +1,16 @@
+MarvinOS GPU Benchmark Fixtures — Public Domain / CC0 1.0
+
+All text and image files in this directory are in the public domain or dedicated
+to the public domain under CC0 1.0 Universal:
+
+Text fixtures (public domain historical / classic works):
+- gettysburg_address.txt: Abraham Lincoln, November 19, 1863 (Public Domain)
+- us_bill_of_rights.txt: First Ten Amendments to the U.S. Constitution, 1791 (Public Domain)
+- alice_chapter1_excerpt.txt: Lewis Carroll, Alice's Adventures in Wonderland, 1865 (Public Domain)
+- art_of_war_chapter1.txt: Sun Tzu, translated by Lionel Giles, 1910 (Public Domain)
+- pride_and_prejudice_excerpt.txt: Jane Austen, Pride and Prejudice, 1813 (Public Domain)
+
+Image fixtures (synthetically generated for MarvinOS benchmarking, CC0 1.0):
+- scene_landscape.png: Synthetic geometric landscape (sky, sun, mountains, lake)
+- chart_bars.png: Synthetic multi-color bar chart with gridlines
+- geometric_shapes.png: Synthetic geometric shapes (circle, square, triangle, diamond)

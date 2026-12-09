@@ -11,6 +11,7 @@ import json
 import os
 import html
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -44,6 +45,8 @@ from config import save as save_config
 from context_dialog import show_context_dialog
 from markdown import to_pango
 from net import Client
+from voice_prefs import show_voice_prefs
+from voice_tts import synthesize_pref, voice_options
 from wake_audio import (
     RING_SECONDS,
     KeywordSpotter,
@@ -345,61 +348,281 @@ def ensure_wake_beep() -> str:
 
 
 def ensure_thinking_loop() -> str:
-    path = os.path.join(_cache_dir(), "thinking-computer.wav")
+    """1950s sci-fi computer room loop (played while Ask/RAG runs)."""
+    # v5: longer seamless bed (crossfaded self-join) so mpv --loop-file has no gap.
+    path = os.path.join(_cache_dir(), "thinking-computer-50s-v5.wav")
     if os.path.isfile(path) and os.path.getsize(path) > 5000:
         return path
-    # Soft 1960s computer bed: tremolo drone + tick beeps.
-    subprocess.run(
+
+    def _ffmpeg(args: list[str]) -> bool:
+        try:
+            proc = subprocess.run(
+                args,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=45,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return proc.returncode == 0 and os.path.isfile(path) and os.path.getsize(path) > 5000
+
+    raw = os.path.join(_cache_dir(), "thinking-computer-50s-v5-raw.wav")
+    # Forbidden-Planet console: deep hum + bright, frequent teletype blips.
+    ok = _ffmpeg(
         [
             "ffmpeg",
             "-y",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=180:duration=6",
+            "sine=frequency=88:duration=8",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=980:duration=6",
+            "sine=frequency=175:duration=8",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=1480:duration=6",
+            "sine=frequency=920:duration=8",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1840:duration=8",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1380:duration=8",
             "-filter_complex",
             (
-                "[0]tremolo=f=7:d=0.8,volume=0.22[a];"
-                "[1]volume=0.09,afade=t=in:st=0:d=0.01,afade=t=out:st=0.05:d=0.02,"
-                "aloop=loop=20:size=2205,volume=0.55[b];"
-                "[2]volume=0.06,afade=t=in:st=0:d=0.01,afade=t=out:st=0.04:d=0.02,"
-                "aloop=loop=15:size=2940,volume=0.45[c];"
-                "[a][b][c]amix=inputs=3:duration=first:dropout_transition=0,volume=0.85"
+                "[0]vibrato=f=5:d=0.7,volume=0.70[a];"
+                "[1]tremolo=f=9:d=0.95,volume=0.55[b];"
+                "[2]volume=0.85,afade=t=in:st=0:d=0.003,afade=t=out:st=0.035:d=0.018,"
+                "aloop=loop=64:size=1764,volume=1.45[c];"
+                "[3]volume=0.55,afade=t=in:st=0:d=0.002,afade=t=out:st=0.028:d=0.015,"
+                "aloop=loop=48:size=2646,volume=1.15[d];"
+                "[4]volume=0.50,afade=t=in:st=0:d=0.002,afade=t=out:st=0.022:d=0.012,"
+                "aloop=loop=40:size=4410,volume=1.05[e];"
+                "[a][b][c][d][e]amix=inputs=5:duration=first:dropout_transition=0,"
+                "highpass=f=60,lowpass=f=5500,volume=2.6,alimiter=limit=0.97"
             ),
-            path,
-        ],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+            raw,
+        ]
     )
+    if ok:
+        # Crossfade the clip onto itself so file-loop boundaries are continuous.
+        ok = _ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                raw,
+                "-i",
+                raw,
+                "-filter_complex",
+                "[0][1]acrossfade=d=0.35:c1=tri:c2=tri,alimiter=limit=0.97",
+                path,
+            ]
+        )
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
+    if not ok:
+        ok = _ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=160:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=980:duration=8",
+                "-filter_complex",
+                (
+                    "[0]tremolo=f=8:d=0.8,volume=0.85[a];"
+                    "[1]volume=0.65,afade=t=out:st=0.04:d=0.02,"
+                    "aloop=loop=50:size=1764,volume=1.4[b];"
+                    "[a][b]amix=inputs=2:duration=first,volume=2.4,alimiter=limit=0.97"
+                ),
+                path,
+            ]
+        )
+    if not ok:
+        for legacy in (
+            os.path.join(_cache_dir(), "thinking-computer-50s-v4.wav"),
+            os.path.join(_cache_dir(), "thinking-computer-50s-v3.wav"),
+            os.path.join(_cache_dir(), "thinking-computer-50s-v2.wav"),
+            os.path.join(_cache_dir(), "thinking-computer-50s.wav"),
+            os.path.join(_cache_dir(), "thinking-computer.wav"),
+        ):
+            if os.path.isfile(legacy) and os.path.getsize(legacy) > 5000:
+                return legacy
     return path
 
 
-def play_wav(path: str) -> subprocess.Popen | None:
-    if not path or not os.path.isfile(path):
+def espeak_wav(text: str, path: str, *, speed: int = 150, amplitude: int = 220) -> str:
+    """Render text with the mechanical espeak voice to ``path``; return path."""
+    espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not espeak:
+        raise RuntimeError("espeak-ng not installed")
+    spoken = re.sub(r"\s+", " ", (text or "").strip())
+    if not spoken:
+        raise RuntimeError("nothing to speak")
+    # Feed text on stdin. Passing it as a trailing argv token breaks when the
+    # answer starts with markdown "- …" — espeak-ng treats that as a flag,
+    # exits 0, and leaves a tiny/empty wav (logged as "espeak failed rc=0").
+    proc = subprocess.run(
+        [espeak, "-w", path, "-s", str(speed), "-a", str(amplitude), "--stdin"],
+        input=spoken,
+        text=True,
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if proc.returncode != 0 or not os.path.isfile(path) or os.path.getsize(path) < 100:
+        raise RuntimeError(f"espeak failed rc={proc.returncode}")
+    return path
+
+
+def force_sink_input_audible(proc: subprocess.Popen, *, volume: str = "100%") -> None:
+    """WirePlumber can restore media.role=Music streams near-silent; bump them up."""
+
+    def _boost() -> None:
+        deadline = time.time() + 2.5
+        while time.time() < deadline and proc.poll() is None:
+            try:
+                out = subprocess.check_output(
+                    ["pactl", "list", "sink-inputs"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                time.sleep(0.1)
+                continue
+            current_id: str | None = None
+            is_mpv = False
+            for line in out.splitlines():
+                if line.startswith("Sink Input #"):
+                    if current_id and is_mpv:
+                        subprocess.run(
+                            ["pactl", "set-sink-input-volume", current_id, volume],
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        subprocess.run(
+                            ["pactl", "set-sink-input-mute", current_id, "0"],
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    current_id = line.split("#", 1)[-1].strip()
+                    is_mpv = False
+                elif "application.name" in line and "mpv" in line.lower():
+                    is_mpv = True
+                elif "application.id" in line and "mpv" in line.lower():
+                    is_mpv = True
+            if current_id and is_mpv:
+                subprocess.run(
+                    ["pactl", "set-sink-input-volume", current_id, volume],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                subprocess.run(
+                    ["pactl", "set-sink-input-mute", current_id, "0"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            time.sleep(0.15)
+
+    threading.Thread(target=_boost, daemon=True).start()
+
+
+def play_wav(
+    path: str,
+    *,
+    loop: bool = False,
+    prefer_default: bool = False,
+) -> subprocess.Popen | None:
+    """Play a WAV. Spoken cues use EC when active; the computer bed prefers default."""
+    if not path or not isinstance(path, (str, os.PathLike)) or not os.path.isfile(path):
         return None
-    for cmd in (
-        ["paplay", path],
-        ["pw-play", path],
-        ["mpv", "--no-video", "--really-quiet", path],
-    ):
+    ensure_playback_audible()
+    attempts: list[list[str]] = []
+    ec = echo_playback_args()
+    # Stereo upmix avoids a mono/front-center path that WirePlumber often restores quiet.
+    mpv_base = [
+        "mpv",
+        "--no-video",
+        "--really-quiet",
+        "--volume=100",
+        "--audio-channels=stereo",
+    ]
+    if loop:
+        # Gapless file loop — speech plays on a separate mpv process over this bed.
+        mpv_base.extend(["--loop-file=inf", "--gapless-audio=yes"])
+    else:
+        # Explicit: answers/acks must never inherit a looping playlist state.
+        mpv_base.append("--loop=no")
+    if prefer_default:
+        # Computer bed: default sink first (same path as audible system sounds).
+        attempts.append([*mpv_base, path])
+        if ec:
+            attempts.append([*mpv_base, *ec, path])
+        attempts.append(["paplay", path])
+        if echo_cancel_source() is not None:
+            attempts.append(["paplay", "-d", "marvinos_ec_sink", path])
+    else:
+        if ec:
+            attempts.append([*mpv_base, *ec, path])
+        attempts.append([*mpv_base, path])
+        if echo_cancel_source() is not None:
+            attempts.append(["paplay", "-d", "marvinos_ec_sink", path])
+        attempts.append(["paplay", path])
+    attempts.append(["pw-play", path])
+    for cmd in attempts:
         try:
-            return subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
         except OSError:
             continue
+        force_sink_input_audible(proc)
+        return proc
     return None
+
+
+def ask_progress_phrase(step: str, label: str) -> str:
+    """Short spoken status so the user can follow Ask without watching the screen."""
+    text = (label or "").strip().lower()
+    if "searching" in text or step == "search":
+        if "keeping" in text or "previous context" in text:
+            return "Using the previous context."
+        if "reusing" in text or "previous sources" in text:
+            return "Reusing previous sources."
+        return "Searching the knowledge base."
+    if step == "select" or "select" in text:
+        return "Selecting the best sources."
+    if step == "context" or "context" in text or "assembl" in text:
+        if "reus" in text:
+            return "Reusing the context window."
+        return "Building the context window."
+    if step == "answer" or "answer" in text or "compos" in text or "chatting" in text:
+        return "Composing the answer."
+    if text:
+        # Fall back to a cleaned label.
+        return re.sub(r"[.]+$", "", label.strip()) + "."
+    return ""
 
 
 def play_wake_ack() -> None:
@@ -821,6 +1044,26 @@ def set_sink_mute(muted: bool) -> None:
     )
 
 
+def ensure_playback_audible() -> None:
+    """Unmute default + echo-cancel sinks before Chat plays anything."""
+    for sink in ("@DEFAULT_SINK@", "marvinos_ec_sink"):
+        subprocess.run(
+            ["pactl", "set-sink-mute", sink, "0"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    try:
+        subprocess.run(
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
 def run_bg(work, done):
     def worker():
         try:
@@ -903,6 +1146,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self._speech_proc = None
         self._thinking_proc = None
         self._ask_pending = None
+        self._ask_epoch = 0
+        self._last_progress_phrase = ""
+        self._status_speech_proc = None
         self._source_rows: list[dict] = []
         self._ask_from_voice = False
         self._voice_input_pending = False
@@ -912,6 +1158,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self._wake_muted_by_us = False
         self._last_burst_wall = 0.0
         self._ignore_bursts_before = 0.0
+        self._last_barge_check = 0.0
+        self._barge_armed_at = 0.0
+        self._ask_started_at = 0.0
         self._wake_thread = None
         self._wake_ring: MicRingBuffer | None = None
         self._wake_spotter = KeywordSpotter()
@@ -937,17 +1186,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self.wake_label = Gtk.Label(xalign=1)
         self.wake_label.set_tooltip_text("Wake-word listener status")
         header.pack_end(self.wake_label)
-        prefs_btn = Gtk.Button(label="Preferences")
-        prefs_btn.set_tooltip_text("Connection URL and wake-word settings")
-        prefs_btn.connect("clicked", lambda *_: self.show_prefs())
-        header.pack_end(prefs_btn)
         menu = Gio.Menu()
-        menu.append("Rebuild filesystem index", "win.rebuild::fsi")
-        menu.append("Rebuild RAG embeddings", "win.rebuild::rag")
-        menu.append("Rebuild both", "win.rebuild::both")
-        menu.append("Find duplicates", "win.duplicates")
         menu.append("Speak replies", "win.speak-replies")
-        menu.append("Preferences…", "win.prefs")
+        menu.append("Voice…", "win.voice")
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic")
         menu_btn.set_menu_model(menu)
         header.pack_end(menu_btn)
@@ -1024,15 +1265,9 @@ class ChatWindow(Adw.ApplicationWindow):
         )
         self._speak_action.connect("activate", self._on_speak_menu)
         self.add_action(self._speak_action)
-        for name in ("rebuild", "duplicates", "prefs"):
-            action = Gio.SimpleAction.new(name, GLib.VariantType.new("s") if name == "rebuild" else None)
-            if name == "rebuild":
-                action.connect("activate", self._on_rebuild_action)
-            elif name == "duplicates":
-                action.connect("activate", lambda *_: self.show_duplicates())
-            else:
-                action.connect("activate", lambda *_: self.show_prefs())
-            self.add_action(action)
+        voice_action = Gio.SimpleAction.new("voice", None)
+        voice_action.connect("activate", lambda *_: self.show_voice_prefs())
+        self.add_action(voice_action)
 
         GLib.timeout_add_seconds(5, self._poll_status)
         GLib.timeout_add_seconds(1, self._poll_load)
@@ -1886,7 +2121,7 @@ class ChatWindow(Adw.ApplicationWindow):
         window = Adw.Window(
             transient_for=self,
             modal=True,
-            title="Preferences",
+            title="Connection",
             default_width=560,
             default_height=640,
         )
@@ -1917,66 +2152,6 @@ class ChatWindow(Adw.ApplicationWindow):
             notify=self.notify,
             copy_text=self.copy_text,
         )
-        voice_heading = Gtk.Label(label="Voice (text-to-speech)", xalign=0)
-        voice_heading.add_css_class("heading")
-        form.append(voice_heading)
-        voice_note = Gtk.Label(
-            label=(
-                "Replies are spoken when you ask by keyword, or always when “Speak replies” "
-                "is on (☰ menu or the Speak box)."
-            ),
-            xalign=0,
-            wrap=True,
-        )
-        voice_note.add_css_class("caption")
-        form.append(voice_note)
-        form.append(Gtk.Label(label="Voice", xalign=0))
-        voice_ids: list[str] = []
-        voice_drop = Gtk.DropDown.new(Gtk.StringList.new(["Loading voices…"]), None)
-        voice_drop.set_sensitive(False)
-        form.append(voice_drop)
-        voice_status = Gtk.Label(xalign=0, wrap=True)
-        voice_status.add_css_class("caption")
-        voice_status.add_css_class("dim-label")
-        form.append(voice_status)
-        voice_test = Gtk.Button(label="Test voice")
-        voice_test.set_tooltip_text("Speak a short sample with the selected voice")
-        voice_test.set_halign(Gtk.Align.START)
-        form.append(voice_test)
-
-        def _apply_voices(data, err) -> bool:
-            if err or not isinstance(data, dict):
-                voice_drop.set_model(Gtk.StringList.new(["(speech service unavailable)"]))
-                voice_status.set_text(f"Could not load voices: {err or 'no response'}")
-                return False
-            items = [v for v in (data.get("voices") or []) if isinstance(v, dict)]
-            default_id = str(data.get("default") or "")
-            voice_ids[:] = ["", *[str(v.get("id") or "") for v in items]]
-            labels = [f"Default ({default_id or 'espeak'})"]
-            for v in items:
-                label = str(v.get("label") or v.get("id") or "voice")
-                if not v.get("available", True):
-                    label += " — not available"
-                labels.append(label)
-            voice_drop.set_model(Gtk.StringList.new(labels))
-            current = str(self.cfg.get("voice_id") or "")
-            voice_drop.set_selected(voice_ids.index(current) if current in voice_ids else 0)
-            voice_drop.set_sensitive(True)
-            piper_count = sum(1 for v in items if v.get("engine") == "piper")
-            voice_status.set_text(
-                f"{len(items)} voice(s) installed ({piper_count} Piper model(s)). "
-                "Add a Piper model by copying its .onnx and .json into the voices folder."
-            )
-            return False
-
-        run_bg(lambda: self.client.list_voices(), _apply_voices)
-
-        def on_test_voice(*_a):
-            idx = voice_drop.get_selected()
-            chosen = voice_ids[idx] if 0 <= idx < len(voice_ids) else ""
-            self._speak_preview(chosen or None)
-
-        voice_test.connect("clicked", on_test_voice)
 
         wake_heading = Gtk.Label(label="Always listen / wake word", xalign=0)
         wake_heading.add_css_class("heading")
@@ -2056,9 +2231,6 @@ class ChatWindow(Adw.ApplicationWindow):
             self.cfg["file_api_url"] = file_api or "unix:///run/marvinos/file-api.sock"
             self.cfg["whisper_url"] = whisper or "http://127.0.0.1:9000"
             self.cfg["speech_url"] = speech or "http://127.0.0.1:8000"
-            picked = voice_drop.get_selected()
-            if voice_ids and 0 <= picked < len(voice_ids):
-                self.cfg["voice_id"] = voice_ids[picked]
             self.cfg["wake_word"] = wake
             self.cfg["wake_word_defaulted_from_hostname"] = False
             self.cfg["wake_listen"] = wake_listen.get_active()
@@ -2122,6 +2294,17 @@ class ChatWindow(Adw.ApplicationWindow):
         window.set_content(box)
         window.present()
 
+    def show_voice_prefs(self) -> None:
+        show_voice_prefs(
+            self,
+            cfg=self.cfg,
+            client=self.client,
+            run_bg=run_bg,
+            notify=self.notify,
+            play_audio=self._play_mp3,
+            sample_text=f"Hi, I'm {self._wake_word()}. This is how I sound.",
+        )
+
     def _ask_buffer_text(self) -> str:
         buf = self.ask_view.get_buffer()
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
@@ -2145,17 +2328,58 @@ class ChatWindow(Adw.ApplicationWindow):
         self.ask_view.get_buffer().set_text("")
         self.search_again.set_active(False)
         pending = self._append_exchange(question)
+        self._ask_epoch += 1
+        epoch = self._ask_epoch
+        pending["epoch"] = epoch
+        pending["cancelled"] = False
         self._ask_pending = pending
         self._ask_busy = True
+        self._last_progress_phrase = ""
         self._ask_log(
             f"request question={question!r} from_voice={bool(from_voice)} scope={scope} "
             f"search_again={search_again} reuse_paths={len(reuse_paths)} "
             f"reuse_context_chars={len(reuse_context)} history_turns={len(history)}"
         )
+        pending["status_events"] = []
+        pending["ask_request"] = {
+            "question": question,
+            "mode": mode,
+            "scope": scope,
+            "limit": 12,
+            "search_again": search_again,
+            "reuse_paths": list(reuse_paths),
+            "reuse_context_chars": len(reuse_context),
+            "reuse_context_preview": reuse_context[:2000],
+            "history": history,
+            "assistant_name": self._wake_word(),
+            "from_voice": bool(from_voice),
+        }
+        self._chat_transcript(
+            "request",
+            question=question,
+            from_voice=bool(from_voice),
+            scope=scope,
+            mode=mode,
+            search_again=search_again,
+            reuse_paths=list(reuse_paths),
+            reuse_context_chars=len(reuse_context),
+            reuse_context_preview=reuse_context[:2000],
+            history=history,
+            history_turns=len(history),
+            epoch=epoch,
+            assistant_name=self._wake_word(),
+        )
         self.ask_button.set_sensitive(False)
         self.ask_steps.set_visible(True)
-        self._set_step("search", "Searching files…" if not reuse_context else "Keeping previous context…")
+        # Arm barge-in only after the triggering utterance has left the mic ring,
+        # otherwise Whisper re-hears "Black Box, …" and cancels the Ask immediately.
+        now = time.time()
+        self._ask_started_at = now
+        self._barge_armed_at = now + 2.5
+        self._ignore_bursts_before = now
+        self._set_step("search", "Searching files…")
         self._start_thinking_sound()
+        self._schedule_ask_received_ack()
 
         def work():
             final = None
@@ -2178,6 +2402,8 @@ class ChatWindow(Adw.ApplicationWindow):
                     timeout=600,
                     accept="application/x-ndjson",
                 ):
+                    if pending.get("cancelled") or epoch != self._ask_epoch:
+                        return
                     trimmed = line.strip()
                     if not trimmed:
                         continue
@@ -2188,6 +2414,38 @@ class ChatWindow(Adw.ApplicationWindow):
                     if event.get("type") == "status":
                         step = event.get("step") or "search"
                         label = event.get("label") or step
+                        status_row = {
+                            key: event.get(key)
+                            for key in (
+                                "step",
+                                "label",
+                                "mode",
+                                "sources",
+                                "hits",
+                                "context_chars",
+                                "reused_sources",
+                                "reused_context",
+                                "retrieval_query",
+                                "question_for_retrieval",
+                                "fts_tokens",
+                                "subject_tokens",
+                                "scope",
+                            )
+                            if event.get(key) is not None
+                        }
+                        pending.setdefault("status_events", []).append(status_row)
+                        if event.get("retrieval_query"):
+                            self._ask_log(
+                                f"rag-search retrieval_query={event.get('retrieval_query')!r} "
+                                f"subject_tokens={event.get('subject_tokens')!r} "
+                                f"fts_tokens={event.get('fts_tokens')!r}"
+                            )
+                            self._chat_transcript(
+                                "rag_search",
+                                epoch=epoch,
+                                question=question,
+                                **status_row,
+                            )
                         GLib.idle_add(self._set_step, step, label)
                     elif event.get("type") == "result":
                         final = event.get("data") or {}
@@ -2196,19 +2454,146 @@ class ChatWindow(Adw.ApplicationWindow):
                         break
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
-            GLib.idle_add(self._finish_ask, question, pending, final, error)
+            if pending.get("cancelled") or epoch != self._ask_epoch:
+                return
+            GLib.idle_add(self._finish_ask, question, pending, final, error, epoch)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _marvinos_state_dir(self) -> Path:
+        path = Path.home() / ".local" / "state" / "marvinos"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
     def _ask_log(self, line: str) -> None:
         """Append one line to ~/.local/state/marvinos/ask.log (for diagnosing wrong answers)."""
         try:
-            path = Path.home() / ".local" / "state" / "marvinos" / "ask.log"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as handle:
+            with open(self._marvinos_state_dir() / "ask.log", "a", encoding="utf-8") as handle:
                 handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
         except OSError:
             pass
+
+    def _chat_transcript(self, event: str, **fields) -> None:
+        """Append one JSON object to chat-transcript.jsonl (full Q/A diagnostics)."""
+        try:
+            payload = {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "event": event,
+                **fields,
+            }
+            path = self._marvinos_state_dir() / "chat-transcript.jsonl"
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _write_rag_dump(self, *, epoch: int | None, question: str, data: dict, statuses: list) -> str | None:
+        """Write a full RAG diagnostic JSON file; return its path."""
+        try:
+            folder = self._marvinos_state_dir() / "rag-dumps"
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            path = folder / f"{stamp}-epoch{epoch or 0}.json"
+            results = data.get("results") or []
+            selected = set(data.get("selected_paths") or [])
+            hits = []
+            for row in results:
+                if not isinstance(row, dict):
+                    continue
+                hits.append(
+                    {
+                        "path": row.get("path"),
+                        "filename": row.get("filename"),
+                        "selected": bool(row.get("selected") or row.get("path") in selected),
+                        "sources": row.get("sources") or [],
+                        "fts_score": row.get("fts_score"),
+                        "rag_score": row.get("rag_score"),
+                        "relevance_score": row.get("relevance_score"),
+                        "rationale": row.get("rationale"),
+                        "summary": row.get("summary"),
+                        "snippet": row.get("snippet"),
+                        "mime_type": row.get("mime_type"),
+                        "document_date": row.get("document_date"),
+                        "modified_time": row.get("modified_time"),
+                        "host_name": row.get("host_name"),
+                    }
+                )
+            payload = {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "epoch": epoch,
+                "question": question,
+                "question_for_retrieval": data.get("question_for_retrieval"),
+                "retrieval_query": data.get("retrieval_query"),
+                "fts_tokens": data.get("fts_tokens") or [],
+                "subject_tokens": data.get("subject_tokens") or [],
+                "mode": data.get("mode"),
+                "scope": data.get("scope"),
+                "search_again": data.get("search_again"),
+                "local_intent": data.get("local_intent"),
+                "reused_sources": data.get("reused_sources"),
+                "reused_context": data.get("reused_context"),
+                "grounded": data.get("grounded"),
+                "answer_model": data.get("answer_model"),
+                "citations": data.get("citations") or [],
+                "selected_paths": data.get("selected_paths") or [],
+                "context_chars": data.get("context_chars"),
+                "assembled_context": data.get("assembled_context") or "",
+                "answer": data.get("answer") or "",
+                "status_events": statuses,
+                "hits": hits,
+                "hit_count": len(hits),
+                "selected_count": len(selected),
+            }
+            path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            # Keep the newest dumps only so diagnostics cannot fill the disk.
+            dumps = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime)
+            for old in dumps[:-40]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            return str(path)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _compact_hit(row: dict) -> dict:
+        return {
+            "path": row.get("path"),
+            "filename": row.get("filename"),
+            "selected": bool(row.get("selected")),
+            "sources": row.get("sources") or [],
+            "fts_score": row.get("fts_score"),
+            "rag_score": row.get("rag_score"),
+            "relevance_score": row.get("relevance_score"),
+            "rationale": (row.get("rationale") or "")[:240] or None,
+            "summary": (row.get("summary") or "")[:240] or None,
+        }
+
+    @staticmethod
+    def _repetition_stats(text: str) -> dict:
+        """Cheap signal for model answers that restate the same blocks many times."""
+        parts = [p.strip() for p in re.split(r"\n{2,}|(?<=[.!?])\s+", text or "") if p.strip()]
+        if not parts:
+            return {"chunks": 0, "unique": 0, "max_dup": 0}
+        counts: dict[str, int] = {}
+        for part in parts:
+            key = re.sub(r"\s+", " ", part.lower())[:160]
+            counts[key] = counts.get(key, 0) + 1
+        return {
+            "chunks": len(parts),
+            "unique": len(counts),
+            "max_dup": max(counts.values()) if counts else 0,
+        }
+
+    @staticmethod
+    def _wav_duration_seconds(path: str) -> float:
+        try:
+            with wave.open(path, "rb") as handle:
+                rate = handle.getframerate() or 1
+                return float(handle.getnframes()) / float(rate)
+        except (OSError, wave.Error):
+            return 0.0
 
     def _append_exchange(self, question: str) -> dict:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -2280,19 +2665,84 @@ class ChatWindow(Adw.ApplicationWindow):
             pending["answer"].set_text(label or "Thinking…")
         return False
 
-    def _finish_ask(self, question, pending, data, error) -> bool:
+    def _schedule_ask_received_ack(self) -> None:
+        """Computer bed first, then ~0.5s later acknowledge that RAG search started.
+
+        Uses the same Voice… API as answers (no local espeak bypass).
+        The bed keeps looping under the spoken ack and only stops when answer TTS begins.
+        """
+        phrase = "Got it. Searching the knowledge base."
+        self._last_progress_phrase = phrase
+        epoch = self._ask_epoch
+
+        def work():
+            time.sleep(0.5)
+            if (
+                not self._ask_busy
+                or epoch != self._ask_epoch
+                or (self._ask_pending or {}).get("cancelled")
+            ):
+                return None
+            try:
+                return synthesize_pref(self.client, phrase, self.cfg)
+            except Exception as exc:  # noqa: BLE001
+                return exc
+
+        def done(audio, err) -> bool:
+            if (
+                not self._ask_busy
+                or epoch != self._ask_epoch
+                or (self._ask_pending or {}).get("cancelled")
+            ):
+                return False
+            if err or isinstance(audio, Exception) or not audio:
+                detail = str(err or audio or "speech failed")
+                self._speech_log("ask-ack", False, detail)
+                return False
+            opts = voice_options(self.cfg)
+            self._speech_log(
+                "ask-ack", True, f"{phrase!r} voice={opts.get('voice')!r} bytes={len(audio)}"
+            )
+            self._ask_log(f"ask-ack spoken phrase={phrase!r} voice={opts.get('voice')!r}")
+            self._play_tts_audio(audio, role="status")
+            return False
+
+        run_bg(work, done)
+
+    def _finish_ask(self, question, pending, data, error, epoch=None) -> bool:
+        if pending.get("cancelled") or (
+            epoch is not None and epoch != self._ask_epoch
+        ):
+            pending["live"] = False
+            self._ask_log(f"ask superseded/cancelled question={question!r}")
+            self._chat_transcript(
+                "cancelled",
+                question=question,
+                epoch=epoch,
+                pending_epoch=pending.get("epoch"),
+            )
+            return False
+        if self._ask_pending is not pending:
+            pending["live"] = False
+            return False
         self._ask_busy = False
         self.ask_button.set_sensitive(True)
         pending["live"] = False
-        self._stop_thinking_sound()
         # Keyword (voice) requests are always spoken; typed asks follow the Speak setting.
         was_voice = bool(self._ask_from_voice)
         speak_now = was_voice or self.speak_answer.get_active()
         self._ask_from_voice = False
         if error or not data:
+            self._stop_thinking_sound()
             pending["answer"].set_use_markup(False)
             pending["answer"].set_text(f"Ask failed: {error or 'no result'}")
             self.ask_status.set_text(f"Ask failed: {error or 'no result'}")
+            self._chat_transcript(
+                "error",
+                question=question,
+                error=str(error or "no result"),
+                epoch=epoch,
+            )
             self._reveal_chat()
             return False
         used = selected_sources(data)
@@ -2314,7 +2764,7 @@ class ChatWindow(Adw.ApplicationWindow):
         intent = data.get("local_intent")
         # Only file answers carry sources/context into the next question. Health checks,
         # opened files and chit-chat must not leak their text into an unrelated question.
-        if intent in ("health", "chat"):
+        if intent in ("health", "chat", "clarify"):
             self.ask_paths = []
             self.ask_context = ""
         else:
@@ -2329,10 +2779,51 @@ class ChatWindow(Adw.ApplicationWindow):
         self.context_expander.set_label(f"Context sent to model ({chars} chars)")
         self.context_expander.set_visible(True)
         self.context_view.get_buffer().set_text(context or "(no file context for this answer)")
+        rep = self._repetition_stats(answer)
+        statuses = list(pending.get("status_events") or [])
+        dump_path = self._write_rag_dump(
+            epoch=epoch, question=question, data=data, statuses=statuses
+        )
+        retrieval_query = data.get("retrieval_query")
         self._ask_log(
             f"answer question={question!r} intent={intent or 'files'} "
+            f"retrieval_query={retrieval_query!r} "
             f"reused_context={bool(data.get('reused_context'))} "
-            f"sources={len(used)} context_chars={chars} answer={answer[:120]!r}"
+            f"sources={len(used)} context_chars={chars} answer_chars={len(answer)} "
+            f"rep_chunks={rep['chunks']} rep_unique={rep['unique']} rep_max_dup={rep['max_dup']} "
+            f"rag_dump={dump_path!r} answer={answer[:120]!r}"
+        )
+        all_hits = [self._compact_hit(row) for row in (data.get("results") or []) if isinstance(row, dict)]
+        self._chat_transcript(
+            "answer",
+            question=question,
+            answer=answer,
+            intent=intent or "files",
+            reused_context=bool(data.get("reused_context")),
+            reused_sources=bool(data.get("reused_sources")),
+            grounded=data.get("grounded"),
+            sources=len(used),
+            context_chars=chars,
+            assembled_context=context,
+            mode=data.get("mode"),
+            scope=data.get("scope"),
+            search_again=data.get("search_again"),
+            answer_model=data.get("answer_model"),
+            retrieval_query=retrieval_query,
+            question_for_retrieval=data.get("question_for_retrieval"),
+            fts_tokens=data.get("fts_tokens") or [],
+            subject_tokens=data.get("subject_tokens") or [],
+            citations=data.get("citations") or [],
+            speak_now=bool(speak_now),
+            from_voice=bool(was_voice),
+            epoch=epoch,
+            repetition=rep,
+            selected_paths=list(data.get("selected_paths") or []),
+            selected_hits=[self._compact_hit(row) for row in used],
+            all_hits=all_hits,
+            status_events=statuses,
+            ask_request=pending.get("ask_request"),
+            rag_dump_path=dump_path,
         )
         reuse = []
         if data.get("reused_context"):
@@ -2354,7 +2845,10 @@ class ChatWindow(Adw.ApplicationWindow):
         )
         self._set_step("answer", f"Done · {len(self.ask_paths)} source(s) · {chars} chars")
         if speak_now:
+            # Keep the computer bed rolling until answer audio actually starts.
             self._play_answer(answer, reason="keyword request" if was_voice else "reply")
+        else:
+            self._stop_thinking_sound()
         self.sources_meta.set_text(f"{len(used)} source file(s) used for this answer")
         self._source_rows = used
         self._clear_list(self.sources_box)
@@ -2515,19 +3009,49 @@ class ChatWindow(Adw.ApplicationWindow):
         current = bool(action.get_state().get_boolean())
         self._set_speak_replies(not current)
 
-    def _speak_preview(self, voice: str | None) -> None:
+    def _speak_preview(
+        self,
+        voice: str | None,
+        *,
+        speed: int | None = None,
+        pitch: int | None = None,
+        speaker: int | None = None,
+    ) -> None:
         """Speak a short sample with the given voice (Preferences → Test voice)."""
         sample = f"Hi, I'm {self._wake_word()}. This is how I sound."
+        # Apply the dialog selection into live cfg so Test matches what Save would use.
+        if voice is not None:
+            self.cfg["voice_id"] = str(voice).strip()
+        if speed is not None:
+            self.cfg["voice_speed"] = int(speed)
+        if pitch is not None:
+            self.cfg["voice_pitch"] = int(pitch)
+        if speaker is not None:
+            self.cfg["voice_speaker"] = int(speaker)
+        opts = voice_options(
+            self.cfg, voice=voice, speed=speed, pitch=pitch, speaker=speaker, reload=False
+        )
 
         def work():
-            return self.client.synthesize(sample, voice=voice)
+            return synthesize_pref(
+                self.client,
+                sample,
+                self.cfg,
+                voice=voice,
+                speed=speed,
+                pitch=pitch,
+                speaker=speaker,
+                reload=False,
+            )
 
         def done(audio, err):
             if err or not audio:
                 self._speech_failed("voice test", str(err or "empty audio"))
                 return False
-            self._speech_log("voice test", True, f"{len(audio)} bytes")
-            self._play_mp3(audio)
+            self._speech_log(
+                "voice test", True, f"{len(audio)} bytes voice={opts.get('voice')!r}"
+            )
+            self._play_tts_audio(audio, role="answer")
             return False
 
         run_bg(work, done)
@@ -2677,6 +3201,9 @@ class ChatWindow(Adw.ApplicationWindow):
             pass
 
     def _on_close_request(self, *_args) -> bool:
+        # Kill every mpv/espeak child we started — otherwise speech keeps
+        # playing after the window is gone.
+        self._stop_speech(deaf_seconds=0.0)
         self._stop_thinking_sound()
         self._stop_wake_listen()
         if self._record_proc is not None:
@@ -2703,22 +3230,31 @@ class ChatWindow(Adw.ApplicationWindow):
         """Hard-stop TTS so barge-in can take the mic immediately."""
         proc = self._speech_proc
         self._speech_proc = None
+        status = self._status_speech_proc
+        self._status_speech_proc = None
         self._speaking = False
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=0.8)
-            except (OSError, subprocess.TimeoutExpired):
+        for item in (proc, status):
+            if item is not None and item.poll() is None:
                 try:
-                    proc.kill()
-                except OSError:
-                    pass
+                    item.terminate()
+                    item.wait(timeout=0.8)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        item.kill()
+                    except OSError:
+                        pass
         if deaf_seconds > 0:
             self._deaf_wake_for(deaf_seconds)
 
-    def _tts_playing(self) -> bool:
-        return self._speaking or (
+    def _answer_playing(self) -> bool:
+        """True only while the final answer is speaking (not the RAG ack cue)."""
+        return bool(self._speaking) or (
             self._speech_proc is not None and self._speech_proc.poll() is None
+        )
+
+    def _tts_playing(self) -> bool:
+        return self._answer_playing() or (
+            self._status_speech_proc is not None and self._status_speech_proc.poll() is None
         )
 
     def _own_audio_active(self) -> bool:
@@ -2737,69 +3273,110 @@ class ChatWindow(Adw.ApplicationWindow):
             self._wake_deaf_until = until
 
     def _check_barge_in(self) -> None:
-        """While speaking, listen for user speech after cancelling our own playback.
+        """Interrupt answer TTS only when the user says the wake keyword (not speaker echo)."""
+        # Never cancel RAG search or the ack cue — only the final spoken answer.
+        if self._ask_busy or not self._answer_playing():
+            return
+        now = time.time()
+        # Do not barge-in on the same utterance that started this Ask.
+        if now < float(getattr(self, "_barge_armed_at", 0.0) or 0.0):
+            return
+        # Whisper is slower than the spotter — don't flood the API.
+        if now - float(getattr(self, "_last_barge_check", 0.0) or 0.0) < 0.55:
+            return
+        self._last_barge_check = now
+        ring = self._wake_ring
+        if ring is None:
+            return
 
-        Only interrupt when AEC has a real speaker reference and the residual still
-        looks like near-field speech. HDMI speakers + USB webcam echo used to trip
-        the old thresholds and mute mid-answer.
-        """
+        # Skip template spotter here: it keeps matching the wake word still buffered
+        # in the mic ring from the original request and cuts speech off mid-sentence.
+        # Whisper on a *new* finished burst is the barge-in detector.
+
+        # Primary path (matches normal wake): finished speech burst → Whisper → keyword.
+        burst = completed_burst(
+            ring.snapshot(None),
+            abs_min=getattr(self, "_wake_abs_min", gate_abs_min(False)),
+            quiet_after=0.35,
+            max_seconds=3.5,
+        )
+        if burst is None:
+            return
+        seg, end_age = burst
+        burst_ended_at = now - float(end_age)
+        ask_started = float(getattr(self, "_ask_started_at", 0.0) or 0.0)
+        if ask_started and burst_ended_at < ask_started + 0.8:
+            return
+        # Ignore tiny residual pops from the speakers.
+        try:
+            energy = seg.astype("float64")
+            rms = float((energy * energy).mean() ** 0.5)
+        except Exception:
+            rms = 0.0
+        if rms < 180.0:
+            return
         path = os.path.join(tempfile.gettempdir(), f"marvinos-barge-{uuid.uuid4().hex}.wav")
         try:
-            stats = record_wav(0.45, path, stop_event=self._wake_stop, cancel_echo=True)
-        except Exception:
+            write_wav_s16(path, seg)
+            with open(path, "rb") as handle:
+                text = (self.client.transcribe(handle.read()) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            self._ask_log(f"barge-in whisper err={exc}")
+            return
+        finally:
             try:
                 os.remove(path)
             except OSError:
                 pass
+        if self._ask_busy or not self._answer_playing():
             return
-        if self._wake_stop.is_set():
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        heard = any_keyword_heard(text, self._wake_keywords())
+        if not heard:
             return
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        if not self._tts_playing():
+        # If Whisper only heard our own answer echoing the name, require the
+        # keyword near the start (user barge-in) rather than buried mid-sentence.
+        norm = normalize_spoken(text)
+        key_norm = normalize_spoken(heard)
+        if key_norm and key_norm not in norm[: max(24, len(key_norm) + 8)]:
+            self._ask_log(f"barge-in ignored mid-phrase echo text={text!r}")
             return
-        mic_rms = float(stats.get("mic_rms") or 0.0)
-        ref_rms = float(stats.get("ref_rms") or 0.0)
-        res_rms = float(stats.get("res_rms") or 0.0)
-        cancelled = bool(stats.get("cancelled"))
-        # No usable sink monitor → residual == mic == our own TTS. Never barge-in.
-        if not cancelled or ref_rms < 120.0:
-            return
-        # AEC did not remove the echo — treat as speaker bleed, not a user.
-        if res_rms >= 0.65 * max(mic_rms, 1.0):
-            return
-        # Residual after AEC: TTS echo collapses; near-field speech remains.
-        speech_like = res_rms >= 320.0 and res_rms >= 0.40 * max(mic_rms, 1.0)
-        # Close-talk only when the monitor is loud (we know what we played) and the
-        # mic still dominates after cancellation.
-        close_talk = (
-            mic_rms >= 1000.0
-            and res_rms >= 450.0
-            and mic_rms >= 3.0 * max(ref_rms, 60.0)
-        )
-        if not (speech_like or close_talk):
-            return
+        self._ask_log(f"barge-in keyword={heard!r} text={text!r} (whisper)")
         self._handle_barge_in()
 
     def _handle_barge_in(self) -> None:
+        """Stop spoken/search output immediately and wait for the next voice query."""
         self._wake_busy = True
         self._set_wake_status("Interrupted — listening…")
+        play_wake_ack()
         self._stop_speech(deaf_seconds=0.0)
         self._stop_thinking_sound()
+        # Cancel in-flight Ask so a late stream result cannot speak over the new query.
+        pending = self._ask_pending
+        if pending is not None:
+            pending["cancelled"] = True
+            pending["live"] = False
+        self._ask_epoch += 1
+        self._ask_busy = False
+        self._ask_from_voice = False
+        try:
+            self.ask_button.set_sensitive(True)
+        except Exception:
+            pass
         self._mute_speakers()
         queued = False
         try:
-            command = self._capture_command_text()
+            time.sleep(0.35)
+            command = self._capture_command_text(max_seconds=10.0, require_speech=True)
             if not command:
-                self._set_wake_status("Interrupted, but no follow-up heard")
+                self._set_wake_status("Interrupted — say your next request")
                 return
-            GLib.idle_add(self._apply_wake_command, command)
+            # Strip a leading wake word if they said "Black Box, …" again.
+            keywords = self._wake_keywords()
+            cleaned = strip_any_wake_word(command, keywords) or command
+            if not content_words(cleaned):
+                self._set_wake_status("Interrupted — say your next request")
+                return
+            GLib.idle_add(self._apply_wake_command, cleaned)
             queued = True
         finally:
             self._restore_speakers()
@@ -2927,16 +3504,25 @@ class ChatWindow(Adw.ApplicationWindow):
         )
         cooldown_until = 0.0
         while not self._wake_stop.is_set():
+            # Barge-in only during the final answer — never during search or the ack cue.
+            # Ack speech used to count as TTS and re-open barge-in on the original wake word.
+            barge_window = (
+                bool(self.cfg.get("voice_barge_in", True))
+                and self._answer_playing()
+                and not self._ask_busy
+            )
             if (
                 self._wake_busy
                 or self._wake_train
                 or self._record_proc is not None
-                or self._tts_playing()
-                or self._ask_busy
-                or self._own_audio_active()
+                or (
+                    (self._tts_playing() or self._ask_busy or self._own_audio_active())
+                    and not barge_window
+                )
             ):
                 # Anything that ended while we were busy (our own TTS, the user's command)
-                # must never be re-heard as a new wake attempt.
+                # must never be re-heard as a new wake attempt. Skip this while barge-in
+                # is actively listening for the wake keyword over answer audio.
                 self._ignore_bursts_before = time.time()
             if (
                 self._wake_busy
@@ -2946,13 +3532,11 @@ class ChatWindow(Adw.ApplicationWindow):
             ):
                 time.sleep(0.2)
                 continue
-            if self._tts_playing():
-                if bool(self.cfg.get("voice_barge_in", False)):
-                    self._check_barge_in()
-                else:
-                    time.sleep(0.15)
+            if barge_window:
+                # Mid-answer wake word pauses output and listens for the next query.
+                self._check_barge_in()
                 continue
-            if self._ask_busy or self._own_audio_active():
+            if self._tts_playing() or self._ask_busy or self._own_audio_active():
                 time.sleep(0.25)
                 continue
             if time.time() < cooldown_until:
@@ -3089,7 +3673,7 @@ class ChatWindow(Adw.ApplicationWindow):
         self._speaking = True
 
         def work():
-            return self.client.synthesize(spoken, voice=self._voice_id())
+            return synthesize_pref(self.client, spoken, self.cfg)
 
         def done(audio, err):
             if err or not audio:
@@ -3097,34 +3681,13 @@ class ChatWindow(Adw.ApplicationWindow):
                 self._speech_failed("wake greeting", err or "empty audio")
                 done_cb()
                 return False
-            self._speech_log("wake greeting", True, f"{len(audio)} bytes")
-            if self._speech_proc is not None and self._speech_proc.poll() is None:
-                self._speech_proc.terminate()
-            path = os.path.join(tempfile.gettempdir(), f"marvinos-tts-{uuid.uuid4().hex}.mp3")
-            with open(path, "wb") as handle:
-                handle.write(audio)
-            proc = subprocess.Popen(
-                ["mpv", "--no-video", "--really-quiet", *echo_playback_args(), path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            opts = voice_options(self.cfg)
+            self._speech_log(
+                "wake greeting",
+                True,
+                f"{len(audio)} bytes voice={opts.get('voice')!r}",
             )
-            self._speech_proc = proc
-
-            def cleanup():
-                try:
-                    proc.wait()
-                finally:
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-                    if self._speech_proc is proc:
-                        self._speech_proc = None
-                    self._speaking = False
-                    self._deaf_wake_for(0.5)
-                    done_cb()
-
-            threading.Thread(target=cleanup, daemon=True).start()
+            self._play_tts_audio(audio, role="answer", on_done=done_cb)
             return False
 
         run_bg(work, done)
@@ -3480,31 +4043,46 @@ class ChatWindow(Adw.ApplicationWindow):
         return False
 
     def _start_thinking_sound(self) -> None:
-        self._stop_thinking_sound()
+        # Restart only the bed — never kill the ack cue that may be speaking over it.
+        self._stop_thinking_sound(also_status=False)
+        # Wake capture mutes the default sink; Ask must unmute before the bed plays.
+        if getattr(self, "_wake_muted_by_us", False):
+            self._restore_speakers()
+        ensure_playback_audible()
         path = ensure_thinking_loop()
-        if not os.path.isfile(path):
+        if not path or not os.path.isfile(path) or os.path.getsize(path) < 1000:
+            self._ask_log(f"thinking loop missing path={path!r}")
             return
         self._deaf_wake_for(0.5)
-        try:
-            self._thinking_proc = subprocess.Popen(
-                ["mpv", "--no-video", "--really-quiet", "--loop=inf", f"--volume=70", path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            self._thinking_proc = play_wav(path)
+        # Prefer the default sink for the bed — EC-only routing was inaudible for
+        # some HDMI setups even when Piper TTS on EC could be heard.
+        proc = play_wav(path, loop=True, prefer_default=True)
+        if proc is None:
+            self._ask_log("thinking loop start failed: no player")
+            return
+        self._thinking_proc = proc
+        self._ask_log(
+            f"thinking loop started path={path} pid={proc.pid} "
+            f"prefer_default=1 muted={sink_is_muted()}"
+        )
 
-    def _stop_thinking_sound(self) -> None:
+    def _stop_thinking_sound(self, *, also_status: bool = True) -> None:
         proc = self._thinking_proc
         self._thinking_proc = None
-        if proc is None:
-            return
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        items = [proc]
+        if also_status:
+            status = self._status_speech_proc
+            self._status_speech_proc = None
+            items.append(status)
+        for item in items:
+            if item is None:
+                continue
+            if item.poll() is None:
+                item.terminate()
+                try:
+                    item.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    item.kill()
         # Brief settle so the last computing chirp is not transcribed as speech.
         self._deaf_wake_for(0.8)
 
@@ -3576,7 +4154,7 @@ class ChatWindow(Adw.ApplicationWindow):
         buf.insert(end, prefix + text)
 
     def _voice_id(self) -> str | None:
-        return str(self.cfg.get("voice_id") or "").strip() or None
+        return str(voice_options(self.cfg).get("voice") or "").strip() or None
 
     def _speech_log(self, reason: str, ok: bool, detail: str) -> None:
         """Append one line per speech attempt to ~/.local/state/marvinos/speech.log."""
@@ -3599,44 +4177,132 @@ class ChatWindow(Adw.ApplicationWindow):
     def _play_answer(self, text: str, reason: str = "reply") -> None:
         spoken = speakable(text)
         if not spoken:
+            self._stop_thinking_sound()
             self._speech_log(reason, False, "nothing speakable in the answer")
+            self._chat_transcript("speech_skip", reason=reason, detail="nothing speakable")
             return
-        limit = 2500
-        truncated = len(spoken) > limit
-        spoken = spoken[:limit]
-        # Hold wake listening through TTS fetch + playback so we never hear ourselves.
-        self._speaking = True
+        # Unified voice API — same Voice… path as acks / Test / wake.
+        # Closing the chat window stops playback via _on_close_request → _stop_speech.
+        # Re-merge disk prefs so a Save in Files (or a prior Test) is honored.
+        try:
+            disk = load_config()
+            for key in ("voice_id", "voice_speed", "voice_pitch", "voice_speaker"):
+                if key in disk:
+                    self.cfg[key] = disk[key]
+        except Exception:
+            pass
+        rep = self._repetition_stats(spoken)
+        opts = voice_options(self.cfg, reload=False)
+        self._ask_log(
+            f"speech-render reason={reason!r} chars={len(spoken)} "
+            f"voice={opts.get('voice')!r} speed={opts.get('speed')} "
+            f"rep_max_dup={rep['max_dup']} text={spoken[:160]!r}"
+        )
+        self._chat_transcript(
+            "speech_render",
+            reason=reason,
+            spoken=spoken,
+            truncated=False,
+            full_answer_chars=len(text or ""),
+            repetition=rep,
+            voice=opts.get("voice"),
+            voice_speed=opts.get("speed"),
+            voice_pitch=opts.get("pitch"),
+            voice_speaker=opts.get("speaker"),
+        )
 
         def work():
-            return self.client.synthesize(spoken, voice=self._voice_id())
+            return synthesize_pref(self.client, spoken, self.cfg, reload=True)
 
         def done(audio, err):
             if err or not audio:
-                self._speaking = False
+                self._stop_thinking_sound()
                 self._deaf_wake_for(0.5)
-                self._speech_failed(reason, str(err or "empty audio"))
+                self._speech_failed(reason, str(err or "speech failed"))
+                self._chat_transcript(
+                    "speech_error", reason=reason, detail=str(err or "speech failed")
+                )
                 return False
-            self._speech_log(reason, True, f"{len(audio)} bytes")
-            self._play_mp3(audio)
-            if truncated:
-                self.notify("Spoke the first part of a long answer")
+            self._speech_log(
+                reason, True, f"tts bytes={len(audio)} voice={opts.get('voice')!r}"
+            )
+            self._play_tts_audio(audio, role="answer")
             return False
 
         run_bg(work, done)
 
-    def _play_mp3(self, audio: bytes) -> None:
-        if self._speech_proc is not None and self._speech_proc.poll() is None:
-            self._speech_proc.terminate()
-        path = os.path.join(tempfile.gettempdir(), f"marvinos-tts-{uuid.uuid4().hex}.mp3")
+    def _play_tts_audio(
+        self,
+        audio: bytes,
+        *,
+        role: str = "answer",
+        on_done=None,
+    ) -> None:
+        """Play TTS bytes from the unified voice API (answer or status/ack)."""
+        if not audio:
+            if on_done:
+                on_done()
+            return
+        if getattr(self, "_wake_muted_by_us", False):
+            self._restore_speakers()
+        ensure_playback_audible()
+        # Answer role stops the thinking bed and owns barge-in; status rides over the bed.
+        if role == "answer":
+            self._stop_thinking_sound()
+            if self._status_speech_proc is not None and self._status_speech_proc.poll() is None:
+                try:
+                    self._status_speech_proc.terminate()
+                except OSError:
+                    pass
+                self._status_speech_proc = None
+            if self._speech_proc is not None and self._speech_proc.poll() is None:
+                try:
+                    self._speech_proc.terminate()
+                except OSError:
+                    pass
+            self._speaking = True
+            self._barge_armed_at = max(self._barge_armed_at, time.time() + 1.2)
+        ext = "mp3" if audio[:3] == b"ID3" or audio[:2] == b"\xff\xfb" else "wav"
+        path = os.path.join(
+            tempfile.gettempdir(), f"marvinos-tts-{uuid.uuid4().hex}.{ext}"
+        )
         with open(path, "wb") as handle:
             handle.write(audio)
-        self._speaking = True
-        proc = subprocess.Popen(
-            ["mpv", "--no-video", "--really-quiet", *echo_playback_args(), path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self._speech_proc = proc
+        proc = None
+        for extra in (echo_playback_args(), []):
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "mpv",
+                        "--no-video",
+                        "--really-quiet",
+                        "--volume=100",
+                        "--audio-channels=stereo",
+                        *extra,
+                        path,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                break
+            except OSError:
+                proc = None
+        if proc is None:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            if role == "answer":
+                self._speaking = False
+                self._speech_failed("playback", "mpv failed to start")
+            if on_done:
+                on_done()
+            return
+        force_sink_input_audible(proc)
+        if role == "answer":
+            self._speech_proc = proc
+        else:
+            self._status_speech_proc = proc
 
         def cleanup():
             try:
@@ -3646,13 +4312,96 @@ class ChatWindow(Adw.ApplicationWindow):
                     os.remove(path)
                 except OSError:
                     pass
-                # Echo / room decay after the spoken answer (often includes our name).
+                self._deaf_wake_for(2.0 if role == "answer" else 0.5)
+                if role == "answer":
+                    self._speaking = False
+                    if self._speech_proc is proc:
+                        self._speech_proc = None
+                elif self._status_speech_proc is proc:
+                    self._status_speech_proc = None
+                if on_done:
+                    GLib.idle_add(lambda: (on_done(), False)[1])
+
+        threading.Thread(target=cleanup, daemon=True).start()
+
+    def _play_answer_wav(
+        self, path: str, *, reason: str = "reply", duration_sec: float = 0.0
+    ) -> None:
+        """Play a pre-rendered answer WAV once; stop the computer bed as speech starts."""
+        if self._speech_proc is not None and self._speech_proc.poll() is None:
+            try:
+                self._speech_proc.terminate()
+            except OSError:
+                pass
+        if getattr(self, "_wake_muted_by_us", False):
+            self._restore_speakers()
+        ensure_playback_audible()
+        self._speaking = True
+        self._stop_thinking_sound()
+        if self._status_speech_proc is not None and self._status_speech_proc.poll() is None:
+            try:
+                self._status_speech_proc.terminate()
+            except OSError:
+                pass
+            self._status_speech_proc = None
+        # Never loop spoken answers — bed uses loop=True on a separate process.
+        proc = play_wav(path, loop=False, prefer_default=True)
+        if proc is None:
+            self._speaking = False
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            self._speech_failed("playback", "mpv failed to start")
+            self._chat_transcript("speech_error", reason=reason, detail="mpv failed to start")
+            return
+        self._speech_proc = proc
+        started = time.time()
+        self._ask_log(
+            f"speech-start reason={reason!r} pid={proc.pid} duration_sec={duration_sec:.1f} loop=no"
+        )
+        self._chat_transcript(
+            "speech_start",
+            reason=reason,
+            pid=proc.pid,
+            duration_sec=duration_sec,
+            loop=False,
+            path=path,
+        )
+        self._barge_armed_at = max(self._barge_armed_at, time.time() + 1.2)
+
+        def cleanup():
+            rc = None
+            try:
+                rc = proc.wait()
+            finally:
+                elapsed = time.time() - started
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
                 self._deaf_wake_for(2.0)
                 self._speaking = False
                 if self._speech_proc is proc:
                     self._speech_proc = None
+                self._ask_log(
+                    f"speech-end reason={reason!r} pid={proc.pid} rc={rc} "
+                    f"elapsed_sec={elapsed:.1f} expected_sec={duration_sec:.1f}"
+                )
+                self._chat_transcript(
+                    "speech_end",
+                    reason=reason,
+                    pid=proc.pid,
+                    returncode=rc,
+                    elapsed_sec=elapsed,
+                    expected_sec=duration_sec,
+                )
 
         threading.Thread(target=cleanup, daemon=True).start()
+
+    def _play_mp3(self, audio: bytes) -> None:
+        """Back-compat alias — all TTS playback goes through ``_play_tts_audio``."""
+        self._play_tts_audio(audio, role="answer")
 
     def clear_ask(self) -> None:
         self.ask_history = []

@@ -62,9 +62,24 @@ def load() -> dict:
     data.setdefault("wake_listen", True)
     # Speak every answer aloud (menu / Speak checkbox). Voice requests always speak.
     data["speak_replies"] = bool(data.get("speak_replies", False))
-    # TTS voice id from the speech service (e.g. "piper:en_US-libritts_r-medium").
-    # Empty means the speech service default.
+    # TTS voice id from the speech service (e.g. "piper:en_US-libritts_r-medium",
+    # "espeak:en-us"). Empty means the speech service default.
     data["voice_id"] = str(data.get("voice_id") or "").strip()
+    # espeak-ng / Piper rate (espeak -s; Piper length-scale ≈ 175/speed). 80–450.
+    try:
+        data["voice_speed"] = max(80, min(450, int(data.get("voice_speed") or 175)))
+    except (TypeError, ValueError):
+        data["voice_speed"] = 175
+    # espeak-ng pitch (-p). 0–99. Ignored by Piper.
+    try:
+        data["voice_pitch"] = max(0, min(99, int(data.get("voice_pitch") or 50)))
+    except (TypeError, ValueError):
+        data["voice_pitch"] = 50
+    # Piper multi-speaker id (0-based). Ignored by espeak / single-speaker models.
+    try:
+        data["voice_speaker"] = max(0, int(data.get("voice_speaker") or 0))
+    except (TypeError, ValueError):
+        data["voice_speaker"] = 0
     data.setdefault("wake_aliases", [])
     data.setdefault("wake_train_count", 5)
     # One-time default: read hostname only when wake_word has never been set.
@@ -392,20 +407,16 @@ def load_ollama_gpus() -> dict:
         data = {}
     if not isinstance(data, dict):
         data = {}
+    # UUID-only merge: never inherit prefs from a vacated PCI slot index.
     saved = {
         str(item.get("uuid") or ""): item
         for item in (data.get("gpus") or [])
-        if isinstance(item, dict)
-    }
-    saved_by_index = {
-        int(item["index"]): item
-        for item in (data.get("gpus") or [])
-        if isinstance(item, dict) and item.get("index") is not None
+        if isinstance(item, dict) and item.get("uuid")
     }
     hardware = detect_nvidia_gpus()
     gpus: list[dict] = []
     for ord_i, hw in enumerate(hardware):
-        prev = saved.get(hw["uuid"]) or saved_by_index.get(int(hw["index"])) or {}
+        prev = saved.get(hw["uuid"]) or {}
         enabled = bool(prev["enabled"]) if "enabled" in prev else True
         mem = int(hw.get("memory_mib") or 0)
         if any(k in prev for k in ("text", "rag", "vision")):

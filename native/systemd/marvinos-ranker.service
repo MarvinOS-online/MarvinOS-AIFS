@@ -1,0 +1,17 @@
+[Unit]
+Description=MarvinOS Ranker (localhost :8091)
+After=network-online.target ollama.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
+User=root
+Group=root
+ExecStart=/opt/marvinos/native/bin/run-ranker.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=marvinos.target

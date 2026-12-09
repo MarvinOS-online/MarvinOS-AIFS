@@ -6,6 +6,7 @@ Wants=marvinos-qdrant.service ollama.service
 [Service]
 Type=simple
 EnvironmentFile=-/etc/marvinos/system.env
+EnvironmentFile=-/etc/marvinos/peer.env
 User=root
 Group=root
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN

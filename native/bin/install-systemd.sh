@@ -526,11 +526,23 @@ if id -u ollama >/dev/null 2>&1; then
   chown -R ollama:ollama /var/lib/marvinos/ollama
 fi
 
-# Qdrant config (key from secrets; file readable by marvinos group only)
+# Qdrant config (key from secrets; file readable by marvinos group only).
+# Thread budgets are sized from host CPU; tune-rag-performance.py re-applies
+# after setup with the same formula and patches live collections.
+QDRANT_CPUS="$(nproc 2>/dev/null || echo 4)"
+QDRANT_SEARCH_THREADS=$(( QDRANT_CPUS / 2 ))
+if [ "${QDRANT_SEARCH_THREADS}" -lt 2 ]; then QDRANT_SEARCH_THREADS=2; fi
+if [ "${QDRANT_SEARCH_THREADS}" -gt 16 ]; then QDRANT_SEARCH_THREADS=16; fi
+QDRANT_OPT_THREADS=$(( QDRANT_CPUS / 4 ))
+if [ "${QDRANT_OPT_THREADS}" -lt 1 ]; then QDRANT_OPT_THREADS=1; fi
+if [ "${QDRANT_OPT_THREADS}" -gt 8 ]; then QDRANT_OPT_THREADS=8; fi
 cat > /etc/marvinos/qdrant.yaml <<EOF
 log_level: INFO
 storage:
   storage_path: /var/lib/marvinos/qdrant/storage
+  performance:
+    max_search_threads: ${QDRANT_SEARCH_THREADS}
+    max_optimization_threads: ${QDRANT_OPT_THREADS}
 service:
   host: 127.0.0.1
   http_port: 6333
@@ -550,6 +562,8 @@ Environment=HOME=/usr/share/ollama
 # Prefer keeping interactive answer models resident; indexing uses short keep_alive.
 # No OLLAMA_MAX_LOADED_MODELS: Ollama's scheduler checks free VRAM before each load
 # and evicts idle models as needed.
+# GPU-only inference is enforced in marvinos_common.ollama_client (num_gpu=999)
+# so models fail hard instead of spilling layers into system RAM/CPU.
 Environment=OLLAMA_KEEP_ALIVE=15m
 EOF
 
@@ -567,9 +581,11 @@ cp -a --remove-destination "${STACK_ROOT}/native/systemd/"*.service "${STACK_ROO
 if [ "$(realpath -m "${STACK_ROOT}")" != "/opt/marvinos" ]; then
   install -m 0755 "${STACK_ROOT}/native/bin/apply-ollama-gpus.sh" /opt/marvinos/native/bin/apply-ollama-gpus.sh
   install -m 0755 "${STACK_ROOT}/native/bin/bench-rag-parallel.py" /opt/marvinos/native/bin/bench-rag-parallel.py
+  install -m 0755 "${STACK_ROOT}/native/bin/tune-rag-performance.py" /opt/marvinos/native/bin/tune-rag-performance.py
 else
   chmod 0755 "${STACK_ROOT}/native/bin/apply-ollama-gpus.sh"
   chmod 0755 "${STACK_ROOT}/native/bin/bench-rag-parallel.py"
+  chmod 0755 "${STACK_ROOT}/native/bin/tune-rag-performance.py"
 fi
 # Fix ExecStart paths already use /opt/marvinos — ensure STACK_ROOT is /opt/marvinos
 if [ "${STACK_ROOT}" != "/opt/marvinos" ]; then

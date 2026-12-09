@@ -20,6 +20,17 @@ button:disabled{opacity:.45;cursor:not-allowed}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 button.primary:hover:not(:disabled){background:var(--accent2)}
 button.danger{background:#3a1d22;border-color:#742d37;color:#ffb4b4}
+button.drive-health-ok{background:#1b5e20;border-color:#2e7d32;color:#e8f5e9;font-weight:600}
+button.drive-health-warn{background:#f9a825;border-color:#f57f17;color:#1a1200;font-weight:600}
+button.drive-health-fail{background:#c62828;border-color:#b71c1c;color:#ffebee;font-weight:600}
+button.pause-indexing-run{background:#1b5e20;border-color:#2e7d32;color:#e8f5e9;font-weight:600}
+button.pause-indexing-paused{background:#c62828;border-color:#b71c1c;color:#ffebee;font-weight:600}
+button.pause-indexing-busy{background:#f9a825;border-color:#f57f17;color:#1a1200;font-weight:600}
+button.ops-health-ok{background:#1b5e20;border-color:#2e7d32;color:#e8f5e9;font-weight:600}
+button.ops-health-warn{background:#f9a825;border-color:#f57f17;color:#1a1200;font-weight:600}
+button.ops-health-fail{background:#c62828;border-color:#b71c1c;color:#ffebee;font-weight:600}
+button.failed-queue-ok{background:#1b5e20;border-color:#2e7d32;color:#e8f5e9;font-weight:600}
+button.failed-queue-fail{background:#c62828;border-color:#b71c1c;color:#ffebee;font-weight:600}
 input,select,textarea{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:7px 10px}
 input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
 a{color:var(--accent);text-decoration:none}
@@ -130,7 +141,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
     <span class="small muted" id="header-status">checking…</span>
     <span class="badge accent" id="host-badge">host</span>
     <div class="spacer"></div>
-    <button id="failed-btn" title="Inspect failed queue attempts and reprocess selected or all items">Failed queue</button>
+    <button id="failed-btn" class="failed-queue-ok" title="Inspect unacknowledged failed queue items; acknowledge ones that cannot be reprocessed">Failed queue</button>
     <button id="ops-btn" title="Queues, GPUs, Ollama endpoints, bottlenecks, and service logs">Ops insights</button>
     <button id="drives-btn" title="SMART health and errors for every drive on this machine">Drive health</button>
     <button id="pause-btn" title="Pause or resume indexer services">Pause indexing</button>
@@ -150,6 +161,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
         <button data-act="speak" id="menu-speak">Speak replies: off</button>
         <button data-act="dirs">Directory setup…</button>
         <button data-act="conn">Connection…</button>
+        <button data-act="voice">Voice…</button>
         <hr>
         <button data-act="logout">Sign out</button>
       </div>
@@ -173,56 +185,33 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
   </section>
 
   <main class="workspace">
-    <!-- FILES VIEW (mirrors FilesWindow) -->
+    <!-- FILES VIEW (mirrors FilesWindow: NL search box + Voice/Search; Q&A Ask is Chat-only) -->
     <section class="view" id="view-files">
-      <div class="conv-card" id="files-conv">
-        <div class="muted small">Answers show up here.</div>
-      </div>
       <div class="files-grid">
         <div class="pane">
           <div><strong>Ask your files</strong></div>
-          <div class="row" style="align-items:stretch">
-            <textarea id="ask-input" style="flex:1;min-height:68px;resize:vertical" placeholder="Ask a question about your files… (Ctrl+Enter)"></textarea>
-            <div style="display:flex;flex-direction:column;gap:6px">
-              <button id="ask-voice-btn" type="button" title="Record speech into this box">Voice</button>
-              <button class="primary" id="ask-search-box-btn" type="button" title="Search files for the text in this box">Search</button>
-              <label class="small muted"><input type="checkbox" id="ask-speak"> Speak</label>
-            </div>
+          <textarea id="ask-input" style="width:100%;min-height:68px;resize:vertical" placeholder="Describe what to find… (Ctrl+Enter to search)"></textarea>
+          <div class="row">
+            <button id="ask-voice-btn" type="button" title="Record speech into this box">Voice</button>
+            <button class="primary" id="ask-search-box-btn" type="button" title="Search files for the text in this box">Search</button>
           </div>
           <div class="row">
             <select id="ask-mode">
-              <option value="both">Both (filesystem + RAG)</option>
-              <option value="filesystem">Filesystem</option>
+              <option value="filesystem" selected>Filesystem</option>
               <option value="rag">RAG</option>
+              <option value="both">Both</option>
             </select>
             <select id="ask-scope">
               <option value="local">This machine</option>
               <option value="fleet">All fleet hosts</option>
             </select>
+            <label class="small muted"><input type="checkbox" id="ask-rank" checked> Rank</label>
+            <label class="small muted"><input type="checkbox" id="use-result-cap"> Use result cap (<span id="cap-val">50</span>)</label>
             <label class="small muted"><input type="checkbox" id="ask-search-again"> Search again</label>
-            <button class="primary" id="ask-btn" type="button">Ask</button>
             <button id="ask-clear-btn" type="button">Clear context</button>
             <span class="small muted" id="ask-step"></span>
           </div>
-
-          <hr style="border:0;border-top:1px solid var(--border);margin:2px 0">
-          <div><strong>Search</strong></div>
-          <form class="row" id="search-form">
-            <input id="search-q" style="flex:1;min-width:160px" placeholder="Search files by keyword, topic, or description…">
-            <select id="search-mode">
-              <option value="both">Both</option>
-              <option value="filesystem">Filesystem</option>
-              <option value="rag">RAG</option>
-            </select>
-            <select id="search-scope">
-              <option value="local">This machine</option>
-              <option value="fleet">All fleet hosts</option>
-            </select>
-            <button class="primary" type="submit">Search</button>
-          </form>
           <div class="row small muted" id="media-filters">
-            <label><input type="checkbox" id="use-result-cap" checked> Use result cap (<span id="cap-val">50</span>)</label>
-            <span>·</span>
             <label><input type="checkbox" value="document"> Docs</label>
             <label><input type="checkbox" value="text"> Text</label>
             <label><input type="checkbox" value="image"> Images</label>
@@ -277,11 +266,11 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
   </main>
 </div>
 
-<!-- MODAL: CONNECTION / PREFERENCES (exact parity with desktop Connection… + Chat Preferences) -->
+<!-- MODAL: CONNECTION (parity with desktop Connection…) -->
 <div class="modal-bg hidden" id="modal-conn">
   <div class="modal">
     <div class="modal-head">
-      <strong>Connection &amp; Preferences</strong>
+      <strong>Connection</strong>
       <div class="spacer"></div>
       <button onclick="closeModal('modal-conn')">Close</button>
     </div>
@@ -292,11 +281,6 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
           <label class="small muted">Search result cap (1–5000): <input id="pref-cap" type="number" min="1" max="5000" value="50" style="width:90px"></label>
           <label class="small muted">Assistant / wake name: <input id="pref-wake" placeholder="Marvin" style="width:170px"></label>
         </div>
-        <div class="row">
-          <label class="small muted">Voice: <select id="pref-voice" style="min-width:260px"><option value="">Default</option></select></label>
-          <button id="pref-voice-test" type="button">Test voice</button>
-        </div>
-        <div class="small muted" id="pref-voice-status"></div>
       </div>
 
       <div class="section-box">
@@ -345,7 +329,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
             <button id="fg-inv-btn" type="button">Invite to group</button>
           </div>
           <div class="row">
-            <input id="fg-join-prov" placeholder="Any thick host (e.g. 10.9.0.132)" style="flex:1;min-width:160px">
+            <input id="fg-join-prov" placeholder="Any thick host (e.g. 192.168.1.10)" style="flex:1;min-width:160px">
             <input id="fg-join-code" placeholder="Group invite code" style="width:160px">
             <input id="fg-join-my-url" placeholder="My thick URL (if thick)" style="width:190px">
             <button class="primary" id="fg-join-btn" type="button">Join group</button>
@@ -369,7 +353,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
         <div id="peer-list" style="display:flex;flex-direction:column;gap:6px"></div>
         <div class="small" style="margin-top:4px"><strong>Use another host's GPUs (enter its pairing code)</strong></div>
         <div class="row">
-          <input id="peer-join-host" placeholder="Provider host (e.g. omen.marvinos.online)" style="flex:1;min-width:200px">
+          <input id="peer-join-host" placeholder="Provider host (e.g. provider.example.lan)" style="flex:1;min-width:200px">
           <input id="peer-join-code" placeholder="Pairing code (MVO-XXXX-XXXX)" style="width:200px">
           <button class="primary" id="peer-join-btn" type="button">Join</button>
         </div>
@@ -380,6 +364,37 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
         <label class="small hidden" id="peer-gpu-only-wrap"><input type="checkbox" id="peer-gpu-only"> Add GPUs only (keep the current primary provider for Qdrant, Whisper and TTS)</label>
         <div class="small" style="margin-top:4px"><strong>GPUs this host can use (linked hosts)</strong></div>
         <div id="peer-links" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: VOICE (parity with desktop Voice…) -->
+<div class="modal-bg hidden" id="modal-voice">
+  <div class="modal" style="max-width:560px">
+    <div class="modal-head">
+      <strong>Voice</strong>
+      <div class="spacer"></div>
+      <button onclick="closeModal('modal-voice')">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="section-box">
+        <strong>Text-to-speech</strong>
+        <div class="small muted">Replies use this voice when Speak replies is on, or for keyword / dictated asks.</div>
+        <div class="row">
+          <label class="small muted">Voice: <select id="pref-voice" style="min-width:260px"><option value="">Default</option></select></label>
+          <button id="pref-voice-test" type="button">Test voice</button>
+        </div>
+        <div class="row">
+          <label class="small muted">Rate: <input id="pref-voice-speed" type="number" min="80" max="450" value="175" style="width:70px" title="espeak words/min; Piper length-scale ≈ 175/rate"></label>
+          <label class="small muted">Pitch (espeak): <input id="pref-voice-pitch" type="number" min="0" max="99" value="50" style="width:60px"></label>
+          <label class="small muted">Piper speaker #: <input id="pref-voice-speaker" type="number" min="0" max="903" value="0" style="width:70px" title="Multi-speaker Piper models only"></label>
+        </div>
+        <div class="small muted" id="pref-voice-status"></div>
+        <div class="row">
+          <div class="spacer"></div>
+          <button class="primary" id="voice-save-btn" type="button">Save</button>
+        </div>
       </div>
     </div>
   </div>
@@ -411,7 +426,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
 
 <!-- MODAL: FAILED QUEUE -->
 <div class="modal-bg hidden" id="modal-failed">
-  <div class="modal" style="max-width:940px">
+  <div class="modal" style="max-width:980px">
     <div class="modal-head">
       <strong>Failed queue</strong>
       <span class="small muted" id="failed-summary">Loading…</span>
@@ -420,12 +435,21 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
       <button onclick="closeModal('modal-failed')">Close</button>
     </div>
     <div class="modal-body">
+      <div class="row" style="margin-bottom:8px">
+        <span class="small muted">Show:</span>
+        <button id="failed-view-active" type="button" class="primary">Unacknowledged</button>
+        <button id="failed-view-acked" type="button">Acknowledged</button>
+      </div>
       <div class="row">
         <input id="failed-filter" style="flex:1;min-width:200px" placeholder="Filter by file, path, type, or error…">
         <button id="failed-select-all" type="button">Select all</button>
         <button id="failed-select-none" type="button">Select none</button>
         <button class="primary" id="failed-reprocess-sel" type="button" disabled>Reprocess selected</button>
         <button id="failed-reprocess-all" type="button" disabled>Reprocess all</button>
+        <button id="failed-ack-sel" type="button" disabled title="Mark selected failures as acknowledged (hide from active list)">Acknowledge selected</button>
+        <button id="failed-ack-all" type="button" disabled>Acknowledge all</button>
+        <button id="failed-unack-sel" type="button" disabled class="hidden" title="Move selected acknowledged items back into the active failed queue">Unacknowledge selected</button>
+        <button id="failed-unack-all" type="button" disabled class="hidden">Unacknowledge all</button>
       </div>
       <div id="failed-list" style="display:flex;flex-direction:column;gap:6px"></div>
     </div>
@@ -438,10 +462,16 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
     <div class="modal-head">
       <strong>Ops insights</strong>
       <div class="spacer"></div>
+      <button id="ops-log-health-clear-btn" type="button" title="Acknowledge current log issues; only newer warnings/errors re-arm the button">Clear warnings / errors</button>
       <button id="ops-refresh-btn" type="button">Refresh</button>
       <button onclick="closeModal('modal-ops')">Close</button>
     </div>
     <div class="modal-body">
+      <div class="section-box" id="ops-log-health-box">
+        <strong>Log health</strong>
+        <div class="small muted" id="ops-log-health-meta">Scanning…</div>
+        <pre class="codebox mono" id="ops-log-health-report">Loading…</pre>
+      </div>
       <pre class="codebox mono" id="ops-report">Loading…</pre>
       <div class="row">
         <strong class="small">Service logs</strong>
@@ -467,6 +497,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
       <strong>Drive health</strong>
       <span class="small muted" id="drives-meta"></span>
       <div class="spacer"></div>
+      <button id="drives-clear-btn" type="button" title="Silence all current non-critical SMART warnings">Clear warnings</button>
       <button id="drives-refresh-btn" type="button">Refresh</button>
       <button onclick="closeModal('modal-drives')">Close</button>
     </div>
@@ -595,6 +626,7 @@ $('menu-drop').addEventListener('click', e=>{
   else if(a==='speak') setSpeakReplies(!getSpeakReplies());
   else if(a==='dirs') openDirsModal();
   else if(a==='conn') openConnModal();
+  else if(a==='voice') openVoiceModal();
   else if(a==='rebuild-fsi') runRebuild('fsi');
   else if(a==='rebuild-rag') runRebuild('rag');
   else if(a==='rebuild-both') runRebuild('both');
@@ -618,11 +650,118 @@ function fmtElapsed(s){
   const m = Math.floor(s/60), sec = s%60;
   return m ? `${m}m ${sec}s` : `${sec}s`;
 }
+let pauseBusy = false;
+let pauseTarget = null; // true=stopping/paused, false=starting/running, null=idle
+function applyPauseButton(paused, busy){
+  const btn = $('pause-btn');
+  if(!btn) return;
+  if(busy === undefined) busy = pauseBusy;
+  pauseBusy = !!busy;
+  btn.classList.remove('pause-indexing-run','pause-indexing-paused','pause-indexing-busy');
+  if(pauseBusy){
+    const stopping = !!paused; // target paused => Stopping…
+    btn.disabled = true;
+    btn.textContent = stopping ? 'Stopping indexing…' : 'Starting indexing…';
+    btn.classList.add('pause-indexing-busy');
+    btn.title = stopping ? 'Stopping indexer services…' : 'Starting indexer services…';
+    return;
+  }
+  indexingPaused = !!paused;
+  btn.disabled = false;
+  btn.textContent = indexingPaused ? 'Resume indexing' : 'Pause indexing';
+  if(indexingPaused){
+    btn.classList.add('pause-indexing-paused');
+    btn.title = 'Indexing is paused (red). Click to resume FS / RAG / vision indexers.';
+  }else{
+    btn.classList.add('pause-indexing-run');
+    btn.title = 'Indexing is running (green). Click to pause FS / RAG / vision indexers.';
+  }
+}
+let opsLogHealth = {assessment:'ok'};
+function formatOpsLogHealth(data){
+  const d = data || {};
+  const lines = [];
+  lines.push(`Assessment: ${d.assessment || 'ok'}`);
+  lines.push(`Scanned: ${d.scanned_at || '—'}`);
+  lines.push(d.summary || '');
+  lines.push('');
+  const byFile = d.by_file || [];
+  if(byFile.length){
+    lines.push('== By log file ==');
+    for(const row of byFile){
+      lines.push(`  ${row.name}: ${Number(row.errors||0)} error(s), ${Number(row.warnings||0)} warning(s)`);
+    }
+    lines.push('');
+  }
+  const samples = d.samples || [];
+  if(samples.length){
+    lines.push('== Recent WARNING / ERROR lines ==');
+    for(const item of samples){
+      lines.push(`[${String(item.level||'?').toUpperCase()}] ${item.log || '?'}`);
+      lines.push(`  ${item.line || ''}`);
+    }
+  }else if((d.assessment||'ok') === 'ok'){
+    lines.push('No warning or error lines in the scanned log tails.');
+  }
+  return lines.join('\n').trim();
+}
+function applyOpsHealthButton(assessment, data){
+  const btn = $('ops-btn');
+  if(!btn) return;
+  const a = assessment || 'ok';
+  btn.classList.remove('ops-health-ok','ops-health-warn','ops-health-fail');
+  let tip = 'Service logs look healthy (no recent warnings/errors)';
+  if(a === 'ok') btn.classList.add('ops-health-ok');
+  else if(a === 'warning'){
+    btn.classList.add('ops-health-warn');
+    tip = 'Warnings found in service logs — click for a summary';
+  }else{
+    btn.classList.add('ops-health-fail');
+    tip = 'Errors found in service logs — click for a summary';
+  }
+  const summary = (data && data.summary) ? String(data.summary).trim() : '';
+  btn.title = summary ? `${tip}. ${summary}` : tip;
+}
+function applyFailedQueueButton(unacked, acked){
+  const btn = $('failed-btn');
+  if(!btn) return;
+  const n = Math.max(0, Number(unacked||0));
+  const a = Math.max(0, Number(acked||0));
+  btn.classList.remove('failed-queue-ok','failed-queue-fail');
+  if(n){
+    btn.textContent = `Failed queue (${n.toLocaleString()})`;
+    btn.classList.add('failed-queue-fail');
+    btn.title = `${n.toLocaleString()} unacknowledged failure(s)` + (a ? ` · ${a.toLocaleString()} acknowledged` : '') + '. Open to reprocess, acknowledge, or show locations.';
+  }else{
+    btn.textContent = 'Failed queue';
+    btn.classList.add('failed-queue-ok');
+    btn.title = (a ? `No unacknowledged failures · ${a.toLocaleString()} acknowledged` : 'No unacknowledged failures') + '. Open to review acknowledgements or show locations.';
+  }
+}
+async function pollOpsLogHealth(){
+  try{
+    const d = await api('/api/file-api/system/ops-log-health');
+    opsLogHealth = d || {assessment:'ok'};
+    applyOpsHealthButton(opsLogHealth.assessment || 'ok', opsLogHealth);
+  }catch(e){
+    opsLogHealth = {assessment:'error', summary:'Log health scan failed: ' + e.message, samples:[]};
+    applyOpsHealthButton('error', opsLogHealth);
+  }
+}
 async function pollStatus(){
   try{
     const st = await api('/api/file-api/status');
-    indexingPaused = !!st.indexing_paused;
-    $('pause-btn').textContent = indexingPaused ? 'Resume indexing' : 'Pause indexing';
+    const paused = !!st.indexing_paused;
+    if(pauseTarget !== null){
+      if(paused === pauseTarget){
+        pauseTarget = null;
+        applyPauseButton(paused, false);
+      }else{
+        applyPauseButton(pauseTarget, true);
+      }
+    }else if(!pauseBusy){
+      applyPauseButton(paused);
+    }
     const pct = Number(st.progress_percent || 0);
     $('progress-fill').style.width = Math.max(0, Math.min(100, pct)) + '%';
     const total = Number(st.total_files||0), wait = Number(st.files_waiting||0);
@@ -633,10 +772,12 @@ async function pollStatus(){
       ? `Indexing paused${eta ? ' · ' + eta + ' when resumed' : ''}`
       : (wait ? `Indexing ${pct.toFixed(1)}%${eta ? ' · ' + eta + ' left' : ''}` : `Up to date (${pct.toFixed(1)}%)`);
     const errs = Number(st.errors || 0);
-    $('failed-btn').textContent = errs ? `Failed queue (${errs})` : 'Failed queue';
+    const unacked = Number(st.failed_queue_unacked != null ? st.failed_queue_unacked : errs);
+    const acked = Number(st.failed_queue_acked || 0);
+    applyFailedQueueButton(unacked, acked);
     const qd = st.qdrant || {};
     $('qdrant-line').textContent = `Qdrant · ${qd.state || 'unknown'}`;
-    $('queues-line').textContent = `Queues · Vision ${st.vision_waiting||0} · RAG ${st.rag_waiting||0} · Jobs ${st.pending_jobs||0}` + (errs ? ` · Errors ${errs}` : '');
+    $('queues-line').textContent = `Queues · Vision ${st.vision_waiting||0} · RAG ${st.rag_waiting||0} · Jobs ${st.pending_jobs||0}` + (unacked ? ` · Errors ${unacked}` : '');
   }catch{}
   try{
     const ld = await api('/api/file-api/system/load');
@@ -667,45 +808,73 @@ async function pollStatus(){
     $('workers-table').innerHTML = rows.join('');
   }catch{}
 }
-function startPolling(){ stopPolling(); pollStatus(); pollTimer = setInterval(pollStatus, 4000); }
-function stopPolling(){ if(pollTimer){ clearInterval(pollTimer); pollTimer=null; } }
+let driveHealthTimer = null;
+let opsLogHealthTimer = null;
+function startPolling(){
+  stopPolling();
+  pollStatus();
+  pollTimer = setInterval(pollStatus, 4000);
+  pollDriveHealthButton();
+  driveHealthTimer = setInterval(pollDriveHealthButton, 60000);
+  pollOpsLogHealth();
+  opsLogHealthTimer = setInterval(pollOpsLogHealth, 15 * 60 * 1000);
+}
+function stopPolling(){
+  if(pollTimer){ clearInterval(pollTimer); pollTimer=null; }
+  if(driveHealthTimer){ clearInterval(driveHealthTimer); driveHealthTimer=null; }
+  if(opsLogHealthTimer){ clearInterval(opsLogHealthTimer); opsLogHealthTimer=null; }
+}
 $('pause-btn').addEventListener('click', async ()=>{
+  if(pauseBusy || pauseTarget !== null) return;
+  const wantPaused = !indexingPaused;
+  pauseTarget = wantPaused;
+  applyPauseButton(wantPaused, true);
   try{
-    await api('/api/file-api/ops/indexing', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({paused:!indexingPaused})});
-    toast(!indexingPaused ? 'Indexing paused' : 'Indexing resumed');
+    await api('/api/file-api/ops/indexing', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({paused:wantPaused})});
+    toast(wantPaused ? 'Indexing paused' : 'Indexing resumed');
+    // Keep yellow Starting…/Stopping… until /status confirms the target.
+    applyPauseButton(wantPaused, true);
     pollStatus();
-  }catch(e){ toast('Pause/resume failed: ' + e.message); }
+  }catch(e){
+    pauseTarget = null;
+    applyPauseButton(indexingPaused, false);
+    toast('Pause/resume failed: ' + e.message);
+  }
 });
+applyPauseButton(false);
+applyOpsHealthButton('ok', opsLogHealth);
 
-// --- Shared Ask / Chat engine (serves both Files and Chat views) ---
+// --- Chat Ask engine (Files view is search-only) ---
 let askHistory = [], askPaths = [], askContext = '', askBusy = false;
 function appendConversation(role, text, sources){
-  for(const cid of ['files-conv', 'chat-conv']){
-    const box = $(cid);
-    if(box.firstElementChild && box.firstElementChild.classList.contains('muted')) box.innerHTML = '';
-    const div = document.createElement('div');
-    div.className = 'msg ' + role;
-    div.textContent = text;
-    if(sources && sources.length){
-      const sb = document.createElement('div'); sb.className = 'sources';
-      for(const s of sources){
-        const a = document.createElement('a');
-        a.className = 'source-chip';
-        a.textContent = s.filename || s.path || 'file';
-        a.title = s.path || '';
-        a.href = s.id ? `/api/file-api/files/${encodeURIComponent(s.id)}/content` : `/api/open-by-path?path=${encodeURIComponent(s.path||'')}`;
-        a.target = '_blank';
-        sb.appendChild(a);
-      }
-      div.appendChild(sb);
+  const box = $('chat-conv');
+  if(!box) return;
+  if(box.firstElementChild && box.firstElementChild.classList.contains('muted')) box.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.textContent = text;
+  if(sources && sources.length){
+    const sb = document.createElement('div'); sb.className = 'sources';
+    for(const s of sources){
+      const a = document.createElement('a');
+      a.className = 'source-chip';
+      a.textContent = s.filename || s.path || 'file';
+      a.title = s.path || '';
+      a.href = s.id ? `/api/file-api/files/${encodeURIComponent(s.id)}/content` : `/api/open-by-path?path=${encodeURIComponent(s.path||'')}`;
+      a.target = '_blank';
+      sb.appendChild(a);
     }
-    box.appendChild(div);
-    box.scrollTop = box.scrollHeight;
+    div.appendChild(sb);
   }
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
 }
-// Speak replies + TTS voice (parity with desktop ☰ "Speak replies" and Preferences → Voice)
+// Speak replies + TTS voice (parity with desktop ☰ "Speak replies" and Voice…)
 function getSpeakReplies(){ return localStorage.getItem('marvinos_speak') === '1'; }
 function getVoiceId(){ return localStorage.getItem('marvinos_voice') || ''; }
+function getVoiceSpeed(){ const n = parseInt(localStorage.getItem('marvinos_voice_speed') || '175', 10); return Number.isFinite(n) ? Math.max(80, Math.min(450, n)) : 175; }
+function getVoicePitch(){ const n = parseInt(localStorage.getItem('marvinos_voice_pitch') || '50', 10); return Number.isFinite(n) ? Math.max(0, Math.min(99, n)) : 50; }
+function getVoiceSpeaker(){ const n = parseInt(localStorage.getItem('marvinos_voice_speaker') || '0', 10); return Number.isFinite(n) ? Math.max(0, n) : 0; }
 function setSpeakReplies(on){
   localStorage.setItem('marvinos_speak', on ? '1' : '0');
   syncSpeakUI();
@@ -713,10 +882,8 @@ function setSpeakReplies(on){
 function syncSpeakUI(){
   const on = getSpeakReplies();
   $('menu-speak').textContent = 'Speak replies: ' + (on ? 'on ✓' : 'off');
-  $('ask-speak').checked = on;
-  $('chat-speak').checked = on;
+  if($('chat-speak')) $('chat-speak').checked = on;
 }
-$('ask-speak').addEventListener('change', e=> setSpeakReplies(e.target.checked));
 $('chat-speak').addEventListener('change', e=> setSpeakReplies(e.target.checked));
 async function loadVoices(){
   const sel = $('pref-voice'), status = $('pref-voice-status');
@@ -737,51 +904,145 @@ async function loadVoices(){
       sel.appendChild(o);
     }
     sel.value = [...sel.options].some(o => o.value === current) ? current : '';
+    $('pref-voice-speed').value = String(getVoiceSpeed());
+    $('pref-voice-pitch').value = String(getVoicePitch());
+    $('pref-voice-speaker').value = String(getVoiceSpeaker());
     const piper = voices.filter(v => v.engine === 'piper').length;
-    status.textContent = voices.length + ' voice(s) installed (' + piper + ' Piper model(s)).';
+    const espeak = voices.filter(v => v.engine === 'espeak').length;
+    status.textContent = voices.length + ' voice(s): ' + piper + ' Piper (high quality), ' + espeak + ' espeak.';
   }catch(e){
     sel.innerHTML = '<option value="">(speech service unavailable)</option>';
     status.textContent = 'Could not load voices: ' + e.message;
   }
 }
-$('pref-voice-test').onclick = ()=> speakText("Hi, this is how I sound.", $('pref-voice').value || '');
-async function speakText(text, voice){
+$('pref-voice-test').onclick = ()=>{
+  // Persist immediately so Ask answers match Test without requiring Save first.
+  saveVoicePrefs();
+  speakText("Hi, this is how I sound.", $('pref-voice').value || '', {
+    speed: parseInt($('pref-voice-speed').value, 10),
+    pitch: parseInt($('pref-voice-pitch').value, 10),
+    speaker: parseInt($('pref-voice-speaker').value, 10),
+  });
+};
+async function speakText(text, voice, {stopThink=false, speed, pitch, speaker}={}){
   const v = voice === undefined ? getVoiceId() : voice;
+  const body = {
+    input: text.slice(0, 5000),
+    voice: v || 'alloy',
+    response_format: 'mp3',
+    speed: Number.isFinite(speed) ? speed : getVoiceSpeed(),
+    pitch: Number.isFinite(pitch) ? pitch : getVoicePitch(),
+    speaker: Number.isFinite(speaker) ? speaker : getVoiceSpeaker(),
+  };
   try{
     const r = await fetch('/api/tts/v1/audio/speech', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({input: text.slice(0, 1200), voice: v || 'alloy', response_format: 'mp3'})
+      body: JSON.stringify(body)
     });
     if(!r.ok){
       let detail = '';
       try{ detail = (await r.json()).detail || ''; }catch{}
       toast('Speech failed: ' + (detail || 'HTTP ' + r.status));
+      if(stopThink) stopAskThinkSound();
       return;
     }
     const blob = await r.blob();
+    if(stopThink) stopAskThinkSound();
     new Audio(URL.createObjectURL(blob)).play().catch(e=> toast('Playback blocked: ' + e.message));
-  }catch(e){ toast('Speech failed: ' + e.message); }
+  }catch(e){
+    if(stopThink) stopAskThinkSound();
+    toast('Speech failed: ' + e.message);
+  }
 }
 const voiceAsk = {};  // input id -> true when the question was dictated (always spoken)
-async function runAsk(fromChat){
+let askThinkAudio = null;
+function startAskThinkSound(){
+  stopAskThinkSound();
+  try{
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const master = ctx.createGain(); master.gain.value = 0.08; master.connect(ctx.destination);
+    const mk = (freq, type, gain, lfoHz)=>{
+      const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq;
+      const g = ctx.createGain(); g.gain.value = gain;
+      if(lfoHz){
+        const l = ctx.createOscillator(); l.frequency.value = lfoHz;
+        const lg = ctx.createGain(); lg.gain.value = gain * 0.45;
+        l.connect(lg); lg.connect(g.gain); l.start();
+      }
+      o.connect(g); g.connect(master); o.start();
+      return o;
+    };
+    // 1950s computer-room bed: hum + tremolo + beep chirps
+    const nodes = [
+      mk(110, 'sine', 0.35, 5),
+      mk(220, 'triangle', 0.22, 9),
+      mk(660, 'square', 0.04, 0),
+      mk(1320, 'square', 0.03, 0),
+    ];
+    askThinkAudio = { ctx, nodes };
+  }catch{}
+}
+function stopAskThinkSound(){
+  try{
+    if(askThinkAudio){
+      (askThinkAudio.nodes||[]).forEach(n=>{ try{ n.stop(); }catch{} });
+      askThinkAudio.ctx.close().catch(()=>{});
+    }
+  }catch{}
+  askThinkAudio = null;
+}
+let lastAskProgressPhrase = '';
+function askProgressPhrase(step, label){
+  const text = String(label || '').toLowerCase();
+  if(text.includes('searching') || step === 'search'){
+    if(text.includes('keeping') || text.includes('previous context')) return 'Using the previous context.';
+    if(text.includes('reusing') || text.includes('previous sources')) return 'Reusing previous sources.';
+    return 'Searching the knowledge base.';
+  }
+  if(step === 'select' || text.includes('select')) return 'Selecting the best sources.';
+  if(step === 'context' || text.includes('context') || text.includes('assembl')){
+    if(text.includes('reus')) return 'Reusing the context window.';
+    return 'Building the context window.';
+  }
+  if(step === 'answer' || text.includes('answer') || text.includes('compos') || text.includes('chatting'))
+    return 'Composing the answer.';
+  return '';
+}
+function speakAskProgress(step, label){
+  const phrase = askProgressPhrase(step, label);
+  if(!phrase || phrase === lastAskProgressPhrase) return;
+  lastAskProgressPhrase = phrase;
+  // Always the MarvinOS speech service (same Voice… settings as answers).
+  speakText(phrase);
+}
+async function runAsk(){
   if(askBusy) return;
-  const inputEl = fromChat ? $('chat-input') : $('ask-input');
-  const modeEl = fromChat ? $('chat-mode') : $('ask-mode');
-  const scopeEl = fromChat ? $('chat-scope') : $('ask-scope');
-  const againEl = fromChat ? $('chat-search-again') : $('ask-search-again');
-  const speakEl = fromChat ? $('chat-speak') : $('ask-speak');
-  const stepEl = fromChat ? $('chat-step') : $('ask-step');
+  const inputEl = $('chat-input');
+  const modeEl = $('chat-mode');
+  const scopeEl = $('chat-scope');
+  const againEl = $('chat-search-again');
+  const speakEl = $('chat-speak');
+  const stepEl = $('chat-step');
   const q = inputEl.value.trim();
   if(!q) return;
   // Dictated questions are voice requests: always spoken, like keyword requests on desktop.
   const fromVoice = !!voiceAsk[inputEl.id];
   voiceAsk[inputEl.id] = false;
   askBusy = true;
-  $('ask-btn').disabled = $('chat-send-btn').disabled = true;
+  $('chat-send-btn').disabled = true;
   inputEl.value = '';
   const searchAgain = againEl.checked; againEl.checked = false;
   appendConversation('user', q);
   stepEl.textContent = 'Searching files…';
+  lastAskProgressPhrase = '';
+  startAskThinkSound();
+  // Bed first, then ~0.5s later acknowledge RAG search (bed keeps playing).
+  setTimeout(()=>{
+    if(!askBusy) return;
+    lastAskProgressPhrase = '';
+    speakAskProgress('search', 'Searching files…');
+  }, 500);
+  let spokeAnswer = false;
   try{
     const resp = await fetch('/api/file-api/ask/stream', {
       method:'POST',
@@ -806,7 +1067,9 @@ async function runAsk(fromChat){
         const t = line.trim(); if(!t) continue;
         try{
           const ev = JSON.parse(t);
-          if(ev.type==='status') stepEl.textContent = ev.label || ev.step || '';
+          if(ev.type==='status'){
+            stepEl.textContent = ev.label || ev.step || '';
+          }
           else if(ev.type==='result') finalData = ev.data || {};
           else if(ev.type==='error') errMsg = ev.detail || 'Ask failed';
         }catch{}
@@ -818,34 +1081,42 @@ async function runAsk(fromChat){
     appendConversation('assistant', answer, sources);
     askHistory.push({role:'user', content:q}, {role:'assistant', content:answer});
     if(finalData){
-      askPaths = sources.map(s=>s.path).filter(Boolean);
-      askContext = finalData.context || askContext;
+      const intent = finalData.local_intent || '';
+      if(intent === 'health' || intent === 'chat' || intent === 'clarify'){
+        askPaths = [];
+        askContext = '';
+      }else{
+        askPaths = (finalData.selected_paths || sources.map(s=>s.path)).filter(Boolean);
+        askContext = finalData.assembled_context || finalData.context || askContext;
+      }
     }
-    if((speakEl.checked || fromVoice) && answer) speakText(answer);
+    if((speakEl.checked || fromVoice) && answer){
+      spokeAnswer = true;
+      stopAskThinkSound();
+      // Unified voice API — Voice… prefs (never browser speechSynthesis).
+      await speakText(answer, undefined, {stopThink:true});
+    }
   }catch(e){ appendConversation('assistant', 'Error: ' + e.message); }
   finally{
+    if(!spokeAnswer) stopAskThinkSound();
     askBusy = false;
-    $('ask-btn').disabled = $('chat-send-btn').disabled = false;
+    $('chat-send-btn').disabled = false;
     stepEl.textContent = '';
   }
 }
-$('ask-btn').onclick = ()=>runAsk(false);
-$('chat-send-btn').onclick = ()=>runAsk(true);
-$('ask-input').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.ctrlKey||e.metaKey)) runAsk(false); });
-$('chat-input').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.ctrlKey||e.metaKey)) runAsk(true); });
+$('chat-send-btn').onclick = ()=>runAsk();
+$('chat-input').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.ctrlKey||e.metaKey)) runAsk(); });
 function clearAskContext(){
   askHistory=[]; askPaths=[]; askContext='';
-  $('files-conv').innerHTML = '<div class="muted small">Answers show up here.</div>';
   $('chat-conv').innerHTML = '<div class="muted small">Conversation cleared.</div>';
 }
 $('ask-clear-btn').onclick = clearAskContext;
 $('chat-clear-btn').onclick = clearAskContext;
-$('ask-search-box-btn').onclick = ()=>{
-  const t = $('ask-input').value.trim();
-  if(!t) return;
-  $('search-q').value = t;
-  runSearch();
-};
+function searchFromAskBox(){ runSearch(); }
+$('ask-search-box-btn').onclick = searchFromAskBox;
+$('ask-input').addEventListener('keydown', e=>{
+  if(e.key==='Enter' && (e.ctrlKey||e.metaKey)){ e.preventDefault(); searchFromAskBox(); }
+});
 
 // Browser Voice -> Whisper
 let mediaRec = null, recChunks = [];
@@ -884,12 +1155,14 @@ syncSpeakUI();
 // --- Files Search & Detail ---
 let lastResults = [];
 async function runSearch(){
-  const q = $('search-q').value.trim();
-  const mode = $('search-mode').value;
-  const scope = ($('search-scope') && $('search-scope').value) || 'local';
+  const q = $('ask-input').value.trim();
+  if(!q){ toast('Nothing to search'); return; }
+  const mode = $('ask-mode').value;
+  const scope = ($('ask-scope') && $('ask-scope').value) || 'local';
+  const rank = $('ask-rank') ? $('ask-rank').checked : true;
   const limit = $('use-result-cap').checked ? getSearchCap() : 5000;
   const types = [...document.querySelectorAll('#media-filters input[value]:checked')].map(i=>i.value);
-  const params = new URLSearchParams({q, mode, scope, limit: String(limit)});
+  const params = new URLSearchParams({q, mode, scope, rank: String(rank), limit: String(limit)});
   for(const t of types) params.append('media_type', t);
   $('search-meta').textContent = 'Searching…';
   try{
@@ -899,7 +1172,6 @@ async function runSearch(){
     renderResults();
   }catch(e){ $('search-meta').textContent = 'Error: ' + e.message; }
 }
-$('search-form').addEventListener('submit', e=>{ e.preventDefault(); runSearch(); });
 function renderResults(){
   const box = $('results-list');
   if(!lastResults.length){ box.innerHTML = '<div class="muted small">No matches found.</div>'; return; }
@@ -1049,12 +1321,13 @@ async function loadPeers(){
       const state = l.reachable ? `online · ${gpus}${free}` : `unreachable (${l.error || 'no answer'})`;
       const on = l.use_gpu !== false && l.enabled !== false;
       const tgt = esc(l.peer_id || l.name || l.url);
+      const kind = l.fleet ? ' · fleet' : (l.legacy ? ' · legacy' : '');
       return `<div class="queue-row">
         <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ${on?'checked':''} onchange="setLinkUse('${tgt}', this.checked)"> Use</label>
-        <div style="flex:1"><strong>${esc(l.name)}</strong> <span class="badge ${l.reachable?'ok':'err'}">${l.reachable?'online':'offline'}</span>
+        <div style="flex:1"><strong>${esc(l.name)}</strong> <span class="badge ${l.reachable?'ok':'err'}">${l.reachable?'online':'offline'}</span>${kind?`<span class="small muted">${esc(kind)}</span>`:''}
           <div class="small muted mono">${esc(l.url)}</div>
           <div class="small muted">${esc(state)}</div></div>
-        <button class="danger" onclick="unlinkPeer('${tgt}')">Unlink</button>
+        <button class="danger" title="${l.fleet?'Stop using GPUs; remains a fleet member until Revoke':'Forget this GPU link'}" onclick="unlinkPeer('${tgt}')">Unlink</button>
       </div>`;
     }).join('') : '<div class="small muted">Not linked to any other host: only this host\'s own GPUs are used.</div>';
     const peers = d.peers || [];
@@ -1069,9 +1342,19 @@ async function loadPeers(){
 function openConnModal(){
   syncClientPrefsUI();
   openModal('modal-conn');
-  loadVoices();
   loadOllamaSettings();
   loadPeers();
+}
+function openVoiceModal(){
+  openModal('modal-voice');
+  loadVoices();
+}
+function saveVoicePrefs(){
+  localStorage.setItem('marvinos_voice', $('pref-voice').value || '');
+  localStorage.setItem('marvinos_voice_speed', String(Math.max(80, Math.min(450, Number($('pref-voice-speed').value||175)))));
+  localStorage.setItem('marvinos_voice_pitch', String(Math.max(0, Math.min(99, Number($('pref-voice-pitch').value||50)))));
+  localStorage.setItem('marvinos_voice_speaker', String(Math.max(0, Number($('pref-voice-speaker').value||0))));
+  syncSpeakUI();
 }
 $('ollama-reload-btn').onclick = loadOllamaSettings;
 $('llmworker-deploy-btn').onclick = async ()=>{
@@ -1096,10 +1379,14 @@ $('llmworker-deploy-btn').onclick = async ()=>{
   }catch(e){ toast('Deploy pack failed: '+e.message); }
 };
 $('peer-refresh-btn').onclick = loadPeers;
+$('voice-save-btn').onclick = ()=>{
+  saveVoicePrefs();
+  toast('Voice preferences saved');
+  closeModal('modal-voice');
+};
 $('conn-save-btn').onclick = async ()=>{
   localStorage.setItem('marvinos_cap', String(Math.max(1, Math.min(5000, Number($('pref-cap').value||50)))));
   localStorage.setItem('marvinos_wake', $('pref-wake').value.trim() || 'Marvin');
-  localStorage.setItem('marvinos_voice', $('pref-voice').value || '');
   syncClientPrefsUI();
   syncSpeakUI();
   const extras = [];
@@ -1181,8 +1468,9 @@ window.setLinkUse = async (target, on)=>{
 };
 window.unlinkPeer = async (target)=>{
   try{
-    await api('/api/file-api/ops/peer/unlink', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target})});
-    toast('Unlinked ' + target + ' · services restarting'); setTimeout(loadPeers, 1500);
+    const d = await api('/api/file-api/ops/peer/unlink', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target})});
+    toast((d && d.note) ? d.note : ('Unlinked ' + target + ' · services restarting'));
+    setTimeout(loadPeers, 1500);
   }catch(e){ toast('Unlink failed: ' + e.message); }
 };
 window.revokePeer = async (id)=>{
@@ -1271,55 +1559,124 @@ $('dirs-save-btn').onclick = async ()=>{
 };
 
 // --- MODAL: Failed Queue ---
-let failedItems = [], failedSelected = new Set();
-function fKey(it){ return `${it.source}|${it.job_id||''}|${it.file_id||''}|${it.path||''}`; }
-function openFailedModal(){ openModal('modal-failed'); loadFailed(); }
+let failedItems = [], failedSelected = new Set(), failedView = 'active', failedCounts = {};
+function fKey(it){ return it.ack_key || `${it.source}|${it.job_id||''}|${it.file_id||''}|${it.path||''}|${it.job_type||''}`; }
+function folderOfPath(p){
+  const s = String(p||'');
+  if(!s) return '';
+  const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  return i > 0 ? s.slice(0, i) : s;
+}
+async function copyFailedLocation(path){
+  const folder = folderOfPath(path);
+  const text = folder || path || '';
+  if(!text){ toast('No path available'); return; }
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(text);
+      toast(`Location copied: ${text}`);
+    }else{
+      toast(`Location: ${text}`);
+    }
+  }catch{
+    toast(`Location: ${text}`);
+  }
+}
+function syncFailedViewButtons(){
+  const active = failedView === 'active';
+  $('failed-view-active').classList.toggle('primary', active);
+  $('failed-view-acked').classList.toggle('primary', !active);
+  $('failed-reprocess-all').classList.toggle('hidden', !active);
+  $('failed-ack-sel').classList.toggle('hidden', !active);
+  $('failed-ack-all').classList.toggle('hidden', !active);
+  $('failed-unack-sel').classList.toggle('hidden', active);
+  $('failed-unack-all').classList.toggle('hidden', active);
+}
+function openFailedModal(){ openModal('modal-failed'); syncFailedViewButtons(); loadFailed(); }
 async function loadFailed(){
   $('failed-summary').textContent = 'Loading…';
   try{
-    const data = await api('/api/file-api/ops/failed-queue?limit=500');
+    const q = failedView === 'acked'
+      ? '/api/file-api/ops/failed-queue?limit=500&only_acked=true'
+      : '/api/file-api/ops/failed-queue?limit=500';
+    const data = await api(q);
     failedItems = data.items || [];
+    failedCounts = data.counts || {};
     const valid = new Set(failedItems.map(fKey));
     failedSelected = new Set([...failedSelected].filter(k=>valid.has(k)));
-    renderFailed(data.counts || {});
+    applyFailedQueueButton(Number(failedCounts.active||0), Number(failedCounts.acked||0));
+    renderFailed(failedCounts);
   }catch(e){ $('failed-summary').textContent = 'Error: ' + e.message; }
 }
 function filteredFailed(){
   const q = ($('failed-filter').value||'').trim().toLowerCase();
   if(!q) return failedItems;
-  return failedItems.filter(it=>`${it.filename} ${it.path} ${it.job_type} ${it.error}`.toLowerCase().includes(q));
+  return failedItems.filter(it=>`${it.filename} ${it.path} ${it.job_type} ${it.error} ${it.source}`.toLowerCase().includes(q));
 }
 function renderFailed(counts){
+  counts = counts || failedCounts || {};
   const list = filteredFailed();
-  const total = counts.total ?? failedItems.length;
-  $('failed-summary').textContent = `${total} failed · ${failedSelected.size} selected`;
-  $('failed-reprocess-sel').disabled = failedSelected.size === 0;
-  $('failed-reprocess-sel').textContent = failedSelected.size ? `Reprocess selected (${failedSelected.size})` : 'Reprocess selected';
-  $('failed-reprocess-all').disabled = failedItems.length === 0;
-  if(!list.length){ $('failed-list').innerHTML = '<div class="muted small">No failed items.</div>'; return; }
+  const active = Number(counts.active ?? (failedView === 'active' ? failedItems.length : 0));
+  const acked = Number(counts.acked ?? (failedView === 'acked' ? failedItems.length : 0));
+  const sel = failedSelected.size;
+  if(failedView === 'acked'){
+    $('failed-summary').textContent = list.length
+      ? `${failedItems.length.toLocaleString()} acknowledged · ${sel.toLocaleString()} selected · ${active.toLocaleString()} still active`
+      : 'No acknowledged failures.';
+  }else if(!failedItems.length){
+    $('failed-summary').textContent = acked
+      ? `No unacknowledged failures · ${acked.toLocaleString()} acknowledged`
+      : 'No failed items in the queue.';
+  }else{
+    const bits = [`${failedItems.length.toLocaleString()} unacknowledged`];
+    if(acked) bits.push(`${acked.toLocaleString()} acknowledged`);
+    bits.push(`${sel.toLocaleString()} selected`);
+    $('failed-summary').textContent = bits.join(' · ');
+  }
+  $('failed-reprocess-sel').disabled = sel === 0;
+  $('failed-reprocess-sel').textContent = sel ? `Reprocess selected (${sel})` : 'Reprocess selected';
+  $('failed-reprocess-all').disabled = failedView !== 'active' || failedItems.length === 0;
+  $('failed-ack-sel').disabled = failedView !== 'active' || sel === 0;
+  $('failed-ack-sel').textContent = sel ? `Acknowledge selected (${sel})` : 'Acknowledge selected';
+  $('failed-ack-all').disabled = failedView !== 'active' || failedItems.length === 0;
+  $('failed-unack-sel').disabled = failedView !== 'acked' || sel === 0;
+  $('failed-unack-sel').textContent = sel ? `Unacknowledge selected (${sel})` : 'Unacknowledge selected';
+  $('failed-unack-all').disabled = failedView !== 'acked' || failedItems.length === 0;
+  if(!list.length){
+    const empty = failedItems.length
+      ? 'No failed items match the current filter.'
+      : (failedView === 'acked' ? 'No acknowledged failures.' : 'No unacknowledged failed queue items.');
+    $('failed-list').innerHTML = `<div class="muted small">${empty}</div>`;
+    return;
+  }
   $('failed-list').innerHTML = list.map(it=>{
     const k = fKey(it), chk = failedSelected.has(k) ? 'checked' : '';
     const att = it.attempts != null ? ` · attempts ${it.attempts}/${it.max_attempts}` : '';
-    const href = it.path ? `/api/open-by-path?path=${encodeURIComponent(it.path)}` : '#';
+    const ackBit = it.acknowledged ? ' · acknowledged' : '';
     return `<div class="queue-row">
       <input type="checkbox" class="fq-cb" data-key="${esc(k)}" ${chk}>
       <div style="flex:1;min-width:0">
-        <div class="row"><strong>${esc(it.filename||it.path)}</strong><span class="badge">${esc(it.job_type)}${esc(att)}</span></div>
+        <div class="row"><strong>${esc(it.filename||it.path)}</strong><span class="badge">${esc(it.job_type||it.source||'error')}${esc(att)}${esc(ackBit)}</span></div>
         <div class="small muted mono" style="word-break:break-all">${esc(it.path)}</div>
         <div class="small" style="color:#ff9e9e">${esc(it.error||'')}</div>
       </div>
-      ${it.path ? `<a href="${href}" target="_blank"><button type="button">Open</button></a>` : ''}
+      ${it.path ? `<button type="button" class="fq-show-loc" data-path="${esc(it.path)}" title="Copy containing folder path">Show location</button>` : ''}
     </div>`;
   }).join('');
   document.querySelectorAll('.fq-cb').forEach(cb=>cb.addEventListener('change', ()=>{
     if(cb.checked) failedSelected.add(cb.dataset.key); else failedSelected.delete(cb.dataset.key);
-    renderFailed({total: failedItems.length});
+    renderFailed(failedCounts);
+  }));
+  document.querySelectorAll('.fq-show-loc').forEach(btn=>btn.addEventListener('click', ()=>{
+    copyFailedLocation(btn.dataset.path || '');
   }));
 }
-$('failed-filter').addEventListener('input', ()=>renderFailed({total: failedItems.length}));
+$('failed-filter').addEventListener('input', ()=>renderFailed(failedCounts));
 $('failed-refresh-btn').onclick = loadFailed;
-$('failed-select-all').onclick = ()=>{ filteredFailed().forEach(it=>failedSelected.add(fKey(it))); renderFailed({total:failedItems.length}); };
-$('failed-select-none').onclick = ()=>{ failedSelected.clear(); renderFailed({total:failedItems.length}); };
+$('failed-view-active').onclick = ()=>{ if(failedView!=='active'){ failedView='active'; failedSelected.clear(); syncFailedViewButtons(); loadFailed(); } };
+$('failed-view-acked').onclick = ()=>{ if(failedView!=='acked'){ failedView='acked'; failedSelected.clear(); syncFailedViewButtons(); loadFailed(); } };
+$('failed-select-all').onclick = ()=>{ filteredFailed().forEach(it=>failedSelected.add(fKey(it))); renderFailed(failedCounts); };
+$('failed-select-none').onclick = ()=>{ failedSelected.clear(); renderFailed(failedCounts); };
 async function reprocessFailed(allFlag){
   const items = allFlag ? [] : failedItems.filter(it=>failedSelected.has(fKey(it))).map(it=>({source:it.source, job_id:it.job_id, file_id:it.file_id, path:it.path}));
   try{
@@ -1328,17 +1685,72 @@ async function reprocessFailed(allFlag){
     failedSelected.clear(); loadFailed(); pollStatus();
   }catch(e){ toast('Reprocess failed: ' + e.message); }
 }
+async function ackFailed(allFlag, acknowledge){
+  const items = allFlag ? [] : failedItems.filter(it=>failedSelected.has(fKey(it))).map(it=>({source:it.source, job_id:it.job_id, file_id:it.file_id, path:it.path}));
+  const endpoint = acknowledge
+    ? '/api/file-api/ops/failed-queue/acknowledge'
+    : '/api/file-api/ops/failed-queue/unacknowledge';
+  try{
+    const r = await api(endpoint, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({all:allFlag, items})});
+    toast(r.summary || (acknowledge ? 'Acknowledged' : 'Unacknowledged'));
+    failedSelected.clear(); loadFailed(); pollStatus();
+  }catch(e){ toast((acknowledge ? 'Acknowledge' : 'Unacknowledge') + ' failed: ' + e.message); }
+}
 $('failed-reprocess-sel').onclick = ()=>reprocessFailed(false);
 $('failed-reprocess-all').onclick = ()=>reprocessFailed(true);
+$('failed-ack-sel').onclick = ()=>ackFailed(false, true);
+$('failed-ack-all').onclick = ()=>ackFailed(true, true);
+$('failed-unack-sel').onclick = ()=>ackFailed(false, false);
+$('failed-unack-all').onclick = ()=>ackFailed(true, false);
 
 // --- MODAL: Ops Insights ---
-function openOpsModal(){ openModal('modal-ops'); loadOps(); }
+function renderOpsLogHealth(data){
+  const d = data || opsLogHealth || {};
+  const assessment = d.assessment || 'ok';
+  $('ops-log-health-meta').textContent = d.summary || `Assessment: ${assessment}`;
+  $('ops-log-health-report').textContent = formatOpsLogHealth(d);
+  const box = $('ops-log-health-box');
+  if(box){
+    box.style.borderColor = assessment === 'ok' ? 'var(--border)' : (assessment === 'warning' ? '#f57f17' : '#b71c1c');
+  }
+}
+function openOpsModal(){
+  openModal('modal-ops');
+  renderOpsLogHealth(opsLogHealth);
+  loadOps();
+}
 async function loadOps(){
   $('ops-report').textContent = 'Loading…';
-  try{ $('ops-report').textContent = JSON.stringify(await api('/api/file-api/system/ops-insights'), null, 2); }
-  catch(e){ $('ops-report').textContent = 'Error: ' + e.message; }
+  $('ops-log-health-report').textContent = 'Scanning logs…';
+  try{
+    const [insights, health] = await Promise.all([
+      api('/api/file-api/system/ops-insights'),
+      api('/api/file-api/system/ops-log-health'),
+    ]);
+    opsLogHealth = health || opsLogHealth;
+    applyOpsHealthButton((opsLogHealth && opsLogHealth.assessment) || 'ok', opsLogHealth);
+    renderOpsLogHealth(opsLogHealth);
+    $('ops-report').textContent = JSON.stringify(insights, null, 2);
+  }catch(e){
+    $('ops-report').textContent = 'Error: ' + e.message;
+  }
 }
 $('ops-refresh-btn').onclick = loadOps;
+$('ops-log-health-clear-btn').onclick = async ()=>{
+  const btn = $('ops-log-health-clear-btn');
+  btn.disabled = true;
+  try{
+    const d = await api('/api/file-api/system/ops-log-health/clear', {method:'POST'});
+    opsLogHealth = d || {assessment:'ok'};
+    applyOpsHealthButton((opsLogHealth && opsLogHealth.assessment) || 'ok', opsLogHealth);
+    renderOpsLogHealth(opsLogHealth);
+    toast(opsLogHealth.summary || 'Ops warnings/errors cleared');
+  }catch(e){
+    toast('Clear ops log health failed: ' + e.message);
+  }finally{
+    btn.disabled = false;
+  }
+};
 $('log-load-btn').onclick = async ()=>{
   $('log-output').textContent = 'Loading…';
   try{
@@ -1364,51 +1776,130 @@ function driveBadge(assessment){
   const label = a === 'passed' ? 'PASSED' : a === 'warning' ? 'WARNING' : a === 'failing' ? 'FAILING' : 'UNAVAILABLE';
   return `<span class="badge ${cls}">${label}</span>`;
 }
-function openDrivesModal(){ openModal('modal-drives'); loadDrives(); }
-async function loadDrives(){
+function applyDriveHealthButton(assessment){
+  const btn = $('drives-btn');
+  if(!btn) return;
+  btn.classList.remove('drive-health-ok','drive-health-warn','drive-health-fail');
+  const a = assessment || 'unavailable';
+  if(a === 'passed'){
+    btn.classList.add('drive-health-ok');
+    btn.title = 'All drives look healthy';
+  }else if(a === 'warning'){
+    btn.classList.add('drive-health-warn');
+    btn.title = 'At least one drive has a non-critical SMART warning';
+  }else{
+    btn.classList.add('drive-health-fail');
+    btn.title = 'Drive health problem or SMART unavailable';
+  }
+}
+async function pollDriveHealthButton(){
+  try{
+    const d = await api('/api/file-api/system/drive-health');
+    applyDriveHealthButton(d.worst_assessment || 'passed');
+  }catch(e){
+    applyDriveHealthButton('unavailable');
+  }
+}
+function openDrivesModal(){ openModal('modal-drives'); loadDrives(true); }
+async function silenceDriveWarning(drive, problem){
+  try{
+    const d = await api('/api/file-api/system/drive-health/silence', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        serial: drive.serial || '',
+        name: drive.name || '',
+        model: drive.model || '',
+        problem_id: problem.problem_id || '',
+        count: Number(problem.count || 0),
+      })
+    });
+    toast('Warning silenced until its counter rises');
+    if(d.drive_health){
+      renderDrives(d.drive_health);
+      applyDriveHealthButton(d.drive_health.worst_assessment || 'passed');
+    }else{
+      loadDrives(true);
+    }
+  }catch(e){ toast('Could not silence warning: ' + e.message); }
+}
+function renderDrives(d){
+  const drives = d.drives || [];
+  const failing = drives.filter(x=>x.assessment==='failing').length;
+  const warning = drives.filter(x=>x.assessment==='warning').length;
+  const unavailable = drives.filter(x=>x.assessment==='unavailable').length;
+  const bits = [`${drives.length} drive${drives.length===1?'':'s'}`];
+  if(failing) bits.push(`${failing} failing`);
+  if(warning) bits.push(`${warning} warning`);
+  if(unavailable) bits.push(`${unavailable} unavailable`);
+  if(!failing && !warning && !unavailable && drives.length) bits.push('no SMART errors');
+  if(d.smartctl === false) bits.push('smartctl is not installed');
+  $('drives-meta').textContent = bits.join(' · ');
+  applyDriveHealthButton(d.worst_assessment || (failing||unavailable ? 'failing' : warning ? 'warning' : 'passed'));
+  if(!drives.length){
+    $('drives-list').textContent = d.error || 'No disks reported.';
+    return;
+  }
+  $('drives-list').innerHTML = drives.map((drive, di)=>{
+    const kind = drive.rotational ? 'HDD' : (String(drive.name||'').startsWith('nvme') || drive.transport==='nvme' ? 'SSD' : '');
+    const meta = [drive.serial ? `serial ${drive.serial}` : '', drive.transport || '', kind].filter(Boolean).join(' · ');
+    const problems = (drive.problems||[]).map((p, pi)=>{
+      const cls = p.silenced ? 'muted' : (p.severity==='failing' || p.retriggered ? 'drive-status failing' : 'drive-status warning');
+      const canSilence = p.silenceable && p.severity==='warning' && !p.silenced && p.count != null;
+      const btn = canSilence
+        ? `<button type="button" data-silence-di="${di}" data-silence-pi="${pi}" title="Hide this warning until its counter rises">Silence</button>`
+        : '';
+      return `<div class="row"><div class="${cls}" style="flex:1">${esc(p.text)}</div>${btn}</div>`;
+    }).join('');
+    const attrs = (drive.attributes||[]).map(a=>`<div>${esc(a.label)}: ${esc(a.raw)}</div>`).join('');
+    const errors = drive.error_count === 0 ? '<div>SMART error log: none</div>' : (drive.recent_errors||[]).map(e=>`<div>${esc(e)}</div>`).join('');
+    const test = drive.self_test ? `<div>Last self-test: ${esc(drive.self_test)}</div>` : '';
+    return `<div class="drive-card">
+      <div class="row"><span class="drive-title">${esc(drive.name)} · ${esc((drive.model||'Unknown disk').trim())} · ${esc(fmtBytes(drive.size_bytes))}</span><div class="spacer"></div>${driveBadge(drive.assessment)}</div>
+      <div class="drive-status ${esc(drive.assessment)}">${esc(drive.summary||'')}</div>
+      <div class="small muted">${esc(meta)}</div>
+      ${problems}
+      <div class="attrs small muted">${attrs}${errors}${test}</div>
+    </div>`;
+  }).join('');
+  $('drives-list').querySelectorAll('[data-silence-di]').forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      const drive = drives[Number(btn.dataset.silenceDi)];
+      const problem = (drive.problems||[])[Number(btn.dataset.silencePi)];
+      if(drive && problem) silenceDriveWarning(drive, problem);
+    });
+  });
+}
+async function loadDrives(forceRefresh=false){
   $('drives-meta').textContent = 'Checking…';
   $('drives-list').textContent = 'Checking drives…';
   $('drives-refresh-btn').disabled = true;
   try{
-    const d = await api('/api/file-api/system/drive-health');
-    const drives = d.drives || [];
-    const failing = drives.filter(x=>x.assessment==='failing').length;
-    const warning = drives.filter(x=>x.assessment==='warning').length;
-    const unavailable = drives.filter(x=>x.assessment==='unavailable').length;
-    const bits = [`${drives.length} drive${drives.length===1?'':'s'}`];
-    if(failing) bits.push(`${failing} failing`);
-    if(warning) bits.push(`${warning} warning`);
-    if(unavailable) bits.push(`${unavailable} unavailable`);
-    if(!failing && !warning && !unavailable && drives.length) bits.push('no SMART errors');
-    if(d.smartctl === false) bits.push('smartctl is not installed');
-    $('drives-meta').textContent = bits.join(' · ');
-    if(!drives.length){
-      $('drives-list').textContent = d.error || 'No disks reported.';
-      return;
-    }
-    $('drives-list').innerHTML = drives.map(drive=>{
-      const kind = drive.rotational ? 'HDD' : (String(drive.name||'').startsWith('nvme') || drive.transport==='nvme' ? 'SSD' : '');
-      const meta = [drive.serial ? `serial ${drive.serial}` : '', drive.transport || '', kind].filter(Boolean).join(' · ');
-      const problems = (drive.problems||[]).map(p=>`<div class="${p.severity==='failing'?'drive-status failing':'drive-status warning'}">${esc(p.text)}</div>`).join('');
-      const attrs = (drive.attributes||[]).map(a=>`<div>${esc(a.label)}: ${esc(a.raw)}</div>`).join('');
-      const errors = drive.error_count === 0 ? '<div>SMART error log: none</div>' : (drive.recent_errors||[]).map(e=>`<div>${esc(e)}</div>`).join('');
-      const test = drive.self_test ? `<div>Last self-test: ${esc(drive.self_test)}</div>` : '';
-      return `<div class="drive-card">
-        <div class="row"><span class="drive-title">${esc(drive.name)} · ${esc((drive.model||'Unknown disk').trim())} · ${esc(fmtBytes(drive.size_bytes))}</span><div class="spacer"></div>${driveBadge(drive.assessment)}</div>
-        <div class="drive-status ${esc(drive.assessment)}">${esc(drive.summary||'')}</div>
-        <div class="small muted">${esc(meta)}</div>
-        ${problems}
-        <div class="attrs small muted">${attrs}${errors}${test}</div>
-      </div>`;
-    }).join('');
+    const q = forceRefresh ? '?refresh=1' : '';
+    const d = await api('/api/file-api/system/drive-health' + q);
+    renderDrives(d);
   }catch(e){
     $('drives-meta').textContent = 'Unavailable';
     $('drives-list').textContent = 'Error: ' + e.message;
+    applyDriveHealthButton('unavailable');
   }finally{
     $('drives-refresh-btn').disabled = false;
   }
 }
-$('drives-refresh-btn').onclick = loadDrives;
+$('drives-refresh-btn').onclick = ()=>loadDrives(true);
+$('drives-clear-btn').onclick = async ()=>{
+  const btn = $('drives-clear-btn');
+  btn.disabled = true;
+  try{
+    const d = await api('/api/file-api/system/drive-health/silence-all', {method:'POST'});
+    toast(d.summary || `Cleared ${d.silenced_count||0} drive warning(s)`);
+    if(d.drive_health) renderDrives(d.drive_health);
+    else await loadDrives(true);
+  }catch(e){
+    toast('Clear drive warnings failed: ' + e.message);
+  }finally{
+    btn.disabled = false;
+  }
+};
 
 // --- MODAL: Duplicates ---
 let dupGroups = [];

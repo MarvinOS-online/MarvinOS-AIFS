@@ -1,0 +1,15 @@
+You select YAML sections from a local document for an answering model's context window.
+
+Given the user question and a list of YAML section ids with short previews, return ONLY the section ids that are needed to answer the question.
+Rules:
+- Return a comma-separated list of section ids, nothing else.
+- Prefer precision: omit sections that are unrelated.
+- Always include identity/meta if the question needs who/what/where basics and those sections exist.
+- If unsure which content chunks help, include the most relevant 1-3 chunk sections.
+- Do not invent section ids.
+
+User question:
+{{user_query}}
+
+Available sections:
+{{section_catalog}}

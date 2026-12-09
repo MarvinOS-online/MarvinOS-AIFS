@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
+import stat
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from marvinos_common.config import get_settings
@@ -16,6 +19,8 @@ from marvinos_common.sidecar import (
     write_sidecar,
 )
 from marvinos_common.util import (
+    classify_content,
+    detect_mime,
     is_indexable,
     is_stable,
     iter_scannable_files,
@@ -23,6 +28,7 @@ from marvinos_common.util import (
     sha256_file,
     should_exclude,
 )
+from marvinos_common.worker_activity import WorkerActivityStore
 
 from monitor import FilesystemMonitor
 from processor import process_path
@@ -43,8 +49,21 @@ class IndexerService:
             self._workers,
         )
         self.prompts = PromptLoader(self.settings.prompts_dir)
+        self._activity = WorkerActivityStore(
+            self.settings.config_dir / "worker_activity.json"
+        )
+        try:
+            self._activity.clear_role("text")
+        except Exception:
+            pass
         self._stop = threading.Event()
         self.monitor: FilesystemMonitor | None = None
+        self._scan_lock = threading.Lock()
+        # Bounded single-thread debouncer: coalesces FS event bursts instead of
+        # spawning one OS thread per event.
+        self._debounce_lock = threading.Lock()
+        self._debounce_pending: dict[str, tuple[float, str]] = {}
+        self._debounce_cap = 10_000
 
     def stop(self, *_args) -> None:
         self.log.info("shutdown requested")
@@ -52,7 +71,17 @@ class IndexerService:
         if self.monitor:
             self.monitor.stop()
 
-    def initial_scan(self) -> None:
+    def _periodic_rescan(self) -> None:
+        if self._stop.is_set() or self.repo.indexing_paused():
+            return
+        if not self._scan_lock.acquire(blocking=False):
+            return
+        try:
+            self.initial_scan(force=False)
+        finally:
+            self._scan_lock.release()
+
+    def initial_scan(self, *, force: bool = False) -> None:
         exclusions = self.settings.resolved_exclusions()
         path_prefixes = self.settings.resolved_exclusion_paths()
         exclude_hidden = self.settings.exclude_hidden
@@ -61,7 +90,7 @@ class IndexerService:
         self.log.info(
             f"starting initial scan roots={roots} exclude_hidden={exclude_hidden} "
             f"indexable={sorted(indexable)} exclusions={sorted(exclusions)} "
-            f"exclusion_paths={path_prefixes}"
+            f"exclusion_paths={path_prefixes} force={force}"
         )
         for pref in path_prefixes:
             dropped = self.repo.mark_deleted_under_prefix(pref)
@@ -72,7 +101,20 @@ class IndexerService:
         if exclude_hidden:
             purged = self.repo.purge_hidden_jobs()
             self.log.info(f"purged hidden queued jobs count={purged}")
+
+        known = self.repo.active_file_signatures()
+        # Files that permanently fail (or hit the failure limit) are not requeued
+        # on every scan; they only change when their size/mtime changes or via
+        # a forced rebuild / Failed queue retry.
+        blocked = {} if force else self.repo.blocked_error_signatures()
+        blocked_skipped = 0
+        stable_statuses = {"indexed", "unchanged", "pending_vision", "processing_vision"}
         seen: set[str] = set()
+        batch: list[str] = []
+        queued = 0
+        skipped = 0
+        payload = {"reason": "initial_scan"}
+
         for root in roots:
             if not root.exists():
                 self.log.info(f"scan root missing: {root}")
@@ -86,47 +128,89 @@ class IndexerService:
                 if self._stop.is_set():
                     return
                 try:
-                    if not path.is_file():
-                        continue
-                    if path.is_symlink():
+                    st = os.lstat(path)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                         continue
                     if not is_indexable(path, indexable):
                         continue
-                    seen.add(str(path))
-                    self.repo.enqueue_job("index", str(path), {"reason": "initial_scan"})
+                    path_str = str(path)
+                    seen.add(path_str)
+                    if not force and path_str in blocked:
+                        b_size, b_mtime = blocked[path_str]
+                        if b_size == st.st_size:
+                            b_iso = (
+                                datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                                .replace(microsecond=0)
+                                .isoformat()
+                            )
+                            if b_mtime == b_iso:
+                                blocked_skipped += 1
+                                continue
+                    if not force and path_str in known:
+                        db_size, db_mtime, db_status = known[path_str]
+                        if db_status in stable_statuses and db_size == st.st_size:
+                            mtime_iso = (
+                                datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                                .replace(microsecond=0)
+                                .isoformat()
+                            )
+                            if db_mtime == mtime_iso:
+                                skipped += 1
+                                continue
+                    batch.append(path_str)
+                    if len(batch) >= 500:
+                        queued += self.repo.enqueue_jobs_batch("index", batch, payload)
+                        batch.clear()
                 except OSError as exc:
                     self.log.info(f"skip unreadable path={path} err={exc}")
+
+        if batch and not self._stop.is_set():
+            queued += self.repo.enqueue_jobs_batch("index", batch, payload)
+            batch.clear()
+
         # Mark missing, excluded, or unsupported files deleted
-        for existing in self.repo.all_active_paths():
+        rag_deletes: list[str] = []
+        for existing in known:
+            if existing in seen:
+                continue
             under_root = any(
                 existing == str(r) or existing.startswith(str(r) + "/") for r in roots
             )
             if not under_root:
                 continue
             existing_path = Path(existing)
-            if existing not in seen:
-                if (
-                    should_exclude(
-                        existing_path,
-                        exclusions,
-                        exclude_hidden=exclude_hidden,
-                        path_prefixes=path_prefixes,
-                    )
-                    or not existing_path.exists()
-                    or not is_indexable(existing_path, indexable)
-                ):
-                    self.repo.mark_deleted(existing)
-                    self.repo.enqueue_job(
-                        "rag_delete", existing, {"reason": "missing_excluded_or_unsupported"}
-                    )
+            if (
+                should_exclude(
+                    existing_path,
+                    exclusions,
+                    exclude_hidden=exclude_hidden,
+                    path_prefixes=path_prefixes,
+                )
+                or not existing_path.exists()
+                or not is_indexable(existing_path, indexable)
+            ):
+                self.repo.mark_deleted(existing)
+                rag_deletes.append(existing)
+        if rag_deletes:
+            self.repo.enqueue_jobs_batch(
+                "rag_delete",
+                rag_deletes,
+                {"reason": "missing_excluded_or_unsupported"},
+            )
         # Also drop active rows whose stored content_type is no longer allowlisted
         dropped = self.repo.mark_deleted_by_content_types(indexable)
         if dropped:
             self.log.info(f"deleted unsupported content_type rows count={dropped}")
         self.repo.set_state("last_successful_scan", utc_now())
-        self.log.info(f"initial scan queued files={len(seen)}")
+        self.log.info(
+            f"initial scan scanned={len(seen)} queued={queued} skipped_unchanged={skipped} "
+            f"skipped_blocked={blocked_skipped}"
+        )
 
     def queue_worker(self, worker_id: int = 0) -> None:
+        from marvinos_common.fleet import endpoint_can_accept_batch
+        from marvinos_common.ollama_client import PeerRateLimited
+
         ollama = self._ollama_clients[worker_id % len(self._ollama_clients)]
         while not self._stop.is_set():
             if self.repo.indexing_paused():
@@ -155,15 +239,53 @@ class IndexerService:
                         job.job_type,
                         job.path,
                     )
-                    process_path(
-                        path=Path(job.path),
-                        repo=self.repo,
-                        settings=self.settings,
-                        ollama=ollama,
-                        prompts=self.prompts,
-                        log=self.log,
-                        force=force,
-                    )
+                    job_path = Path(job.path)
+                    show_text_busy = False
+                    try:
+                        ct = classify_content(job_path, detect_mime(job_path))
+                        show_text_busy = ct in ("text", "document")
+                    except Exception:
+                        show_text_busy = False
+                    if show_text_busy and not endpoint_can_accept_batch(
+                        ollama.base_url, "text"
+                    ):
+                        self.repo.fail_job(
+                            job.id,
+                            f"fair-share wait on {ollama.base_url}",
+                            retry=True,
+                        )  # type: ignore[arg-type]
+                        time.sleep(2.0)
+                        continue
+                    if show_text_busy:
+                        try:
+                            self._activity.set_busy(
+                                role="text",
+                                endpoint=ollama.base_url,
+                                path=job.path,
+                                worker_id=worker_id,
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        process_path(
+                            path=job_path,
+                            repo=self.repo,
+                            settings=self.settings,
+                            ollama=ollama,
+                            prompts=self.prompts,
+                            log=self.log,
+                            force=force,
+                        )
+                    finally:
+                        if show_text_busy:
+                            try:
+                                self._activity.clear(
+                                    role="text",
+                                    endpoint=ollama.base_url,
+                                    path=job.path,
+                                )
+                            except Exception:
+                                pass
                 elif job.job_type == "delete":
                     self.repo.mark_deleted(job.path)
                     if self.settings.rag_enabled:
@@ -187,6 +309,17 @@ class IndexerService:
                         )
                         self.repo.enqueue_job("index", dest, {"reason": "move"})
                 self.repo.complete_job(job.id)  # type: ignore[arg-type]
+                if self.settings.is_thin_mode():
+                    time.sleep(0.05)
+            except PeerRateLimited as exc:
+                self.log.info(
+                    "job fair-share 429 id=%s path=%s retry_after=%s",
+                    job.id,
+                    job.path,
+                    exc.retry_after,
+                )
+                self.repo.fail_job(job.id, str(exc), retry=True)  # type: ignore[arg-type]
+                time.sleep(exc.retry_after)
             except Exception as exc:
                 self.log.info(f"job failed id={job.id} type={job.job_type} path={job.path} err={exc}")
                 self.repo.fail_job(job.id, str(exc), retry=True)  # type: ignore[arg-type]
@@ -307,39 +440,64 @@ class IndexerService:
         if not is_indexable(path, indexable):
             return
 
-        def _later() -> None:
-            time.sleep(self.settings.debounce_interval)
-            if self.repo.is_self_write(str(path)):
-                self.log.info(f"self-write skip after debounce path={path}")
-                return
-            if not is_stable(
-                path,
-                checks=self.settings.settle_checks,
-                interval=self.settings.settle_interval,
-            ):
-                self.log.info(f"unstable skip path={path}")
-                return
-            if self.repo.is_self_write(str(path)):
-                self.log.info(f"self-write skip after settle path={path}")
-                return
-            if not is_indexable(path, indexable):
-                return
-            if event_type == "create":
-                # Give remote copies a brief grace window for a companion
-                # .<name>.marvinos.json sidecar to arrive before dedup/indexing.
-                grace = max(0.0, float(getattr(self.settings, "new_file_sidecar_delay", 5.0)))
-                if grace > 0.0 and not sidecar_path_for(path).is_file():
-                    deadline = time.monotonic() + grace
-                    while time.monotonic() < deadline and not self._stop.is_set():
-                        if sidecar_path_for(path).is_file():
-                            break
-                        time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
-                payload = self._handle_create_dedup(path)
-                self.repo.enqueue_job("index", str(path), payload)
-            else:
-                self.repo.enqueue_job("index", str(path), {"reason": event_type})
+        ready_at = time.monotonic() + float(self.settings.debounce_interval)
+        key = str(path)
+        with self._debounce_lock:
+            if key in self._debounce_pending:
+                prev_at, prev_type = self._debounce_pending[key]
+                # Preserve "create" if a modify follows right after.
+                keep_type = "create" if prev_type == "create" else event_type
+                self._debounce_pending[key] = (max(prev_at, ready_at), keep_type)
+            elif len(self._debounce_pending) < self._debounce_cap:
+                self._debounce_pending[key] = (ready_at, event_type)
 
-        threading.Thread(target=_later, daemon=True).start()
+    def _debounce_worker(self) -> None:
+        """Drain coalesced FS events on a single background thread."""
+        while not self._stop.is_set():
+            now = time.monotonic()
+            due: list[tuple[str, str]] = []
+            with self._debounce_lock:
+                for p, (ready_at, etype) in list(self._debounce_pending.items()):
+                    if ready_at <= now:
+                        due.append((p, etype))
+                        del self._debounce_pending[p]
+            if not due:
+                time.sleep(0.25)
+                continue
+            indexable = self.settings.resolved_indexable_types()
+            for path_str, event_type in due:
+                if self._stop.is_set():
+                    return
+                path = Path(path_str)
+                if self.repo.is_self_write(path_str):
+                    self.log.info(f"self-write skip after debounce path={path}")
+                    continue
+                if not is_stable(
+                    path,
+                    checks=self.settings.settle_checks,
+                    interval=self.settings.settle_interval,
+                ):
+                    self.log.info(f"unstable skip path={path}")
+                    continue
+                if self.repo.is_self_write(path_str):
+                    self.log.info(f"self-write skip after settle path={path}")
+                    continue
+                if not is_indexable(path, indexable):
+                    continue
+                if event_type == "create":
+                    grace = max(
+                        0.0, float(getattr(self.settings, "new_file_sidecar_delay", 5.0))
+                    )
+                    if grace > 0.0 and not sidecar_path_for(path).is_file():
+                        deadline = time.monotonic() + grace
+                        while time.monotonic() < deadline and not self._stop.is_set():
+                            if sidecar_path_for(path).is_file():
+                                break
+                            time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+                    payload = self._handle_create_dedup(path)
+                    self.repo.enqueue_job("index", path_str, payload)
+                else:
+                    self.repo.enqueue_job("index", path_str, {"reason": event_type})
 
     def run(self) -> None:
         signal.signal(signal.SIGTERM, self.stop)
@@ -348,6 +506,20 @@ class IndexerService:
         if self.settings.exclude_hidden:
             purged = self.repo.purge_hidden_jobs()
             self.log.info(f"startup purged hidden queued jobs count={purged}")
+        try:
+            reclaimed = self.repo.reclaim_stale_jobs(
+                ["index", "reprocess", "delete", "move"],
+                older_than_seconds=None,
+                reason="indexer startup: reclaimed interrupted processing job",
+            )
+            if reclaimed["total"]:
+                self.log.info(
+                    "startup reclaimed stale jobs requeued=%s errored=%s",
+                    reclaimed["requeued"],
+                    reclaimed["errored"],
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.log.info(f"startup stale job reclaim failed err={exc}")
         # Start pull-workers before heavy DB maintenance so the queue keeps draining.
         for worker_id in range(self._workers):
             threading.Thread(
@@ -359,25 +531,14 @@ class IndexerService:
         self.log.info("started %s sticky pull-workers", self._workers)
 
         def _startup_maintenance() -> None:
-            scan_prefixes = [str(r) for r in self.settings.resolved_scan_roots()]
             try:
-                polluted = self.repo.queue_polluted_brand_reprocess(
-                    path_prefixes=scan_prefixes
-                )
-                if polluted:
-                    self.log.info(f"queued polluted brand reprocess count={polluted}")
                 materialized = self.repo.materialize_structured_fact_cards()
                 if materialized:
                     self.log.info(
                         f"materialized structured fact cards count={materialized}"
                     )
-                thin_cards = self.repo.queue_thin_fact_card_reprocess(
-                    path_prefixes=scan_prefixes
-                )
-                if thin_cards:
-                    self.log.info(
-                        f"queued thin fact-card reprocess count={thin_cards}"
-                    )
+                # Brand-leak and thin-fact-card reprocess are manual only now:
+                # POST /ops/reprocess with mode=leak_cleanup or fact_card_refresh.
             except Exception as exc:  # noqa: BLE001
                 self.log.info(f"startup maintenance failed err={exc}")
 
@@ -386,22 +547,59 @@ class IndexerService:
             daemon=True,
             name="indexer-startup-maintenance",
         ).start()
-        self.initial_scan()
+        threading.Thread(
+            target=self._debounce_worker,
+            daemon=True,
+            name="indexer-debouncer",
+        ).start()
         roots = [r for r in self.settings.resolved_scan_roots() if r.exists()]
-        self.monitor = FilesystemMonitor(roots, self.on_fs_event, self.log)
+        self.monitor = FilesystemMonitor(
+            roots,
+            self.on_fs_event,
+            self.log,
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+            rescan_callback=self._periodic_rescan,
+            prefer_periodic=self.settings.is_thin_mode(),
+        )
         self.monitor.start()
-        self.repo.set_state("monitor_status", "running")
-        self.log.info("indexer running")
+        self.repo.set_state("monitor_status", f"running:{self.monitor.mode}")
+        self.log.info("indexer running (monitor=%s)", self.monitor.mode)
+        with self._scan_lock:
+            self.initial_scan()
+        last_stale_reclaim = time.monotonic()
         while not self._stop.is_set():
             if self.repo.indexing_paused():
                 time.sleep(1)
                 continue
+            now_m = time.monotonic()
+            if now_m - last_stale_reclaim >= 60.0:
+                last_stale_reclaim = now_m
+                try:
+                    reclaimed = self.repo.reclaim_stale_jobs(
+                        ["index", "reprocess", "delete", "move"],
+                        older_than_seconds=600.0,
+                        reason="indexer timeout: stale processing job >600s",
+                    )
+                    if reclaimed["total"]:
+                        self.log.info(
+                            "reclaimed stale indexer jobs requeued=%s errored=%s",
+                            reclaimed["requeued"],
+                            reclaimed["errored"],
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    self.log.info(f"stale indexer job reclaim failed err={exc}")
             rebuild = self.repo.get_state("rebuild_requested")
             if rebuild:
                 self.log.info(f"rebuild requested at={rebuild}")
                 self.repo.set_state("rebuild_requested", "")
-                self.initial_scan()
+                self.initial_scan(force=True)
             time.sleep(1)
+        try:
+            self._activity.clear_role("text")
+        except Exception:
+            pass
         self.repo.set_state("monitor_status", "stopped")
         self.log.info("indexer stopped")
 

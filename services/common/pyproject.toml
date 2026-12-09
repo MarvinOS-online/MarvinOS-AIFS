@@ -1,0 +1,18 @@
+[project]
+name = "marvinos-common"
+version = "0.1.0"
+description = "Shared libraries for MarvinOS Local File Intelligence"
+requires-python = ">=3.12"
+dependencies = [
+  "httpx>=0.27.0",
+  "pydantic>=2.6.0",
+  "pydantic-settings>=2.2.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["marvinos_common*"]

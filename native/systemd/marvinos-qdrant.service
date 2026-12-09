@@ -1,0 +1,21 @@
+[Unit]
+Description=MarvinOS Qdrant vector DB
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+User=marvinos
+Group=marvinos
+ExecStart=/opt/marvinos/native/bin/qdrant --config-path /etc/marvinos/qdrant.yaml
+WorkingDirectory=/var/lib/marvinos/qdrant
+# File log so file-api (marvinos) can show recover progress without journal ACL.
+StandardOutput=append:/var/lib/marvinos/qdrant/qdrant.log
+StandardError=append:/var/lib/marvinos/qdrant/qdrant.log
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=marvinos.target

@@ -123,9 +123,9 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("SUMMARY_MODEL", "summary_model"),
     )
     # Ask answers (separate from indexing summaries so Ask speed/persona
-    # does not influence file encoding).
+    # does not influence file encoding). Sized for the ≥12 GiB full-host GPU floor.
     answer_model: str = Field(
-        default="",
+        default="qwen2.5:7b",
         validation_alias=AliasChoices("ANSWER_MODEL", "answer_model"),
     )
     ranking_model: str = Field(

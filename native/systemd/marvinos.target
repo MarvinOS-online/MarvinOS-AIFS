@@ -1,0 +1,7 @@
+[Unit]
+Description=MarvinOS native stack
+Wants=ollama.service marvinos-qdrant.service marvinos-whisper.service marvinos-tts.service marvinos-ranker.service marvinos-context-builder.service marvinos-file-api.service marvinos-web.service marvinos-indexer.service marvinos-rag-indexer.service marvinos-vision-indexer.service marvinos-desktop-agent.service marvinos-peer-gateway.service
+After=network-online.target
+
+[Install]
+WantedBy=multi-user.target

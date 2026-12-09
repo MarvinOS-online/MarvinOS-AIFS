@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import re
 import signal
 import sys
@@ -12,6 +13,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+# Cap BLAS/OpenCV threads before native imports (see entities.py). Prevents
+# cgroup TasksMax exhaustion → SEGV on multi-core full hosts.
+for _env_key in (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "OPENCV_FOR_THREADS_NUM",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_env_key, "4")
 
 # Fit images inside a 1080p frame before VL so prompt+image stays under Ollama's
 # default ~4096 context (full camera JPEGs were landing ~4250 tokens → HTTP 400).
@@ -80,7 +93,7 @@ class VisionIndexerService:
         self.settings.ensure_dirs()
         self.log = setup_logging(self.settings.logs_dir, "vision_indexer")
         self.repo = FSIRepository(self.settings.db_path)
-        vision_timeout = max(300.0, float(self.settings.vision_ollama_timeout))
+        vision_timeout = max(120.0, float(self.settings.vision_ollama_timeout))
         self._ollama_clients = self.settings.make_sticky_ollama_clients(
             timeout=vision_timeout, role="vision"
         )
@@ -122,7 +135,7 @@ class VisionIndexerService:
         self._last_stale_reclaim = now
         # Prefer-host may take its sticky HTTP timeout; reclaim shortly after the
         # slowest host's budget so abandoned claims return to the free-worker pool.
-        stale_after = max(360.0, float(self._max_sticky_timeout) + 60.0)
+        stale_after = max(180.0, float(self._max_sticky_timeout) + 60.0)
         try:
             n = self.repo.reclaim_stale_vision(older_than_seconds=stale_after)
         except Exception as exc:
@@ -160,6 +173,9 @@ class VisionIndexerService:
         return False
 
     def worker_loop(self, worker_id: int = 0) -> None:
+        from marvinos_common.fleet import endpoint_can_accept_batch
+        from marvinos_common.ollama_client import PeerRateLimited
+
         ollama = self._ollama_clients[worker_id % len(self._ollama_clients)]
         excl = EndpointExclusiveLock(self._lock_dir, ollama.base_url)
         while not self._stop:
@@ -168,6 +184,11 @@ class VisionIndexerService:
                 continue
             if self.repo.indexing_paused():
                 time.sleep(1.0)
+                continue
+            # Soft fair-share gate: leave jobs for other sticky hosts when this
+            # peer is at its provider-enforced share.
+            if not endpoint_can_accept_batch(ollama.base_url, "vision"):
+                time.sleep(2.0)
                 continue
             self._reclaim_stale_claims()
             try:
@@ -201,6 +222,9 @@ class VisionIndexerService:
                 # Companion .<name>.marvinos.json sidecar with matching sha256 → import, no GPU.
                 if self.try_import_vision_from_sidecar(rec):
                     break
+                # Linked peer already vision-indexed this sha256 (any user) → import, no GPU.
+                if self.try_import_vision_from_peer_hash(rec):
+                    break
                 if not self._acquire_endpoint(
                     excl=excl, worker_id=worker_id, endpoint=ollama.base_url
                 ):
@@ -220,6 +244,19 @@ class VisionIndexerService:
                         worker_id=worker_id,
                     )
                     self.process_record(rec, ollama=ollama)
+                except PeerRateLimited as exc:
+                    note = f"vision fair-share 429 via {ollama.base_url}: {exc}"[:2000]
+                    self.log.info(
+                        "vision fair-share backoff path=%s retry_after=%s",
+                        rec.path,
+                        exc.retry_after,
+                    )
+                    if not self.repo.requeue_vision(rec.id, note=note):
+                        self.log.info(
+                            "vision requeue skipped path=%s (no longer processing_vision)",
+                            rec.path,
+                        )
+                    time.sleep(exc.retry_after)
                 except Exception as exc:
                     # Preferred host failed/timed out — put the job back so a free
                     # sticky worker (often another endpoint) can service it instead
@@ -442,6 +479,48 @@ class VisionIndexerService:
         self._propagate_siblings_after_vision(file_id, digest)
         return True
 
+    def try_import_vision_from_peer_hash(self, rec) -> bool:
+        """Reuse vision description/tags/fact-card from a linked peer by sha256 (any user, no GPU)."""
+        path = Path(rec.path)
+        digest = (rec.sha256 or "").strip()
+        if not digest and path.is_file():
+            try:
+                digest = sha256_file(path)
+                rec.sha256 = digest
+            except OSError:
+                return False
+        if not digest:
+            return False
+        try:
+            from marvinos_common.peer_hash import lookup_peer_hash
+
+            hit = lookup_peer_hash(digest, parts="vision", timeout=8.0)
+        except Exception:
+            return False
+        vision = (hit or {}).get("vision") if isinstance(hit, dict) else None
+        if not isinstance(vision, dict) or not vision.get("image_description"):
+            return False
+        rec.image_description = str(vision.get("image_description") or "")
+        rec.summary = str(vision.get("summary") or rec.image_description)
+        tags_val = vision.get("tags")
+        rec.tags = json.dumps(tags_val) if isinstance(tags_val, list) else str(tags_val or "[]")
+        rec.fact_card = str(vision.get("fact_card") or "")
+        rec.vision_prompt_version = vision.get("vision_prompt_version") or rec.vision_prompt_version
+        rec.processing_error = None
+        rec.processing_status = "indexed"
+        rec.indexed_at = utc_now()
+        rec.updated_at = utc_now()
+        file_id = self.repo.upsert_file(rec)
+        self._export_vision_sidecar(rec)
+        self.log.info(
+            "vision imported from peer hash sha256=%s path=%s peer=%s (no gpu)",
+            digest[:12],
+            path,
+            hit.get("_peer_url", ""),
+        )
+        self._propagate_siblings_after_vision(file_id, digest)
+        return True
+
     def process_record(self, rec, *, ollama=None) -> None:
         ollama = ollama or self._ollama_clients[0]
         path = Path(rec.path)
@@ -496,7 +575,7 @@ class VisionIndexerService:
             self.settings.vision_model,
             desc_prompt,
             [b64],
-            options={"temperature": 0.0, "num_predict": 220},
+            options={"temperature": 0.0, "num_predict": 400},
             isolate=True,
         )
         description = _finalize_description(description)
@@ -527,7 +606,7 @@ class VisionIndexerService:
                 self.settings.vision_model,
                 OBJECT_PROMPT + "\n\nCaption:\n" + description,
                 [b64],
-                options={"temperature": 0.0, "num_predict": 500},
+                options={"temperature": 0.0, "num_predict": 800},
                 isolate=True,
                 format="json",
             )

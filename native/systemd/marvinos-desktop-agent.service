@@ -1,0 +1,16 @@
+[Unit]
+Description=MarvinOS desktop open-file agent (localhost :8765)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/marvinos/system.env
+User=root
+Group=root
+# Opens files in the active graphical session via nsenter/setpriv.
+ExecStart=/opt/marvinos/native/bin/run-desktop-agent.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=marvinos.target

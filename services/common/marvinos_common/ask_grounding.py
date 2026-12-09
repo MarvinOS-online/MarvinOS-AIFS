@@ -5,7 +5,55 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-_ASK_QUOTE_RE = re.compile(r"[\"“”']([^\"“”']{8,240})[\"“”']")
+# Double / curly quotes only — ASCII apostrophes are too common in prose
+# ("John's", "don't") and caused false grounding refusals.
+_ASK_QUOTE_RE = re.compile(r"[\"“”]([^\"“”]{8,240})[\"“”]")
+
+# Near-duplicate line collapse (small models often stutter the same bullet).
+_WS_RE = re.compile(r"\s+")
+
+
+def _norm_line(line: str) -> str:
+    return _WS_RE.sub(" ", (line or "").strip().casefold())
+
+
+def collapse_repeated_answer(answer: str, *, max_run: int = 1) -> str:
+    """Drop consecutive near-duplicate lines/bullets from a model answer.
+
+    Keeps the first occurrence of a stuttered run. Also removes later exact
+    repeats of a long line (≥60 chars) that already appeared earlier — the
+    usual end-of-answer loop pattern on 3B/7B instruct models.
+    """
+    text = (answer or "").strip()
+    if not text:
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    prev_norm = ""
+    run = 0
+    seen_long: set[str] = set()
+    for line in lines:
+        norm = _norm_line(line)
+        if not norm:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        if norm == prev_norm:
+            run += 1
+            if run > max_run:
+                continue
+        else:
+            run = 1
+            prev_norm = norm
+        if len(norm) >= 60 and norm in seen_long:
+            continue
+        if len(norm) >= 60:
+            seen_long.add(norm)
+        out.append(line.rstrip())
+    # Trim trailing blank lines
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out).strip()
 
 # Path-like or filename citations the model may invent.
 _BACKTICK_NAME_RE = re.compile(r"`([^`\n]{1,240})`")
@@ -106,11 +154,21 @@ def _extract_cited_names(answer: str) -> list[str]:
     return found
 
 
+def _strip_cite_punct(token: str) -> str:
+    return (token or "").strip().strip(".,;:!?\"'“”")
+
+
 def _name_allowed(token: str, allowed: set[str], context: str) -> bool:
-    cf = token.casefold()
+    raw = _strip_cite_punct(token)
+    # Models sometimes cite several files in one token: "a.docx / b.odt"
+    parts = re.split(r"\s*/\s*|\s*;\s*|\s+and\s+", raw)
+    if len(parts) > 1:
+        return all(_name_allowed(p, allowed, context) for p in parts if p.strip())
+
+    cf = raw.casefold()
     if cf in allowed:
         return True
-    base = Path(token.replace("\\", "/")).name.casefold()
+    base = Path(raw.replace("\\", "/")).name.casefold()
     if base in allowed:
         return True
     ctx = (context or "").casefold()
@@ -119,6 +177,16 @@ def _name_allowed(token: str, allowed: set[str], context: str) -> bool:
         return True
     if len(base) >= 3 and base in ctx:
         return True
+    # Wildcard citations like SOW-22-hours*.odt against selected basenames.
+    if "*" in base:
+        pat = re.compile(
+            "^" + re.escape(base).replace(r"\*", ".*") + "$",
+            re.IGNORECASE,
+        )
+        for item in allowed:
+            name = Path(item).name
+            if pat.match(name) or pat.match(item):
+                return True
     # Basename must match an allowed path suffix / equality (not tiny substrings).
     for item in allowed:
         if len(base) >= 3 and (item == base or item.endswith("/" + base) or item.endswith(base)):
@@ -126,6 +194,16 @@ def _name_allowed(token: str, allowed: set[str], context: str) -> bool:
                 return True
         if len(cf) >= 3 and (item == cf or item.endswith(cf) or cf.endswith(item) and len(item) >= 5):
             return True
+        # Stem prefix: resume-wipro.docx ↔ resume-wipro
+        item_stem = Path(item).stem.casefold()
+        base_stem = Path(base).stem.casefold() if base else ""
+        if base_stem and item_stem and (
+            base_stem == item_stem
+            or base_stem.startswith(item_stem)
+            or item_stem.startswith(base_stem)
+        ):
+            if len(base_stem) >= 5 and len(item_stem) >= 5:
+                return True
     return False
 
 
@@ -152,11 +230,22 @@ def verify_ask_grounding(
         )
         return refusal, False
 
+    allowed = _allowed_name_set(selected_paths, context or "")
+
     bad_quotes: list[str] = []
     for match in _ASK_QUOTE_RE.finditer(text):
-        quote = (match.group(1) or "").strip()
-        if quote and quote.casefold() not in ctx:
-            bad_quotes.append(quote)
+        quote = _strip_cite_punct(match.group(1) or "")
+        if not quote:
+            continue
+        # Filename/path citations in quotes are OK when they match selected sources.
+        looks_like_file = bool(
+            re.search(r"[/\\]|\.[A-Za-z0-9]{1,12}\*?$", quote)
+        ) or ("*" in quote)
+        if looks_like_file and _name_allowed(quote, allowed, context or ""):
+            continue
+        if quote.casefold() in ctx:
+            continue
+        bad_quotes.append(quote)
 
     if bad_quotes:
         preview = "; ".join(f'"{q[:80]}"' for q in bad_quotes[:3])
@@ -166,7 +255,6 @@ def verify_ask_grounding(
         )
         return refusal, False
 
-    allowed = _allowed_name_set(selected_paths, context or "")
     bad_names = [
         name
         for name in _extract_cited_names(text)
