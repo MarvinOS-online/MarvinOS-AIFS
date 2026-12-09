@@ -50,7 +50,7 @@ sudo bash native/bin/setup-native.sh
 # Pick the .deb asset from:
 #   https://github.com/MarvinOS-online/MarvinOS-AIFS/releases
 curl -fsSL -o marvinos-desktop.deb \
-  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.08.1949/marvinos-desktop_2026.12.08.1949_amd64.deb'
+  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.08.1953/marvinos-desktop_2026.12.08.1953_amd64.deb'
 sudo apt install ./marvinos-desktop.deb
 sudo marvinos-setup
 ```
