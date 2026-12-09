@@ -44,13 +44,26 @@ sudo bash native/bin/setup-native.sh
 
 ### Option B — Debian package (recommended on a machine you will keep)
 
+**Prebuilt** (GitHub Releases — no local build required):
+
+```bash
+# Pick the .deb asset from:
+#   https://github.com/MarvinOS-online/MarvinOS-AIFS/releases
+curl -fsSL -o marvinos-desktop.deb \
+  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.08.1949/marvinos-desktop_2026.12.08.1949_amd64.deb'
+sudo apt install ./marvinos-desktop.deb
+sudo marvinos-setup
+```
+
+Or build from this tree:
+
 ```bash
 ./packaging/marvinos-desktop/build-deb.sh
 sudo apt install ./dist/marvinos-desktop_*_amd64.deb
 sudo marvinos-setup
 ```
 
-Use **`apt install ./…deb`**, not bare `dpkg -i` (so dependencies resolve).
+Use **`apt install ./…deb`**, not bare `dpkg -i` (so dependencies resolve). The `dist/` folder is gitignored; Release assets are the public installers.
 
 Force CPU Whisper when there is no usable NVIDIA GPU:
 
