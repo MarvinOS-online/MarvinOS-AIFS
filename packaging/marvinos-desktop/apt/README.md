@@ -36,6 +36,9 @@ curl -fsSL https://marvinos-online.github.io/MarvinOS-AIFS/marvinos-aifs.gpg \
 echo 'deb [signed-by=/usr/share/keyrings/marvinos-aifs.gpg] https://marvinos-online.github.io/MarvinOS-AIFS stable main' \
   | sudo tee /etc/apt/sources.list.d/marvinos-aifs.list
 sudo apt update && sudo apt install marvinos-desktop
+sudo marvinos-setup
 ```
 
-Installed packages already ship the keyring + sources list for future `apt upgrade`.
+The `.deb` does not start the stack by itself — `marvinos-setup` configures the
+host (driver/GPU mode, units, models). Installed packages already ship the
+keyring + sources list for future `apt upgrade`.
