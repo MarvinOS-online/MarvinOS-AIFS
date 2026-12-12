@@ -44,13 +44,28 @@ sudo bash native/bin/setup-native.sh
 
 ### Option B — Debian package (recommended on a machine you will keep)
 
-**Prebuilt** (GitHub Releases — no local build required):
+**Apt repo (GitHub Pages)** — once published, upgrades are normal Debian updates:
+
+```bash
+curl -fsSL https://marvinos-online.github.io/MarvinOS-AIFS/marvinos-aifs.gpg \
+  | sudo tee /usr/share/keyrings/marvinos-aifs.gpg >/dev/null
+echo 'deb [signed-by=/usr/share/keyrings/marvinos-aifs.gpg] https://marvinos-online.github.io/MarvinOS-AIFS stable main' \
+  | sudo tee /etc/apt/sources.list.d/marvinos-aifs.list
+sudo apt update
+sudo apt install marvinos-desktop
+sudo marvinos-setup
+```
+
+Later: `sudo apt update && sudo apt upgrade` (or unattended-upgrades with origin
+`MarvinOS-AIFS`). The package also seeds this apt source on install.
+
+**Prebuilt `.deb`** (GitHub Releases — ISO / offline / first publish):
 
 ```bash
 # Pick the .deb asset from:
 #   https://github.com/MarvinOS-online/MarvinOS-AIFS/releases
 curl -fsSL -o marvinos-desktop.deb \
-  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.08.1953/marvinos-desktop_2026.12.08.1953_amd64.deb'
+  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.12.1114/marvinos-desktop_2026.12.12.1114_amd64.deb'
 sudo apt install ./marvinos-desktop.deb
 sudo marvinos-setup
 ```
@@ -63,7 +78,9 @@ sudo apt install ./dist/marvinos-desktop_*_amd64.deb
 sudo marvinos-setup
 ```
 
-Use **`apt install ./…deb`**, not bare `dpkg -i` (so dependencies resolve). The `dist/` folder is gitignored; Release assets are the public installers.
+Use **`apt install ./…deb`**, not bare `dpkg -i` (so dependencies resolve). The
+`dist/` folder is gitignored; Release assets remain the ISO/manual installers.
+Apt publishing: see [`packaging/marvinos-desktop/apt/README.md`](packaging/marvinos-desktop/apt/README.md).
 
 ### WARNING — NVIDIA driver / CUDA
 
@@ -86,6 +103,25 @@ sudo marvinos-restore-nvidia-driver
 
 Have SSH or a text console available if this GPU is also your display. Skip driver
 changes with `MARVINOS_SKIP_DRIVER_CHECK=1` or `MARVINOS_FORCE_DEVICE=cpu`.
+
+Non-interactive setup (accept NVIDIA install/downgrade prompts):
+
+```bash
+sudo marvinos-setup -y
+# same as: sudo marvinos-setup --yes
+# or:      sudo MARVINOS_ASSUME_YES=1 marvinos-setup
+```
+
+Reboot when setup finishes (also after a mid-setup NVIDIA driver change):
+
+```bash
+sudo marvinos-setup -y -r
+# or: sudo marvinos-setup --yes --reboot
+```
+
+`-y` alone does **not** reboot. First-boot installers often use `@reboot` cron with
+`-y -r`; if the driver was replaced, setup reboots early and must run again on
+the next boot until it completes the stack.
 
 Force CPU Whisper when there is no usable NVIDIA GPU:
 

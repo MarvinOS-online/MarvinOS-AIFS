@@ -1,7 +1,33 @@
 #!/usr/bin/env bash
 # Native MarvinOS setup entrypoint (no Docker compose bring-up).
 # Used by /usr/bin/marvinos-setup after packaging.
+#
+# Non-interactive / accept-all prompts:
+#   sudo marvinos-setup -y
+#   sudo marvinos-setup --yes
+#   sudo MARVINOS_ASSUME_YES=1 marvinos-setup
+# (-y also approves NVIDIA driver downgrades; equivalent env:
+#  MARVINOS_ASSUME_YES=1 MARVINOS_ALLOW_DRIVER_DOWNGRADE=1)
+#
+# Reboot when finished (also after an NVIDIA driver change that requires one):
+#   sudo marvinos-setup -y -r
+#   sudo marvinos-setup --yes --reboot
+#   sudo MARVINOS_REBOOT_WHEN_DONE=1 marvinos-setup -y
+#
+# Cron / first-boot note: use absolute path and a sane PATH, e.g.
+#   @reboot root sleep 60; /usr/bin/marvinos-setup -y -r >>/var/log/marvinos-setup.log 2>&1
+# If the NVIDIA driver is installed/replaced, setup stops early and reboots (-r);
+# schedule setup to run again on the next boot until it completes without a driver change.
 set -euo pipefail
+
+# Cron and minimal sudo PATH often omit sbin; systemctl/dkms live there.
+for _p in /usr/local/sbin /usr/sbin /sbin /usr/local/bin /usr/bin /bin; do
+  case ":${PATH}:" in
+    *":${_p}:"*) ;;
+    *) [ -d "${_p}" ] && PATH="${PATH}:${_p}" ;;
+  esac
+done
+export PATH
 
 STACK_ROOT="${MARVINOS_STACK_ROOT:-/opt/marvinos}"
 DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
@@ -10,6 +36,41 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [ -d "${STACK_ROOT}/native/bin" ]; then
   ROOT="${STACK_ROOT}"
 fi
+
+MARVINOS_REBOOT_WHEN_DONE="${MARVINOS_REBOOT_WHEN_DONE:-0}"
+
+for arg in "$@"; do
+  case "${arg}" in
+    -y|--yes|--assume-yes)
+      export MARVINOS_ASSUME_YES=1
+      export MARVINOS_ALLOW_DRIVER_DOWNGRADE=1
+      ;;
+    -r|--reboot)
+      MARVINOS_REBOOT_WHEN_DONE=1
+      ;;
+    -h|--help)
+      sed -n '2,22p' "$0" | sed 's/^# \?//'
+      exit 0
+      ;;
+  esac
+done
+export MARVINOS_REBOOT_WHEN_DONE
+
+maybe_reboot() {
+  local reason="${1:-setup finished}"
+  if [ "${MARVINOS_REBOOT_WHEN_DONE}" != "1" ]; then
+    return 0
+  fi
+  echo ""
+  echo "Rebooting now (${reason}; requested via -r / --reboot / MARVINOS_REBOOT_WHEN_DONE=1)."
+  sync
+  # Prefer systemd; fall back if somehow unavailable.
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reboot || /sbin/reboot || reboot
+  else
+    /sbin/reboot || reboot
+  fi
+}
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Run as root: sudo $0" >&2
@@ -90,11 +151,23 @@ run_driver_check() {
   case "${rc}" in
     0) return 0 ;;
     10)
+      # Stable contract for unattended wrappers (ISO marvinos-auto-setup, cron):
+      # exit 10 = driver changed, reboot required, then re-run setup. Do not
+      # collapse this to 0 — nvidia-smi can look OK before reboot and callers
+      # that only check "PCI && !nvidia_ok" will miss the reboot.
       echo ""
-      echo "The NVIDIA driver was changed. Reboot this machine now, then re-run:"
-      echo "  sudo marvinos-setup"
+      echo "The NVIDIA driver was changed. Setup cannot finish until after a reboot."
+      echo "MARVINOS_REBOOT_REQUIRED=1"
       echo "To undo the driver change instead: sudo marvinos-restore-nvidia-driver"
-      exit 0
+      if [ "${MARVINOS_REBOOT_WHEN_DONE}" = "1" ]; then
+        echo "Re-run the same setup command after reboot (e.g. keep your @reboot cron until setup completes)."
+        maybe_reboot "NVIDIA driver changed"
+        exit 10
+      fi
+      echo "Reboot this machine now, then re-run:"
+      echo "  sudo marvinos-setup -y"
+      echo "Or: sudo marvinos-setup -y -r"
+      exit 10
       ;;
     *)
       echo ""
@@ -360,9 +433,12 @@ if [ "${INSTALL_MODE}" = "thin" ]; then
   fi
   echo ""
   echo "Force mode: sudo MARVINOS_MODE=full marvinos-setup"
+  echo "Non-interactive: sudo marvinos-setup -y"
+  echo "Reboot when done: sudo marvinos-setup -y -r"
   if [ "${LUKS_UNENCRYPTED:-0}" -eq 1 ]; then
     bash "${ROOT}/native/bin/check-luks.sh" || true
   fi
+  maybe_reboot "thin-client setup finished"
   exit 0
 fi
 
@@ -371,6 +447,35 @@ echo "==> Enabling and starting native services (Full + Provider mode)"
 systemctl unmask marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service marvinos-vision-indexer.service >/dev/null 2>&1 || true
 apply_service_limits full
 systemctl enable ollama.service marvinos.target marvinos-peer-gateway.service marvinos-vision-indexer.service >/dev/null
+
+# Offline ISO / Calamares plant → OLLAMA_MODELS before any pull.
+# Prefer already-planted trees; fall back to DATA_ROOT mirror; fix ownership
+# to match a normal `ollama pull` (ollama:ollama, dirs 755, files 644).
+export OLLAMA_MODELS="${OLLAMA_MODELS:-/var/lib/marvinos/ollama/models}"
+echo "==> Ensuring Ollama model directory ${OLLAMA_MODELS}"
+mkdir -p "${OLLAMA_MODELS}"
+if [ ! -d "${OLLAMA_MODELS}/blobs" ] && [ -d "${DATA_ROOT}/ollama/models/blobs" ]; then
+  echo "    moving/copying offline models from ${DATA_ROOT}/ollama/models"
+  rsync -a "${DATA_ROOT}/ollama/models/" "${OLLAMA_MODELS}/" || \
+    cp -a "${DATA_ROOT}/ollama/models/." "${OLLAMA_MODELS}/"
+fi
+# ISO helper (present on MarvinOS live/installed images) can still plant from
+# optical media when Calamares missed it and the DVD is attached.
+if [ ! -d "${OLLAMA_MODELS}/blobs" ] && [ -x /usr/sbin/marvinos-install-offline-bundle ]; then
+  echo "    trying marvinos-install-offline-bundle /"
+  /usr/sbin/marvinos-install-offline-bundle / || true
+fi
+if id -u ollama >/dev/null 2>&1; then
+  chown -R ollama:ollama /var/lib/marvinos/ollama 2>/dev/null || true
+  find "${OLLAMA_MODELS}" -type d -exec chmod 755 {} + 2>/dev/null || true
+  find "${OLLAMA_MODELS}" -type f -exec chmod 644 {} + 2>/dev/null || true
+fi
+if [ -d "${OLLAMA_MODELS}/blobs" ]; then
+  echo "    offline models ready ($(du -sh "${OLLAMA_MODELS}" 2>/dev/null | awk '{print $1}'))"
+else
+  echo "    no offline blobs yet — will ollama pull as needed"
+fi
+
 # apply-ollama-gpus (from install-systemd) already restarts primary + extras when GPUs exist.
 systemctl restart ollama.service || systemctl start ollama.service
 
@@ -388,6 +493,10 @@ if [ -f "${MODELS_FILE}" ] && command -v ollama >/dev/null 2>&1; then
   while IFS= read -r model || [ -n "${model}" ]; do
     model="$(echo "${model}" | sed 's/#.*//' | xargs)"
     [ -z "${model}" ] && continue
+    if OLLAMA_HOST=127.0.0.1:11434 ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -Fxq "${model}"; then
+      echo "    ok   ${model} (already present — skip download)"
+      continue
+    fi
     echo "    -> ollama pull ${model}"
     OLLAMA_HOST=127.0.0.1:11434 ollama pull "${model}"
   done < "${MODELS_FILE}"
@@ -441,7 +550,8 @@ sleep 2
 echo ""
 echo "MarvinOS native stack is up (${DEVICE_LABEL})."
 echo "  File API:     unix:///run/marvinos/file-api.sock (curl --unix-socket … http://localhost/health)"
-echo "Extra desktop users: sudo marvinos-peer allow-desktop-user <name>"
+echo "Desktop users: granted at setup + on interactive login (new accounts auto-enroll)."
+echo "Manual grant/revoke: sudo marvinos-peer allow-desktop-user|revoke-desktop-user <name>"
 echo "  Web Console:  https://${ADVERTISE_HOST}:8444 (PAM login)"
 echo "  Whisper:      http://127.0.0.1:9000"
 echo "  TTS:          http://127.0.0.1:8000/health"
@@ -458,6 +568,9 @@ echo "Desktop apps: marvinos-chat, marvinos-files (Preferences → API mode = na
 echo "Multi-GPU:    Files → Connection… → check local GPUs, then Save"
 echo "Force CPU:    sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup"
 echo "Force GPU:    sudo MARVINOS_FORCE_DEVICE=gpu marvinos-setup"
+echo "Non-interactive: sudo marvinos-setup -y"
+echo "Reboot when done: sudo marvinos-setup -y -r"
 if [ "${LUKS_UNENCRYPTED:-0}" -eq 1 ]; then
   bash "${ROOT}/native/bin/check-luks.sh" || true
 fi
+maybe_reboot "full setup finished"

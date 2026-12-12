@@ -1,0 +1,94 @@
+name: Publish apt repo to GitHub Pages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to pull marvinos-desktop_*.deb from (e.g. v2026.12.12.0112)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-apt
+  cancel-in-progress: true
+
+jobs:
+  publish-apt:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq reprepro gnupg curl ca-certificates
+
+      - name: Import apt signing key
+        env:
+          AIFS_APT_GPG_PRIVATE_KEY: ${{ secrets.AIFS_APT_GPG_PRIVATE_KEY }}
+          AIFS_APT_GPG_KEY_ID: ${{ vars.AIFS_APT_GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AIFS_APT_GPG_PRIVATE_KEY:-}" ]; then
+            echo "Missing secret AIFS_APT_GPG_PRIVATE_KEY" >&2
+            exit 1
+          fi
+          KEY_ID="${AIFS_APT_GPG_KEY_ID:-$(tr -d ' \n' < packaging/marvinos-desktop/apt/KEY_ID)}"
+          echo "Using KEY_ID=${KEY_ID}"
+          echo "${AIFS_APT_GPG_PRIVATE_KEY}" | gpg --batch --import
+          echo "${KEY_ID}:6:" | gpg --batch --import-ownertrust
+          echo "AIFS_APT_GPG_KEY_ID=${KEY_ID}" >> "${GITHUB_ENV}"
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.event.release.tag_name }}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Publishing apt from release ${TAG}"
+
+      - name: Download .deb from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/aifs-debs
+          gh release download "${{ steps.tag.outputs.tag }}" \
+            -R "${{ github.repository }}" \
+            -p 'marvinos-desktop_*_amd64.deb' \
+            -D /tmp/aifs-debs
+          ls -la /tmp/aifs-debs
+
+      - name: Build signed apt tree
+        run: |
+          set -euo pipefail
+          ./packaging/marvinos-desktop/publish-apt-repo.sh /tmp/aifs-debs/marvinos-desktop_*_amd64.deb
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: packaging/marvinos-desktop/apt/out
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

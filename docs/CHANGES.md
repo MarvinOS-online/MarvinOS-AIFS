@@ -6,6 +6,16 @@ systemd** stack via `marvinos-setup` / `native/bin/setup-native.sh`.
 Docker remains only under `Docker Extras/LLMWorker` for **remote** Ollama GPU
 workers that this host can offer jobs to.
 
+## Apt repo (GitHub Pages)
+
+- Signed `stable/main` apt tree for `marvinos-desktop`, published to GitHub Pages
+  on Release (`.github/workflows/publish-apt.yml`).
+- Package seeds `/etc/apt/sources.list.d/marvinos-aifs.list` + keyring +
+  unattended-upgrades origin `MarvinOS-AIFS`.
+- Upgrades `try-restart marvinos.target`; full `marvinos-setup -y` only when
+  `/var/lib/marvinos/needs-setup-after-upgrade` or `/opt/marvinos/NEED_SETUP_ON_UPGRADE`
+  is present.
+
 ## Model defaults
 
 - Removed the `llama3.2` fallback for `SUMMARY_MODEL` and `RANKING_MODEL`
@@ -14,6 +24,10 @@ workers that this host can offer jobs to.
 - No code path pulls a model automatically. The installer's canonical list is
   `native/env/ollama-models.txt`.
 - The model table is documented in `readme.MD` under "Models".
+- Commercial cleanup: dropped `qwen2.5:3b` (Qwen Research / NC). Piper default
+  is now `en_US-libritts-high` (CC BY 4.0); extras are kristin/joe/sam/
+  northern_english_male. NC/undocumented voices (libritts_r, lessac, amy, ryan)
+  are removed on setup.
 
 ## Historical note
 

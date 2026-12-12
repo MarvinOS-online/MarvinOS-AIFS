@@ -107,7 +107,7 @@ def show_voice_prefs(
     )
     speaker_spin = Gtk.SpinButton(adjustment=speaker_adj, climb_rate=1, digits=0)
     speaker_spin.set_tooltip_text(
-        "0-based speaker id for multi-speaker Piper models (e.g. libritts_r). "
+        "0-based speaker id for multi-speaker Piper models (e.g. libritts). "
         "Ignored by espeak and single-speaker voices."
     )
     form.append(speaker_spin)

@@ -62,7 +62,7 @@ def load() -> dict:
     data.setdefault("wake_listen", True)
     # Speak every answer aloud (menu / Speak checkbox). Voice requests always speak.
     data["speak_replies"] = bool(data.get("speak_replies", False))
-    # TTS voice id from the speech service (e.g. "piper:en_US-libritts_r-medium",
+    # TTS voice id from the speech service (e.g. "piper:en_US-libritts-high",
     # "espeak:en-us"). Empty means the speech service default.
     data["voice_id"] = str(data.get("voice_id") or "").strip()
     # espeak-ng / Piper rate (espeak -s; Piper length-scale ≈ 175/speed). 80–450.

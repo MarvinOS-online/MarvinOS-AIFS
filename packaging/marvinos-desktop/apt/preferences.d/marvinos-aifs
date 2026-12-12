@@ -1,0 +1,3 @@
+Package: marvinos-desktop
+Pin: origin marvinos-online.github.io
+Pin-Priority: 990

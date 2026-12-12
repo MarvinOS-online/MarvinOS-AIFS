@@ -2,7 +2,7 @@
 """Minimal OpenAI-compatible TTS on localhost (espeak-ng + optional Piper voices).
 
 POST /v1/audio/speech
-{"model":"tts-1","input":"...","voice":"piper:en_US-libritts_r-medium"} -> audio/mpeg (or wav)
+{"model":"tts-1","input":"...","voice":"piper:en_US-libritts-high"} -> audio/mpeg (or wav)
 GET  /v1/voices -> installed voices (espeak variants + every Piper model in the voices dir)
 
 Voice ids:

@@ -18,8 +18,9 @@
 #   * Upgrading (no driver, or driver < R570) is automatic.
 #   * A DOWNGRADE (installed driver is newer than the architecture supports) is never
 #     done silently: interactive hosts are asked; unattended runs must set
-#     MARVINOS_ALLOW_DRIVER_DOWNGRADE=1.
-#   * Installing a driver where none exists asks first (MARVINOS_ASSUME_YES=1 to skip).
+#     MARVINOS_ALLOW_DRIVER_DOWNGRADE=1 (also implied by MARVINOS_ASSUME_YES=1 / setup -y).
+#   * Installing a driver where none exists asks first (MARVINOS_ASSUME_YES=1 or
+#     `marvinos-setup -y` / `--yes` to skip).
 #
 # Exit codes: 0 = driver OK / nothing to do, 10 = driver changed - REBOOT REQUIRED,
 #             11 = declined, conflict or failure (do not continue).
@@ -306,7 +307,7 @@ case "${ACTION}" in
           || { say "declined - re-run with MARVINOS_FORCE_DEVICE=cpu for CPU-only"; exit 11; }
       else
         echo "[nvidia-driver] Non-interactive shell: cannot ask before installing a driver." >&2
-        echo "                Re-run interactively, set MARVINOS_ASSUME_YES=1, or MARVINOS_FORCE_DEVICE=cpu." >&2
+        echo "                Re-run with: sudo marvinos-setup -y   (or MARVINOS_ASSUME_YES=1 / FORCE_DEVICE=cpu)." >&2
         exit 11
       fi
     fi
@@ -320,13 +321,14 @@ case "${ACTION}" in
     ;;
   downgrade)
     echo "[nvidia-driver] A DOWNGRADE is required: ${REASON}." >&2
-    if [ "${MARVINOS_ALLOW_DRIVER_DOWNGRADE:-}" = "1" ]; then
-      say "downgrade pre-approved via MARVINOS_ALLOW_DRIVER_DOWNGRADE=1"
+    if [ "${MARVINOS_ALLOW_DRIVER_DOWNGRADE:-}" = "1" ] || [ "${MARVINOS_ASSUME_YES:-}" = "1" ]; then
+      say "downgrade pre-approved (MARVINOS_ALLOW_DRIVER_DOWNGRADE / MARVINOS_ASSUME_YES / setup -y)"
     elif [ -t 0 ]; then
       ask_yes_no "Downgrade the NVIDIA driver from ${INSTALLED} to the R${LEGACY_MAX_MAJOR} branch? This replaces the current driver and requires a reboot." \
         || { say "downgrade declined - leaving the driver unchanged"; exit 11; }
     else
-      echo "                Not confirmed. Re-run interactively, or set MARVINOS_ALLOW_DRIVER_DOWNGRADE=1 to approve." >&2
+      echo "                Not confirmed. Re-run interactively, or approve with:" >&2
+      echo "                sudo marvinos-setup -y   (or MARVINOS_ALLOW_DRIVER_DOWNGRADE=1)." >&2
       exit 11
     fi
     ;;
@@ -395,6 +397,32 @@ blacklist_nouveau() {
     NOUVEAU_BLACKLIST_CREATED=1
     say "blacklisted nouveau"
   fi
+}
+
+# Live ISO / first-boot may ship marvinos-blacklist-nouveau.conf that also
+# blacklists nvidia* (and `install nvidia /bin/true`) so nothing binds the GPU
+# before setup. After we install the real driver those stubs must go or
+# nvidia-smi stays dead forever and setup falls through to thin/CPU mode.
+allow_nvidia_modules() {
+  local f="${NOUVEAU_FILE}"
+  if [ -f "${f}" ] && grep -qsE '^(blacklist|install) nvidia' "${f}"; then
+    cat >"${f}" <<'EOF'
+# Nouveau only — proprietary/open NVIDIA modules must load after install.
+blacklist nouveau
+options nouveau modeset=0
+install nouveau /bin/true
+EOF
+    say "removed pre-setup nvidia* blacklist stubs from ${f}"
+  fi
+  # Drop any other MarvinOS-era nvidia install-stubs if present.
+  for stub in /etc/modprobe.d/*marvinos*.conf; do
+    [ -f "${stub}" ] || continue
+    [ "${stub}" = "${f}" ] && continue
+    if grep -qsE '^(blacklist|install) nvidia' "${stub}"; then
+      sed -i -E '/^(blacklist|install) nvidia/d' "${stub}" || true
+      say "cleared nvidia stubs from ${stub}"
+    fi
+  done
 }
 
 # Snapshot the current driver so package uninstall / marvinos-restore-nvidia-driver
@@ -567,6 +595,7 @@ if [ "${FLAVOR}" = "proprietary" ]; then
     # NVIDIA module is loaded and re-running this script completes the install.
     install_legacy_runfile --download-only
     finalize_snapshot_flags
+    allow_nvidia_modules
     command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u >/dev/null 2>&1 || true
     warn "the old NVIDIA kernel modules are in use by the running desktop session and cannot be unloaded"
     warn "the old driver is now removed; the desktop will use basic (non-NVIDIA) graphics after the reboot until the install finishes"
@@ -581,6 +610,7 @@ else
   install_open_driver
 fi
 finalize_snapshot_flags
+allow_nvidia_modules
 command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u >/dev/null 2>&1 || true
 
 say "NVIDIA driver ${ACTION} complete - REBOOT REQUIRED, then re-run: sudo marvinos-setup"

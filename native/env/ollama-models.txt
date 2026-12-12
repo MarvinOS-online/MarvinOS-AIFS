@@ -1,8 +1,8 @@
 # Canonical list of Ollama models pulled by marvinos-setup.
 # One model per line; blank lines and '#' comments are ignored.
 # Full hosts require ≥12 GiB total VRAM; Ask uses 7b (fits a 12 GB card at 1080p).
+# Only commercially permissible weights (Apache 2.0 / equivalent) — no Qwen Research.
 qwen2.5:1.5b
-qwen2.5:3b
 qwen2.5:7b
 qwen3-embedding:0.6b
 qwen3-vl:4b
