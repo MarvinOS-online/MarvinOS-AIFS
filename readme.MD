@@ -44,6 +44,11 @@ sudo bash native/bin/setup-native.sh
 
 ### Option B — Debian package (recommended on a machine you will keep)
 
+Installing the package only places apps and stack files. You still must run
+**`sudo marvinos-setup`** once to configure the host (GPU/driver, systemd units,
+models, and `marvinos.target`). Apt upgrades later restart the stack; they do
+not re-run full setup unless gated.
+
 **Apt repo (GitHub Pages)** — once published, upgrades are normal Debian updates:
 
 ```bash
