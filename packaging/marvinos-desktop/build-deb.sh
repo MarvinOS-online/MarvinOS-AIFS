@@ -117,6 +117,8 @@ if [ -d "${ROOT}/Docker Extras/LLMWorker" ]; then
   mkdir -p "${OPT_DIR}/Docker Extras"
   copy_tree "${ROOT}/Docker Extras/LLMWorker" "${OPT_DIR}/Docker Extras/LLMWorker"
 fi
+# Local indexer / embedding sidecars must never ship (after all copy_tree calls).
+find "${OPT_DIR}" -name '*.marvinos.json' -delete 2>/dev/null || true
 
 install -m 0644 "${ROOT}/readme.MD" "${OPT_DIR}/"
 
@@ -152,6 +154,46 @@ export MARVINOS_FORCE_DEVICE="${MARVINOS_FORCE_DEVICE:-}"
 exec bash "${SETUP}" "$@"
 EOF
 chmod 0755 "${BIN_DIR}/marvinos-setup"
+
+cat > "${BIN_DIR}/marvinos-restore-nvidia-driver" <<'EOF'
+#!/usr/bin/env bash
+# Restore the NVIDIA driver snapshotted before marvinos-setup changed it.
+set -euo pipefail
+STACK_ROOT="${MARVINOS_STACK_ROOT:-/opt/marvinos}"
+RESTORE="${STACK_ROOT}/native/bin/restore-nvidia-driver.sh"
+if [ ! -x "${RESTORE}" ]; then
+  echo "MarvinOS NVIDIA restore helper not found at ${RESTORE}" >&2
+  exit 1
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Run as root: sudo marvinos-restore-nvidia-driver" >&2
+  exit 1
+fi
+exec bash "${RESTORE}" "$@"
+EOF
+chmod 0755 "${BIN_DIR}/marvinos-restore-nvidia-driver"
+# Keep executable bit on packaged helper (copy_tree preserves it from the tree).
+chmod 0755 "${OPT_DIR}/native/bin/restore-nvidia-driver.sh" 2>/dev/null || true
+chmod 0755 "${OPT_DIR}/native/bin/ensure-nvidia-driver.sh" 2>/dev/null || true
+chmod 0755 "${OPT_DIR}/native/bin/grant-desktop-on-login.sh" 2>/dev/null || true
+# PAM profile: grant File API access on interactive login (new users included).
+install -d -m 0755 "${STAGE}/usr/share/pam-configs"
+install -m 0644 "${ROOT}/packaging/marvinos-desktop/pam-configs/marvinos-desktop" \
+  "${STAGE}/usr/share/pam-configs/marvinos-desktop"
+
+# Apt repo seed (GitHub Pages) so installed hosts get AIFS updates via apt.
+install -d -m 0755 "${STAGE}/usr/share/keyrings"
+install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/marvinos-aifs.gpg" \
+  "${STAGE}/usr/share/keyrings/marvinos-aifs.gpg"
+install -d -m 0755 "${STAGE}/etc/apt/sources.list.d"
+install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/sources.list.d/marvinos-aifs.list" \
+  "${STAGE}/etc/apt/sources.list.d/marvinos-aifs.list"
+install -d -m 0755 "${STAGE}/etc/apt/apt.conf.d"
+install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/apt.conf.d/51marvinos-aifs" \
+  "${STAGE}/etc/apt/apt.conf.d/51marvinos-aifs"
+install -d -m 0755 "${STAGE}/etc/apt/preferences.d"
+install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/preferences.d/marvinos-aifs" \
+  "${STAGE}/etc/apt/preferences.d/marvinos-aifs"
 
 cat > "${BIN_DIR}/marvinos-native" <<'EOF'
 #!/usr/bin/env bash
@@ -207,14 +249,31 @@ Install (resolves and installs all dependencies; plain `dpkg -i` does NOT):
   sudo apt install ./marvinos-desktop_<version>_amd64.deb
   sudo marvinos-setup
 
-marvinos-setup configures /opt/MarvinOS_Data, installs/refreshes systemd units,
-detects NVIDIA GPU support for Whisper (cuda vs cpu), and starts marvinos.target +
-Ollama on localhost ports.
+WARNING — NVIDIA driver / CUDA
+------------------------------
+`marvinos-setup` may install or replace the NVIDIA driver (and the matching CUDA
+level) so Ollama can use your GPUs. That can blacklist nouveau, purge conflicting
+distro packages, add NVIDIA's CUDA apt repo (open modules) or install a
+proprietary .run driver (Maxwell/Pascal/Volta), and **requires a reboot**.
 
-NVIDIA driver / CUDA: setup checks the driver against every GPU architecture present
-(Maxwell/Pascal/Volta need R570-R580; Turing and newer need R570+; Blackwell needs the
-open modules). Upgrades are automatic; a downgrade is only done after you confirm
-(or MARVINOS_ALLOW_DRIVER_DOWNGRADE=1). A reboot is required after a driver change.
+Driver matrix (simplified):
+  Maxwell / Pascal / Volta  -> proprietary R570–R580
+  Turing and newer          -> open modules R570+
+  Blackwell                 -> open modules only
+
+Upgrades are automatic; a first-time install or downgrade asks first unless you
+run `marvinos-setup -y` / `--yes` (or set MARVINOS_ASSUME_YES=1, which also
+covers downgrades). Skip driver changes entirely with
+MARVINOS_SKIP_DRIVER_CHECK=1 or MARVINOS_FORCE_DEVICE=cpu.
+
+Before any change, setup writes a snapshot under
+/var/lib/marvinos/nvidia-driver-backup/. On `apt purge marvinos-desktop` (or
+manually via `sudo marvinos-restore-nvidia-driver`) MarvinOS best-effort
+restores that previous driver. A reboot is still required afterward. Keep a
+recovery plan (SSH/text console) if this is your only display GPU.
+
+marvinos-setup also configures /opt/MarvinOS_Data, installs/refreshes systemd
+units, detects Whisper device (cuda vs cpu), and starts marvinos.target + Ollama.
 
 Full (provider) mode needs NVIDIA CUDA and at least 12000 MiB of TOTAL VRAM summed
 across all GPUs; otherwise the host runs as a thin client.
@@ -230,6 +289,9 @@ Debug helpers:
 
   marvinos-native health
   marvinos-native start|stop
+  sudo marvinos-restore-nvidia-driver
+  sudo marvinos-setup -y          # non-interactive (accept driver prompts)
+  sudo marvinos-setup -y -r       # same, then reboot when done / after driver change
 EOF
 chmod 0644 "${DOC_DIR}/README.Debian"
 
@@ -259,7 +321,13 @@ Description: MarvinOS Chat/Files clients and native stack
  Installs GNOME desktop clients plus MarvinOS sources under /opt/marvinos.
  Run \`marvinos-setup\` to configure and start the native systemd stack.
  Desktop apps talk to localhost multi-port APIs.
-Homepage: https://localhost/
+Homepage: https://github.com/MarvinOS-online/MarvinOS-AIFS
+EOF
+
+cat > "${DEBIAN_DIR}/conffiles" <<'EOF'
+/etc/apt/sources.list.d/marvinos-aifs.list
+/etc/apt/apt.conf.d/51marvinos-aifs
+/etc/apt/preferences.d/marvinos-aifs
 EOF
 
 cat > "${DEBIAN_DIR}/postinst" <<'EOF'
@@ -300,6 +368,30 @@ if [ -x /opt/marvinos/native/bin/check-luks.sh ]; then
   /bin/bash /opt/marvinos/native/bin/check-luks.sh || true
 fi
 
+# Enable interactive-login desktop grants (users created after setup).
+if [ -f /usr/share/pam-configs/marvinos-desktop ] && command -v pam-auth-update >/dev/null 2>&1; then
+  pam-auth-update --package --force marvinos-desktop >/dev/null 2>&1 || \
+    pam-auth-update --package marvinos-desktop >/dev/null 2>&1 || true
+fi
+
+# $2 is set on upgrade (previous version). Restart stack; full setup only if gated.
+if [ -n "${2:-}" ] && [ -f /var/lib/marvinos/setup-completed ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl try-restart marvinos.target >/dev/null 2>&1 || true
+  fi
+  # Maintainers: touch /var/lib/marvinos/needs-setup-after-upgrade or ship
+  # /opt/marvinos/NEED_SETUP_ON_UPGRADE to force marvinos-setup after apt upgrade.
+  if [ -f /var/lib/marvinos/needs-setup-after-upgrade ] || [ -f /opt/marvinos/NEED_SETUP_ON_UPGRADE ]; then
+    echo "marvinos-desktop: setup required after upgrade — running marvinos-setup -y" >&2
+    if [ -x /usr/bin/marvinos-setup ]; then
+      /usr/bin/marvinos-setup -y || echo "marvinos-desktop: marvinos-setup exited $? (see logs)" >&2
+    fi
+    rm -f /var/lib/marvinos/needs-setup-after-upgrade /opt/marvinos/NEED_SETUP_ON_UPGRADE || true
+  fi
+fi
+
+if [ -z "${2:-}" ]; then
 cat <<'MSG'
 
 MarvinOS desktop clients are installed (marvinos-chat, marvinos-files).
@@ -308,11 +400,20 @@ To configure and start the native File Intelligence stack (GPU-aware Whisper):
 
   sudo marvinos-setup
 
-Force CPU Whisper:
+Updates: this package adds the MarvinOS-AIFS apt source (GitHub Pages). After
+the repo is published, apt update && apt upgrade refreshes marvinos-desktop.
+
+WARNING: marvinos-setup may install/replace the NVIDIA driver (and CUDA level)
+for your GPU. A reboot is required after a driver change. Setup snapshots the
+previous driver first; apt purge marvinos-desktop (or
+sudo marvinos-restore-nvidia-driver) best-effort restores it.
+
+Force CPU Whisper / skip driver changes:
 
   sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup
 
 MSG
+fi
 exit 0
 EOF
 
@@ -322,6 +423,34 @@ set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
 fi
+
+# After package files are gone, restore from the durable snapshot directory
+# written by ensure-nvidia-driver.sh before it changed the host driver.
+case "$1" in
+  remove|purge)
+    if command -v pam-auth-update >/dev/null 2>&1; then
+      pam-auth-update --package --remove marvinos-desktop >/dev/null 2>&1 || true
+    fi
+    BACKUP=/var/lib/marvinos/nvidia-driver-backup
+    RESTORE=""
+    if [ -x "${BACKUP}/restore-nvidia-driver.sh" ]; then
+      RESTORE="${BACKUP}/restore-nvidia-driver.sh"
+    elif [ -x /usr/bin/marvinos-restore-nvidia-driver ]; then
+      RESTORE=/usr/bin/marvinos-restore-nvidia-driver
+    elif [ -x /opt/marvinos/native/bin/restore-nvidia-driver.sh ]; then
+      RESTORE=/opt/marvinos/native/bin/restore-nvidia-driver.sh
+    fi
+    if [ -n "$RESTORE" ] && [ -f "${BACKUP}/manifest" ]; then
+      echo "marvinos-desktop: restoring pre-MarvinOS NVIDIA driver from ${BACKUP} ..." >&2
+      if ! "$RESTORE"; then
+        echo "marvinos-desktop: NVIDIA driver restore did not fully succeed; see messages above." >&2
+        echo "marvinos-desktop: backup remains under ${BACKUP}" >&2
+      else
+        echo "marvinos-desktop: NVIDIA driver restore finished — reboot before relying on graphics/CUDA." >&2
+      fi
+    fi
+    ;;
+esac
 exit 0
 EOF
 chmod 0755 "${DEBIAN_DIR}/postinst" "${DEBIAN_DIR}/postrm"

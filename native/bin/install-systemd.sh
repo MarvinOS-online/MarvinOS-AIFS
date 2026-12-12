@@ -117,6 +117,8 @@ find "${DATA_ROOT}/indexer/config" -type d -exec chmod 2770 {} +
 find "${DATA_ROOT}/indexer/config" -type f -exec chmod 0660 {} +
 # Desktop users who may hold the local API token / connect to file-api.sock.
 # Always include SUDO_USER; also MARVINOS_DESKTOP_USERS=alice,bob (comma-separated).
+# Unattended ISO firstboot runs as root with no SUDO_USER — also enroll interactive
+# login accounts (UID >= 1000, real shell, home under /home) so Chat/Files work.
 _DESKTOP_USERS=()
 if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
   _DESKTOP_USERS+=("${SUDO_USER}")
@@ -128,6 +130,21 @@ if [ -n "${MARVINOS_DESKTOP_USERS:-}" ]; then
     [ -n "${_u}" ] || continue
     _DESKTOP_USERS+=("${_u}")
   done
+fi
+if [ "${#_DESKTOP_USERS[@]}" -eq 0 ]; then
+  while IFS=: read -r _name _pw _uid _gid _gecos _home _shell; do
+    case "${_uid}" in ''|*[!0-9]*) continue ;; esac
+    [ "${_uid}" -ge 1000 ] || continue
+    [ "${_uid}" -lt 65534 ] || continue
+    case "${_shell}" in
+      */nologin|*/false|'' ) continue ;;
+    esac
+    case "${_home}" in
+      /home/*) ;;
+      *) continue ;;
+    esac
+    _DESKTOP_USERS+=("${_name}")
+  done </etc/passwd
 fi
 # de-dupe
 _DESKTOP_UNIQUE=()
@@ -146,14 +163,28 @@ if command -v setfacl >/dev/null 2>&1; then
       setfacl -R -m "u:${_u}:rwX" "${DATA_ROOT}/indexer/config" || true
       setfacl -R -d -m "u:${_u}:rwX" "${DATA_ROOT}/indexer/config" || true
       setfacl -R -m "u:${_u}:rX" "${DATA_ROOT}/indexer/logs" || true
+      # Token + sock ACLs (same as marvinos-peer allow-desktop-user).
+      if [ -f /etc/marvinos/local-api.token ]; then
+        setfacl -m "u:${_u}:r" /etc/marvinos/local-api.token || true
+      fi
+      if [ -S /run/marvinos/file-api.sock ]; then
+        setfacl -m "u:${_u}:rwX" /run/marvinos || true
+        setfacl -m "u:${_u}:rw" /run/marvinos/file-api.sock || true
+      fi
       usermod -aG marvinos "${_u}" 2>/dev/null || true
     fi
   done
 fi
 # Remember setup user so revoke-desktop-user refuses to drop them without --force.
+_SETUP_USER=""
 if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+  _SETUP_USER="${SUDO_USER}"
+elif [ "${#_DESKTOP_USERS[@]}" -gt 0 ]; then
+  _SETUP_USER="${_DESKTOP_USERS[0]}"
+fi
+if [ -n "${_SETUP_USER}" ]; then
   mkdir -p /etc/marvinos
-  printf '%s\n' "${SUDO_USER}" >/etc/marvinos/setup-user
+  printf '%s\n' "${_SETUP_USER}" >/etc/marvinos/setup-user
   chmod 644 /etc/marvinos/setup-user
 fi
 # Databases: root:marvinos 0750 under /var/lib (never inside a user's home).
@@ -279,7 +310,7 @@ DESKTOP_AGENT_URL=http://127.0.0.1:8765
 VISION_ENABLED=true
 RAG_ENABLED=true
 MARVINOS_ENFORCE_USER_ACCESS=true
-MARVINOS_PIPER_MODEL="${DATA_ROOT}/openedai-speech/en_US-libritts_r-medium.onnx"
+MARVINOS_PIPER_MODEL="${DATA_ROOT}/openedai-speech/en_US-libritts-high.onnx"
 MARVINOS_WHISPER_MODEL=small
 MARVINOS_WHISPER_MODEL_PATH="${DATA_ROOT}/whisper/models--Systran--faster-whisper-small"
 MARVINOS_VISION_MODEL_DIR="${DATA_ROOT}/models/vision"
@@ -455,6 +486,10 @@ if ! openssl x509 -in /etc/marvinos/web-tls/cert.pem -noout -text 2>/dev/null | 
   echo "ERROR: Web Console cert is not post-quantum (${PQ_TLS_ALG} required)" >&2
   exit 1
 fi
+# Directory must be group-traversable; openssl mkdir leaves 0700 root:root which
+# blocks User=marvinos from loading key.pem (PQ TLS Permission denied crash loop).
+chown root:marvinos /etc/marvinos/web-tls
+chmod 750 /etc/marvinos/web-tls
 chown root:marvinos /etc/marvinos/web-tls/key.pem /etc/marvinos/web-tls/cert.pem
 chmod 640 /etc/marvinos/web-tls/key.pem
 chmod 644 /etc/marvinos/web-tls/cert.pem
@@ -483,6 +518,8 @@ if [ "${INSTALL_MODE}" = "full" ]; then
     echo "ERROR: Peer Gateway cert is not post-quantum (${PQ_TLS_ALG} required)" >&2
     exit 1
   fi
+  chown root:marvinos /etc/marvinos/peer-tls
+  chmod 750 /etc/marvinos/peer-tls
   chown root:marvinos /etc/marvinos/peer-tls/key.pem /etc/marvinos/peer-tls/cert.pem
   chmod 640 /etc/marvinos/peer-tls/key.pem
   chmod 644 /etc/marvinos/peer-tls/cert.pem
@@ -574,6 +611,23 @@ fs.inotify.max_user_watches = 1048576
 fs.inotify.max_user_instances = 1024
 EOF
 sysctl -p /etc/sysctl.d/99-marvinos-inotify.conf >/dev/null 2>&1 || true
+
+# Interactive login: auto-grant File API access for any local desktop user
+# (covers accounts created after the initial setup).
+# When STACK_ROOT is already /opt/marvinos, do not install onto itself (fails
+# with "are the same file" and aborted second-reboot setup on the ISO).
+if [ -x "${STACK_ROOT}/native/bin/grant-desktop-on-login.sh" ]; then
+  if [ "$(realpath -m "${STACK_ROOT}")" != "/opt/marvinos" ]; then
+    install -m 0755 "${STACK_ROOT}/native/bin/grant-desktop-on-login.sh" \
+      /opt/marvinos/native/bin/grant-desktop-on-login.sh
+  else
+    chmod 0755 /opt/marvinos/native/bin/grant-desktop-on-login.sh || true
+  fi
+fi
+if [ -f /usr/share/pam-configs/marvinos-desktop ] && command -v pam-auth-update >/dev/null 2>&1; then
+  pam-auth-update --package --force marvinos-desktop >/dev/null 2>&1 || \
+    pam-auth-update --package marvinos-desktop >/dev/null 2>&1 || true
+fi
 
 # Install units (includes marvinos-ollama-gpu@.service template)
 # --remove-destination replaces any thin-mode mask symlink (-> /dev/null) instead of writing through it.

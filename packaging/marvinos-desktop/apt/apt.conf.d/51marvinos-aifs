@@ -1,0 +1,4 @@
+# Allow unattended-upgrades to refresh marvinos-desktop from our Pages apt origin only.
+Unattended-Upgrade::Origins-Pattern {
+        "origin=MarvinOS-AIFS";
+};

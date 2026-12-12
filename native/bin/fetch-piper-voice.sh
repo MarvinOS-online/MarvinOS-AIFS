@@ -3,20 +3,45 @@
 # Thin clients skip this (espeak-ng only). Existing files are kept. Downloads go
 # to *.part first so a dropped connection never leaves a truncated model in place.
 #
+# Only voices whose full training chain permits commercial use (see Piper's
+# docs/COMMERCIAL_USE.md). Downloads use the Hugging Face ``main`` branch so
+# post-2026 retrains (rdh / hifi bases) are picked up — not the old v1.0.0 tag.
+#
 # Default (also MARVINOS_PIPER_MODEL):
-#   en_US-libritts_r-medium   multi-speaker, natural US English (~79 MB)
+#   en_US-libritts-high              multi-speaker US English, CC BY 4.0 (~130 MB)
 # Extra curated voices:
-#   en_US-lessac-high         high-quality US female (~100 MB+)
-#   en_US-amy-medium          clear US female
-#   en_US-ryan-high           high-quality US male
-#   en_GB-northern_english_male-medium
+#   en_US-kristin-medium             US female, public domain
+#   en_US-joe-medium                 US male, CC0
+#   en_US-sam-medium                 US non-binary, Apache 2.0
+#   en_GB-northern_english_male-medium  GB male, CC BY-SA 4.0 (attribution + share-alike)
 set -euo pipefail
 
 DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
 VOICE_DIR="${MARVINOS_PIPER_VOICES_DIR:-${DATA_ROOT}/openedai-speech}"
-HF="https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
+# Prefer main over the frozen v1.0.0 tag so commercial retrains are current.
+HF="https://huggingface.co/rhasspy/piper-voices/resolve/main"
 
 mkdir -p "${VOICE_DIR}"
+
+# Drop previously shipped voices that are not commercially clear (NC datasets
+# or undocumented licenses / lessac chain). Setup can re-run safely.
+_blocked=(
+  en_US-libritts_r-medium
+  en_US-lessac-high
+  en_US-lessac-medium
+  en_US-amy-medium
+  en_US-ryan-high
+  en_US-ryan-medium
+)
+for stem in "${_blocked[@]}"; do
+  for ext in onnx onnx.json; do
+    f="${VOICE_DIR}/${stem}.${ext}"
+    if [ -e "${f}" ]; then
+      echo "    drop ${stem}.${ext} (not cleared for commercial use)"
+      rm -f "${f}"
+    fi
+  done
+done
 
 fetch() {
   local name="$1" url="$2" min_bytes="$3"
@@ -49,14 +74,14 @@ fetch_pair() {
 
 echo "==> Piper TTS voices in ${VOICE_DIR}"
 status=0
-fetch_pair "en_US-libritts_r-medium" \
-  "en/en_US/libritts_r/medium" 70000000 || status=1
-fetch_pair "en_US-lessac-high" \
-  "en/en_US/lessac/high" 90000000 || status=1
-fetch_pair "en_US-amy-medium" \
-  "en/en_US/amy/medium" 50000000 || status=1
-fetch_pair "en_US-ryan-high" \
-  "en/en_US/ryan/high" 90000000 || status=1
+fetch_pair "en_US-libritts-high" \
+  "en/en_US/libritts/high" 120000000 || status=1
+fetch_pair "en_US-kristin-medium" \
+  "en/en_US/kristin/medium" 50000000 || status=1
+fetch_pair "en_US-joe-medium" \
+  "en/en_US/joe/medium" 50000000 || status=1
+fetch_pair "en_US-sam-medium" \
+  "en/en_US/sam/medium" 50000000 || status=1
 fetch_pair "en_GB-northern_english_male-medium" \
   "en/en_GB/northern_english_male/medium" 50000000 || status=1
 
@@ -64,7 +89,7 @@ if [ "${status}" -ne 0 ]; then
   echo "WARN: One or more Piper voices incomplete; TTS still works with whatever is present (espeak-ng fallback)." >&2
 fi
 # Keep exit 0 when the default voice is present so setup is not blocked by extras.
-if [ -f "${VOICE_DIR}/en_US-libritts_r-medium.onnx" ]; then
+if [ -f "${VOICE_DIR}/en_US-libritts-high.onnx" ]; then
   exit 0
 fi
 exit "${status}"

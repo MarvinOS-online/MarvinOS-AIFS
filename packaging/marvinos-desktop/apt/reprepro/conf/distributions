@@ -1,0 +1,8 @@
+Origin: MarvinOS-AIFS
+Label: MarvinOS-AIFS
+Suite: stable
+Codename: stable
+Components: main
+Architectures: amd64
+SignWith: AB1F4EACD1AC8F3D293DB1697BC3C2C1C8B1F0B7
+Description: MarvinOS AIFS desktop/stack package updates

@@ -1,0 +1,7 @@
+Name: Grant MarvinOS File API access on interactive login
+Default: yes
+Priority: 0
+Session-Type: Additional
+Session-Interactive-Only: yes
+Session:
+	optional	pam_exec.so quiet seteuid /opt/marvinos/native/bin/grant-desktop-on-login.sh

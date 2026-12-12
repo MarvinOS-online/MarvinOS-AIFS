@@ -1,7 +1,7 @@
 ## General Purpose Models ##
+# Commercially permissible only (no Qwen Research / NC weights).
 qwen3-embedding
 qwen2.5:1.5b
-qwen2.5:3b
 qwen2.5:7b
 qwen3-embedding:0.6b
 qwen3-vl:4b

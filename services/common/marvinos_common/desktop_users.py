@@ -1,7 +1,14 @@
 """Grant / revoke local desktop users access to the MarvinOS local API token.
 
-Option-1 UX: CLI + setup only. ACL on token files + config dir, and membership
-in the ``marvinos`` group so the user can connect to the File API Unix socket.
+ACL on token files + config dir, and membership in the ``marvinos`` group so
+the user can connect to the File API Unix socket.
+
+Enrollment paths:
+  - ``marvinos-setup`` / ``install-systemd.sh`` (SUDO_USER, env list, or
+    interactive UID≥1000 scan when unattended)
+  - ``marvinos-peer allow-desktop-user``
+  - PAM interactive login via ``grant-desktop-on-login.sh`` (new users created
+    later are granted on first login)
 """
 
 from __future__ import annotations

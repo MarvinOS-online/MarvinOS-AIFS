@@ -23,8 +23,8 @@ def tts(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     (voices / "en_GB-other-low.onnx").write_bytes(b"x")
-    (voices / "en_US-libritts_r-medium.onnx").write_bytes(b"x")
-    (voices / "en_US-libritts_r-medium.onnx.json").write_text(
+    (voices / "en_US-libritts-high.onnx").write_bytes(b"x")
+    (voices / "en_US-libritts-high.onnx.json").write_text(
         json.dumps(
             {
                 "language": {"name_english": "English (US)"},
@@ -58,7 +58,7 @@ def test_list_voices_includes_espeak_variants_and_piper(tts, monkeypatch):
     assert voices["espeak:en-us"]["supports_pitch"] is True
     assert voices["piper:en_US-test-medium"]["engine"] == "piper"
     assert "English (US)" in voices["piper:en_US-test-medium"]["label"]
-    assert voices["piper:en_US-libritts_r-medium"]["num_speakers"] == 904
+    assert voices["piper:en_US-libritts-high"]["num_speakers"] == 904
     assert voices["piper:en_US-test-medium"]["available"] is True
 
 
