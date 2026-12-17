@@ -10,6 +10,11 @@ rebuilds keep your content.
 **Intended for home / lab use only** — not hardened for exposure on the public
 internet.
 
+**Product repos:** [MarvinOS umbrella](https://github.com/MarvinOS-online/MarvinOS)
+(map + release pins) · this repo (**AIFS** / `marvinos-desktop` +
+[apt on Pages](https://marvinos-online.github.io/MarvinOS-AIFS/)) ·
+[MarvinOS-ISO](https://github.com/MarvinOS-online/MarvinOS-ISO) (installer).
+
 ## Hardware baseline (full / provider node)
 
 | Resource | Minimum we support | Notes |
@@ -214,5 +219,10 @@ sudo marvinos-restore-nvidia-driver
 
 ## License / use
 
-Home and lab experimentation. Review networking and TLS before any exposure
-beyond your LAN.
+MarvinOS-authored software is licensed under the **GNU Affero General Public
+License v3 (AGPLv3)** — see [`LICENSE`](LICENSE). A separate hardware/software
+risk disclaimer is in [`AS-IS.txt`](AS-IS.txt). Third-party components keep their
+own licenses. Selling support is allowed; commercial use without support is
+allowed.
+
+Review networking and TLS before any exposure beyond your LAN.
