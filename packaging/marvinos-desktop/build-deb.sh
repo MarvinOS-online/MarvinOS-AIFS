@@ -21,7 +21,18 @@ DOC_DIR="${STAGE}/usr/share/doc/${PKG_NAME}"
 OPT_DIR="${STAGE}/opt/marvinos"
 DEBIAN_DIR="${STAGE}/DEBIAN"
 
-mkdir -p "${LIB_DIR}" "${BIN_DIR}" "${APP_DIR}" "${DOC_DIR}" "${OPT_DIR}" "${DEBIAN_DIR}" "${OUT_DIR}"
+LIC_DIR="${STAGE}/usr/share/marvinos/licenses"
+mkdir -p "${LIB_DIR}" "${BIN_DIR}" "${APP_DIR}" "${DOC_DIR}" "${OPT_DIR}" "${DEBIAN_DIR}" "${OUT_DIR}" "${LIC_DIR}"
+
+# Stable paths for Calamares file:// and offline plant (see AGENTS.md).
+if [ -f "${ROOT}/LICENSE" ]; then
+  install -m 0644 "${ROOT}/LICENSE" "${LIC_DIR}/AGPLv3.txt"
+  install -m 0644 "${ROOT}/LICENSE" "${DOC_DIR}/copyright-agplv3.txt"
+fi
+if [ -f "${ROOT}/AS-IS.txt" ]; then
+  install -m 0644 "${ROOT}/AS-IS.txt" "${LIC_DIR}/AS-IS.txt"
+  install -m 0644 "${ROOT}/AS-IS.txt" "${DOC_DIR}/AS-IS.txt"
+fi
 
 # --- Desktop clients ---
 install -m 0644 \
@@ -234,9 +245,35 @@ chmod 0755 "${BIN_DIR}/marvinos-native"
 cat > "${DOC_DIR}/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: marvinos-desktop
-Copyright: MarvinOS local lab packaging
-License: proprietary-or-project
- This package installs MarvinOS GNOME clients and native stack sources.
+Upstream-Contact: MarvinOS <https://github.com/MarvinOS-online/MarvinOS-AIFS>
+Source: https://github.com/MarvinOS-online/MarvinOS-AIFS
+
+Files: *
+Copyright: MarvinOS contributors
+License: AGPL-3.0-or-later
+
+License: AGPL-3.0-or-later
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU Affero General Public License as published
+ by the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ GNU Affero General Public License for more details.
+ .
+ You should have received a copy of the GNU Affero General Public License
+ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ .
+ On Debian systems the full text of the AGPL-3 is in
+ /usr/share/marvinos/licenses/AGPLv3.txt (also shipped as LICENSE in the
+ source tree). A separate AS-IS / hardware-risk notice is in
+ /usr/share/marvinos/licenses/AS-IS.txt.
+ .
+ Third-party components bundled or downloaded at setup time (NVIDIA,
+ Ollama, Qdrant, pip wheels, firmware, etc.) remain under their own
+ licenses.
 EOF
 chmod 0644 "${DOC_DIR}/copyright"
 

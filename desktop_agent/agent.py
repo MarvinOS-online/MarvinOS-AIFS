@@ -464,19 +464,31 @@ def read_loadavg() -> float | None:
         return None
 
 
+def _parse_gpu_float(value: str | None) -> float | None:
+    text = (value or "").strip().lower()
+    if not text or text in {"n/a", "[n/a]", "na", "not supported", "unsupported"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
 def _parse_gpu_row(line: str, *, index: int = 0) -> dict | None:
+    """Parse one nvidia-smi CSV row (all GPUs; no fixed card cap)."""
     parts = [p.strip() for p in (line or "").split(",")]
     if len(parts) < 3:
         return None
-    try:
-        util = float(parts[0])
-        mem_used = float(parts[1])
-        mem_total = float(parts[2])
-    except ValueError:
+    util = _parse_gpu_float(parts[0])
+    mem_used = _parse_gpu_float(parts[1])
+    mem_total = _parse_gpu_float(parts[2])
+    if util is None or mem_used is None or mem_total is None:
         return None
     name = parts[3] if len(parts) > 3 else None
+    power = _parse_gpu_float(parts[4]) if len(parts) > 4 else None
+    power_limit = _parse_gpu_float(parts[5]) if len(parts) > 5 else None
     mem_avail = max(0.0, mem_total - mem_used)
-    return {
+    row = {
         "index": index,
         "available": True,
         "util_percent": round(util, 1),
@@ -486,10 +498,15 @@ def _parse_gpu_row(line: str, *, index: int = 0) -> dict | None:
         "name": name,
         "model": name,
     }
+    if power is not None:
+        row["power_watts"] = round(power, 1)
+    if power_limit is not None:
+        row["power_limit_watts"] = round(power_limit, 1)
+    return row
 
 
 def read_gpus() -> list[dict]:
-    """Best-effort per-GPU util + VRAM via nvidia-smi (host via nsenter if needed)."""
+    """Best-effort per-GPU util + VRAM + power via nvidia-smi (every GPU reported)."""
     smi = shutil.which("nvidia-smi")
     cmd: list[str]
     if smi:
@@ -502,7 +519,7 @@ def read_gpus() -> list[dict]:
         proc = subprocess.run(
             [
                 *cmd,
-                "--query-gpu=utilization.gpu,memory.used,memory.total,name",
+                "--query-gpu=utilization.gpu,memory.used,memory.total,name,power.draw,power.limit",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -515,6 +532,7 @@ def read_gpus() -> list[dict]:
     if proc.returncode != 0 or not (proc.stdout or "").strip():
         return []
     out: list[dict] = []
+    # Consume every CSV line nvidia-smi returns (NVML can expose many GPUs).
     for idx, line in enumerate(proc.stdout.strip().splitlines()):
         row = _parse_gpu_row(line, index=idx)
         if row:

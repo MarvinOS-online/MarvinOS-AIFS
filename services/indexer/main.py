@@ -11,6 +11,7 @@ from pathlib import Path
 
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository, utc_now
+from marvinos_common.ollama_config_watch import OllamaConfigWatcher
 from marvinos_common.prompts import PromptLoader
 from marvinos_common.sidecar import (
     find_matching_sidecar,
@@ -28,7 +29,7 @@ from marvinos_common.util import (
     sha256_file,
     should_exclude,
 )
-from marvinos_common.worker_activity import WorkerActivityStore
+from marvinos_common.worker_activity import EndpointExclusiveLock, WorkerActivityStore
 
 from monitor import FilesystemMonitor
 from processor import process_path
@@ -40,14 +41,8 @@ class IndexerService:
         self.settings.ensure_dirs()
         self.log = setup_logging(self.settings.logs_dir, "indexer")
         self.repo = FSIRepository(self.settings.db_path)
-        self._ollama_clients = self.settings.make_sticky_ollama_clients(role="text")
-        # More FS workers than Ollama hosts: image path is cheap (no LLM) now.
-        self._workers = self.settings.filesystem_indexer_parallelism()
-        self.log.info(
-            "ollama sticky endpoints=%s role=text fs_workers=%s (pull-next when free; Ollama only for text)",
-            [c.base_url for c in self._ollama_clients],
-            self._workers,
-        )
+        self._bind_ollama_workers()
+        self._lock_dir = self.settings.config_dir / "locks"
         self.prompts = PromptLoader(self.settings.prompts_dir)
         self._activity = WorkerActivityStore(
             self.settings.config_dir / "worker_activity.json"
@@ -57,6 +52,10 @@ class IndexerService:
         except Exception:
             pass
         self._stop = threading.Event()
+        self._worker_gen = 0
+        self._worker_threads: list[threading.Thread] = []
+        self._worker_lock = threading.Lock()
+        self._config_watch = OllamaConfigWatcher(self.settings.config_dir)
         self.monitor: FilesystemMonitor | None = None
         self._scan_lock = threading.Lock()
         # Bounded single-thread debouncer: coalesces FS event bursts instead of
@@ -71,8 +70,80 @@ class IndexerService:
         if self.monitor:
             self.monitor.stop()
 
+    def _bind_ollama_workers(self) -> None:
+        self._ollama_clients = self.settings.make_sticky_ollama_clients(role="text")
+        # More FS workers than Ollama hosts: image path is cheap (no LLM) now.
+        self._workers = self.settings.filesystem_indexer_parallelism()
+        self._text_concurrency = self.settings.text_concurrency_per_endpoint()
+        # Cap concurrent text LLM calls per sticky URL (FS workers stay high).
+        self._text_slots: dict[str, threading.BoundedSemaphore] = {
+            c.base_url.rstrip("/"): threading.BoundedSemaphore(self._text_concurrency)
+            for c in self._ollama_clients
+        }
+        self.log.info(
+            "ollama sticky endpoints=%s role=text fs_workers=%s "
+            "text_concurrency_per_gpu=%s (FS pull-workers; LLM gated per endpoint)",
+            [c.base_url for c in self._ollama_clients],
+            self._workers,
+            self._text_concurrency,
+        )
+
+    def _start_pull_workers(self) -> None:
+        gen = self._worker_gen
+        threads: list[threading.Thread] = []
+        for worker_id in range(self._workers):
+            thread = threading.Thread(
+                target=self.queue_worker,
+                args=(worker_id, gen),
+                daemon=True,
+                name=f"indexer-worker-{worker_id}-g{gen}",
+            )
+            thread.start()
+            threads.append(thread)
+        self._worker_threads = threads
+        self.log.info("started %s sticky pull-workers gen=%s", self._workers, gen)
+
+    def _reload_ollama_workers(self) -> None:
+        """Tear down sticky pull-workers and bind them to the new endpoint map."""
+        with self._worker_lock:
+            if self._stop.is_set():
+                return
+            self.log.info("ollama config changed — rebuilding text sticky workers")
+            self._worker_gen += 1
+            old = list(self._worker_threads)
+            for thread in old:
+                thread.join(timeout=45.0)
+            alive = [t.name for t in old if t.is_alive()]
+            if alive:
+                self.log.info(
+                    "text workers still finishing in-flight jobs after reload: %s",
+                    alive,
+                )
+            try:
+                get_settings.cache_clear()
+            except Exception:
+                pass
+            self.settings = get_settings()
+            self._bind_ollama_workers()
+            self._lock_dir = self.settings.config_dir / "locks"
+            try:
+                self._activity.clear_role("text")
+            except Exception:
+                pass
+            self._start_pull_workers()
+            self._config_watch.mark_current()
+
+    def _maybe_reload_ollama_workers(self) -> None:
+        if self._stop.is_set():
+            return
+        if self._config_watch.poll_ready():
+            try:
+                self._reload_ollama_workers()
+            except Exception as exc:  # noqa: BLE001
+                self.log.info(f"ollama worker reload failed err={exc}")
+
     def _periodic_rescan(self) -> None:
-        if self._stop.is_set() or self.repo.indexing_paused():
+        if self._stop.is_set() or self.repo.indexing_held():
             return
         if not self._scan_lock.acquire(blocking=False):
             return
@@ -207,13 +278,18 @@ class IndexerService:
             f"skipped_blocked={blocked_skipped}"
         )
 
-    def queue_worker(self, worker_id: int = 0) -> None:
+    def queue_worker(self, worker_id: int = 0, gen: int = 0) -> None:
         from marvinos_common.fleet import endpoint_can_accept_batch
         from marvinos_common.ollama_client import PeerRateLimited
 
         ollama = self._ollama_clients[worker_id % len(self._ollama_clients)]
-        while not self._stop.is_set():
-            if self.repo.indexing_paused():
+        ep_key = ollama.base_url.rstrip("/")
+        text_slot = self._text_slots.get(ep_key) or threading.BoundedSemaphore(
+            self._text_concurrency
+        )
+        excl = EndpointExclusiveLock(self._lock_dir, ollama.base_url)
+        while not self._stop.is_set() and self._worker_gen == gen:
+            if self.repo.indexing_held():
                 time.sleep(1.0)
                 continue
             job = self.repo.claim_next_job(["index", "reprocess", "delete", "move"])
@@ -249,14 +325,39 @@ class IndexerService:
                     if show_text_busy and not endpoint_can_accept_batch(
                         ollama.base_url, "text"
                     ):
-                        self.repo.fail_job(
+                        self.repo.release_job_wait(
                             job.id,
                             f"fair-share wait on {ollama.base_url}",
-                            retry=True,
+                            delay_seconds=2.0,
                         )  # type: ignore[arg-type]
                         time.sleep(2.0)
                         continue
+                    # Text LLM: respect per-GPU concurrency (default 1). Extra FS
+                    # workers keep hashing images; they must not pile generates
+                    # onto the same Ollama URL. Shared flock yields to vision.
+                    held_text_slot = False
+                    held_excl = False
                     if show_text_busy:
+                        if not text_slot.acquire(blocking=False):
+                            self.repo.release_job_wait(
+                                job.id,
+                                f"text concurrency wait on {ollama.base_url}",
+                                delay_seconds=0.5,
+                            )  # type: ignore[arg-type]
+                            time.sleep(0.5)
+                            continue
+                        held_text_slot = True
+                        if not excl.acquire(blocking=False, shared=True):
+                            text_slot.release()
+                            held_text_slot = False
+                            self.repo.release_job_wait(
+                                job.id,
+                                f"vision exclusive wait on {ollama.base_url}",
+                                delay_seconds=0.5,
+                            )  # type: ignore[arg-type]
+                            time.sleep(0.5)
+                            continue
+                        held_excl = True
                         try:
                             self._activity.set_busy(
                                 role="text",
@@ -286,6 +387,10 @@ class IndexerService:
                                 )
                             except Exception:
                                 pass
+                            if held_excl:
+                                excl.release()
+                            if held_text_slot:
+                                text_slot.release()
                 elif job.job_type == "delete":
                     self.repo.mark_deleted(job.path)
                     if self.settings.rag_enabled:
@@ -318,7 +423,11 @@ class IndexerService:
                     job.path,
                     exc.retry_after,
                 )
-                self.repo.fail_job(job.id, str(exc), retry=True)  # type: ignore[arg-type]
+                self.repo.release_job_wait(
+                    job.id,
+                    str(exc),
+                    delay_seconds=float(exc.retry_after or 2.0),
+                )  # type: ignore[arg-type]
                 time.sleep(exc.retry_after)
             except Exception as exc:
                 self.log.info(f"job failed id={job.id} type={job.job_type} path={job.path} err={exc}")
@@ -520,15 +629,17 @@ class IndexerService:
                 )
         except Exception as exc:  # noqa: BLE001
             self.log.info(f"startup stale job reclaim failed err={exc}")
+        try:
+            wait_fix = self.repo.requeue_admission_wait_errors()
+            if wait_fix.get("requeued_jobs"):
+                self.log.info(
+                    "startup requeued admission-wait errors count=%s",
+                    wait_fix["requeued_jobs"],
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.log.info(f"startup admission-wait requeue failed err={exc}")
         # Start pull-workers before heavy DB maintenance so the queue keeps draining.
-        for worker_id in range(self._workers):
-            threading.Thread(
-                target=self.queue_worker,
-                args=(worker_id,),
-                daemon=True,
-                name=f"indexer-worker-{worker_id}",
-            ).start()
-        self.log.info("started %s sticky pull-workers", self._workers)
+        self._start_pull_workers()
 
         def _startup_maintenance() -> None:
             try:
@@ -570,7 +681,8 @@ class IndexerService:
             self.initial_scan()
         last_stale_reclaim = time.monotonic()
         while not self._stop.is_set():
-            if self.repo.indexing_paused():
+            self._maybe_reload_ollama_workers()
+            if self.repo.indexing_held():
                 time.sleep(1)
                 continue
             now_m = time.monotonic()

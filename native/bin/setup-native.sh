@@ -36,6 +36,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [ -d "${STACK_ROOT}/native/bin" ]; then
   ROOT="${STACK_ROOT}"
 fi
+# shellcheck source=offline-bundle-paths.sh
+if [ -f "${ROOT}/native/bin/offline-bundle-paths.sh" ]; then
+  # shellcheck disable=SC1091
+  source "${ROOT}/native/bin/offline-bundle-paths.sh"
+fi
 
 MARVINOS_REBOOT_WHEN_DONE="${MARVINOS_REBOOT_WHEN_DONE:-0}"
 
@@ -77,10 +82,22 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+# LUKS check is advisory during setup. Never abort marvinos-setup for missing
+# LUKS — offline ISO / first-boot must continue (warning only). Opt-in hard fail:
+#   MARVINOS_LUKS_STRICT=1 sudo marvinos-setup
 LUKS_UNENCRYPTED=0
 if [ -f "${ROOT}/native/bin/check-luks.sh" ]; then
-  if ! bash "${ROOT}/native/bin/check-luks.sh" --strict; then
-    LUKS_UNENCRYPTED=1
+  if [ "${MARVINOS_LUKS_STRICT:-0}" = "1" ]; then
+    if ! bash "${ROOT}/native/bin/check-luks.sh" --strict; then
+      LUKS_UNENCRYPTED=1
+      echo "ERROR: MARVINOS_LUKS_STRICT=1 and LUKS was not detected — refusing setup." >&2
+      exit 2
+    fi
+  else
+    # Soft path: --detect exits 1 if unencrypted (sets flag); never --strict (exit 2).
+    if ! bash "${ROOT}/native/bin/check-luks.sh" --detect; then
+      LUKS_UNENCRYPTED=1
+    fi
   fi
   export MARVINOS_LUKS_CHECKED=1
 fi
@@ -133,12 +150,17 @@ ensure_runtime_prereqs() {
   need_cmd exiftool libimage-exiftool-perl
   [ -e /etc/ssl/certs/ca-certificates.crt ] || missing+=(ca-certificates)
   python3 -c 'import ensurepip, venv' >/dev/null 2>&1 || missing+=(python3-venv)
-  if [ "${#missing[@]}" -gt 0 ]; then
-    echo "==> Installing missing runtime prerequisites: ${missing[*]}"
-    apt-get update -qq >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" \
-      || { echo "Could not install prerequisites: ${missing[*]}" >&2; exit 1; }
+  if [ "${#missing[@]}" -eq 0 ]; then
+    return 0
   fi
+  echo "==> Installing missing runtime prerequisites: ${missing[*]}"
+  if declare -F marvinos_apt_update_soft >/dev/null 2>&1; then
+    marvinos_apt_update_soft
+  else
+    apt-get update -qq >/dev/null 2>&1 || true
+  fi
+  DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" \
+    || { echo "Could not install prerequisites: ${missing[*]} (offline ISO should preseed these)" >&2; exit 1; }
 }
 
 # Make sure the NVIDIA driver (hence usable CUDA level) matches every GPU architecture
@@ -273,9 +295,10 @@ systemctl daemon-reload
 
 resolve_advertise_host() {
   local host_ip fqdn ptr hn cand dom
-  host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+  # Guard: offline `ip route get` exits 2 under pipefail (see install-systemd.sh).
+  host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')" || true
   if [ -z "${host_ip}" ]; then
-    host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')" || true
   fi
   hn="$(hostname -s 2>/dev/null || echo localhost)"
   fqdn="$(hostname -f 2>/dev/null || echo "${hn}")"

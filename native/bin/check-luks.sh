@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Check whether critical MarvinOS paths sit on LUKS-encrypted volumes.
-# Always exits 0 unless --strict is passed; prints a prominent warning when unencrypted.
+# Default: warn and exit 0 when unencrypted (setup must not abort).
+# --detect: warn and exit 1 when unencrypted (flag for callers; not fatal to setup).
+# --strict: exit 2 when unencrypted — only for opt-in MARVINOS_LUKS_STRICT=1;
+# never use --strict from unattended first-boot / install-systemd mid-setup.
 set -euo pipefail
 
 STRICT=0
+DETECT=0
 QUIET_OK=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --strict) STRICT=1 ;;
+    --detect) DETECT=1 ;;
     --quiet-ok) QUIET_OK=1 ;;
   esac
   shift
@@ -97,5 +102,8 @@ EOF
 
 if [ "${STRICT}" -eq 1 ]; then
   exit 2
+fi
+if [ "${DETECT}" -eq 1 ]; then
+  exit 1
 fi
 exit 0

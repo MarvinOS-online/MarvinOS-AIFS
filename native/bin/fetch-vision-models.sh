@@ -3,20 +3,48 @@
 #   yunet.onnx        OpenCV YuNet face detector           (~0.2 MB)
 #   sface.onnx        OpenCV SFace face embedding           (~39 MB)
 #   clip_vision.onnx  CLIP ViT-B/32 image encoder (ONNX)    (~352 MB)
+# Prefer ISO/Calamares offline plant when present; else download.
 # Existing files are kept. Downloads go to *.part first so a dropped connection
 # never leaves a truncated model in place.
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=offline-bundle-paths.sh
+source "${SCRIPT_DIR}/offline-bundle-paths.sh"
 
 DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
 MODEL_DIR="${MARVINOS_VISION_MODEL_DIR:-${DATA_ROOT}/models/vision}"
 
 mkdir -p "${MODEL_DIR}"
 
+# Copy from offline plant if dest missing/too small.
+try_offline_copy() {
+  local name="$1" min_bytes="$2"
+  local dest="${MODEL_DIR}/${name}"
+  if [ -f "${dest}" ] && [ "$(stat -c %s "${dest}")" -ge "${min_bytes}" ]; then
+    return 0
+  fi
+  local src=""
+  src="$(marvinos_offline_find "vision/${name}" "models/vision/${name}" 2>/dev/null || true)"
+  if [ -n "${src}" ] && [ -f "${src}" ] \
+    && [ "$(stat -c %s "${src}")" -ge "${min_bytes}" ]; then
+    echo "    ok   ${name} (offline plant → ${MODEL_DIR})"
+    cp -a "${src}" "${dest}.part"
+    mv -f "${dest}.part" "${dest}"
+    chmod 644 "${dest}"
+    return 0
+  fi
+  return 1
+}
+
 fetch() {
   local name="$1" url="$2" min_bytes="$3"
   local dest="${MODEL_DIR}/${name}"
   if [ -f "${dest}" ] && [ "$(stat -c %s "${dest}")" -ge "${min_bytes}" ]; then
     echo "    ok   ${name} (present)"
+    return 0
+  fi
+  if try_offline_copy "${name}" "${min_bytes}"; then
     return 0
   fi
   echo "    get  ${name} <- ${url}"

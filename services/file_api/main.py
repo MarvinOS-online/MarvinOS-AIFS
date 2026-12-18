@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -2612,19 +2613,57 @@ def _invalidate_status_cache() -> None:
         _STATUS_CACHE["refreshing"] = False
 
 
+def _active_endpoint_urls() -> set[str]:
+    """Ollama URLs currently configured for any role (excludes unlinked fleet GPUs)."""
+    urls: set[str] = set()
+    for role in ("text", "rag", "vision"):
+        try:
+            for u in settings.resolved_ollama_urls(role=role):
+                if u:
+                    urls.add(str(u).rstrip("/"))
+        except Exception:
+            pass
+    return urls
+
+
+def _filter_endpoint_avg_rows(rows: list | None, keep: set[str]) -> list[dict]:
+    if not keep:
+        return list(rows or []) if isinstance(rows, list) else []
+    out: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or "").rstrip("/")
+        if url and url in keep:
+            out.append(row)
+    return out
+
+
 def _compute_status_payload() -> dict[str, Any]:
     stats = repo.stats(vision_pipeline=bool(settings.vision_enabled))
     stats["rag_enabled"] = settings.rag_enabled
     stats["vision_enabled"] = settings.vision_enabled
     stats["scan_roots"] = [str(p) for p in settings.resolved_scan_roots()]
     stats["qdrant"] = _qdrant_status()
+    # Hide EMA rows for GPUs / peers that are no longer configured.
+    active = _active_endpoint_urls()
+    if active:
+        stats["vision_endpoint_avgs"] = _filter_endpoint_avg_rows(
+            stats.get("vision_endpoint_avgs"), active
+        )
+        stats["rag_endpoint_avgs"] = _filter_endpoint_avg_rows(
+            stats.get("rag_endpoint_avgs"), active
+        )
     try:
-        fq = _failed_queue_with_acks(include_acked=False, limit=2000)
+        # Full-universe counts (not capped at the old 2000 UI page size).
+        fq = _failed_queue_with_acks(include_acked=False, limit=1)
         stats["failed_queue_unacked"] = int((fq.get("counts") or {}).get("active") or 0)
         stats["failed_queue_acked"] = int((fq.get("counts") or {}).get("acked") or 0)
+        stats["failed_queue_truncated"] = bool((fq.get("counts") or {}).get("truncated"))
     except Exception:
         stats["failed_queue_unacked"] = int(stats.get("errors") or 0)
         stats["failed_queue_acked"] = 0
+        stats["failed_queue_truncated"] = False
     return stats
 
 
@@ -2641,6 +2680,17 @@ def _refresh_status_bg() -> None:
             _STATUS_CACHE["refreshing"] = False
 
 
+def _with_live_indexing_hold(payload: dict[str, Any]) -> dict[str, Any]:
+    """Yield leases are short-lived; do not serve them from the 10s status cache."""
+    out = dict(payload)
+    paused = repo.indexing_paused()
+    yielded = repo.indexing_yielded()
+    out["indexing_paused"] = paused
+    out["indexing_yielded"] = yielded
+    out["indexing_held"] = paused or yielded
+    return out
+
+
 @app.get("/status")
 def status() -> dict[str, Any]:
     now = time.monotonic()
@@ -2651,13 +2701,13 @@ def status() -> dict[str, Any]:
             if age >= _STATUS_CACHE_TTL_SEC and not _STATUS_CACHE.get("refreshing"):
                 _STATUS_CACHE["refreshing"] = True
                 threading.Thread(target=_refresh_status_bg, daemon=True).start()
-            return cached
+            return _with_live_indexing_hold(cached)
 
     payload = _compute_status_payload()
     with _STATUS_CACHE_LOCK:
         _STATUS_CACHE["at"] = time.monotonic()
         _STATUS_CACHE["payload"] = payload
-    return payload
+    return _with_live_indexing_hold(payload)
 
 
 def _desktop_agent_headers() -> dict[str, str]:
@@ -2669,7 +2719,14 @@ def _desktop_agent_headers() -> dict[str, str]:
 
 @app.get("/system/load")
 def system_load() -> dict[str, Any]:
-    """Host CPU / RAM / GPU load via desktop agent (1s UI poll)."""
+    """Host CPU / RAM / GPU load via desktop agent (1s UI poll).
+
+    Enriches the payload with host power: measured GPU (all nvidia-smi GPUs)
+    + RAPL CPU, and class-based RAM/storage estimates.
+    """
+    from marvinos_common.host_power import merge_power_into_load
+
+    data: dict[str, Any]
     try:
         with httpx.Client(timeout=2.0) as client:
             resp = client.get(
@@ -2679,17 +2736,17 @@ def system_load() -> dict[str, Any]:
             if resp.status_code == 200:
                 data = resp.json()
                 data["source"] = "desktop_agent"
-                return data
-            return {
-                "source": "desktop_agent",
-                "error": f"agent HTTP {resp.status_code}",
-                "cpu_percent": None,
-                "ram_used_gib": None,
-                "ram_total_gib": None,
-                "gpu": {"available": False},
-            }
+            else:
+                data = {
+                    "source": "desktop_agent",
+                    "error": f"agent HTTP {resp.status_code}",
+                    "cpu_percent": None,
+                    "ram_used_gib": None,
+                    "ram_total_gib": None,
+                    "gpu": {"available": False},
+                }
     except Exception as exc:
-        return {
+        data = {
             "source": "desktop_agent",
             "error": str(exc)[:200],
             "cpu_percent": None,
@@ -2697,6 +2754,11 @@ def system_load() -> dict[str, Any]:
             "ram_total_gib": None,
             "gpu": {"available": False},
         }
+    try:
+        return merge_power_into_load(data)
+    except Exception:
+        data.setdefault("power", {"watts": None, "estimated": None})
+        return data
 
 
 def _ops_endpoint_catalog() -> list[dict[str, Any]]:
@@ -3702,7 +3764,12 @@ def _needs_sat_retry(data: dict | None, transport: str) -> bool:
 
 
 def collect_drive_health(*, force: bool = False) -> dict[str, Any]:
-    """SMART health for every real disk. One stuck drive cannot stall the others."""
+    """SMART health for disks that expose SMART data.
+
+    Devices with no SMART (typical USB flash sticks) are omitted so they do
+    not trip the health button as an un-acknowledgeable failure. One stuck
+    drive cannot stall the others.
+    """
     global _drive_health_cache, _drive_health_cache_at
     now = time.time()
     if (
@@ -3765,6 +3832,12 @@ def collect_drive_health(*, force: bool = False) -> dict[str, Any]:
             smartctl_ok = False
             err = "smartctl is not installed (package smartmontools)"
         summary = summarize_smart(data, err)
+        # USB sticks and other media often have no SMART at all. Including them
+        # as non-silenceable "unavailable" failures is noise — only report
+        # devices that actually returned SMART (USB HDD/SSD enclosures still
+        # show up when -d sat works).
+        if str(summary.get("assessment") or "") == "unavailable":
+            continue
         drive = {
             "name": name,
             "path": path,
@@ -3792,6 +3865,7 @@ def collect_drive_health(*, force: bool = False) -> dict[str, Any]:
         if rank.get(a, 0) > rank.get(worst, 0):
             worst = a
     if not drives:
+        # No SMART-capable disks found (or smartctl missing / every probe failed).
         worst = "unavailable"
 
     result = {
@@ -4038,6 +4112,51 @@ def _worker_activity_from_json(urls: list[str]) -> dict[str, Any]:
     }
 
 
+_INTERACTIVE_DRAIN_SEC = 8.0
+
+
+def _indexer_gpu_busy() -> bool:
+    """True when an indexer worker is in a real GPU job, not just waiting."""
+    try:
+        snap = worker_activity()
+    except Exception:
+        return False
+    for endpoint in snap.get("endpoints") or []:
+        if not isinstance(endpoint, dict):
+            continue
+        for job in endpoint.get("jobs") or []:
+            if not isinstance(job, dict):
+                continue
+            path = str(job.get("path") or "").strip()
+            if path and path != "(waiting)":
+                return True
+    return False
+
+
+def _drain_indexer_gpu(timeout: float = _INTERACTIVE_DRAIN_SEC) -> None:
+    """Wait briefly for in-flight indexer GPU work after new claims are held."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while time.monotonic() < deadline:
+        if not _indexer_gpu_busy():
+            return
+        time.sleep(0.25)
+
+
+@contextmanager
+def _interactive_gpu_hold() -> Iterator[None]:
+    repo.begin_interactive_yield()
+    try:
+        _drain_indexer_gpu()
+        yield
+    finally:
+        repo.end_interactive_yield()
+
+
+def _search_needs_gpu(mode: str) -> bool:
+    """RAG/Both embed the query; the LLM ranker currently runs only for Both."""
+    return str(mode or "").strip().lower() in {"rag", "both"}
+
+
 @app.get("/files/{file_id}")
 def get_file(file_id: int) -> dict[str, Any]:
     rec = repo.get_by_id(file_id)
@@ -4169,15 +4288,21 @@ def search(
     build_context: bool = False,
     scope: Literal["local", "fleet"] = "local",
 ) -> SearchResponse:
-    return _run_search(
-        q=q,
-        mode=mode,
-        limit=limit,
-        rank=rank,
-        build_context=build_context,
-        force_rank=False,
-        scope=scope,
-    )
+    def _run() -> SearchResponse:
+        return _run_search(
+            q=q,
+            mode=mode,
+            limit=limit,
+            rank=rank,
+            build_context=build_context,
+            force_rank=False,
+            scope=scope,
+        )
+
+    if _search_needs_gpu(mode):
+        with _interactive_gpu_hold():
+            return _run()
+    return _run()
 
 
 def _search_fetch_pool(limit: int, *, oversample: bool = False) -> int:
@@ -5769,7 +5894,8 @@ def _run_ask(
 @app.post("/ask", response_model=AskResponse)
 def ask(req: AskRequest) -> AskResponse:
     """Search → rank/select → assemble context → grounded LLM answer."""
-    return _run_ask(req)
+    with _interactive_gpu_hold():
+        return _run_ask(req)
 
 
 @app.post("/ask/stream")
@@ -5777,8 +5903,9 @@ def ask_stream(req: AskRequest) -> StreamingResponse:
     """NDJSON progress stream for Ask UI status steps, then a final result event."""
 
     def events() -> Iterator[bytes]:
-        for evt in _ask_events(req):
-            yield (json.dumps(evt) + "\n").encode("utf-8")
+        with _interactive_gpu_hold():
+            for evt in _ask_events(req):
+                yield (json.dumps(evt) + "\n").encode("utf-8")
 
     return StreamingResponse(
         events(),
@@ -6030,6 +6157,19 @@ def apply_ollama_gpus(req: OllamaGpusApplyRequest | None = None) -> dict[str, An
         )
         indexer_units = {unit: _unit_active(unit) for unit in _INDEXER_UNITS}
 
+    # Keep rag-concurrency.json URL→GPU map aligned with the new ports, and drop
+    # Files status EMAs for endpoints that are no longer configured.
+    try:
+        from marvinos_common.rag_concurrency import remap_bench_to_gpus
+
+        remap_bench_to_gpus(gpus_path=settings.config_dir / "ollama_gpus.json")
+    except Exception as exc:
+        log.info("rag-concurrency remap skipped err=%s", exc)
+    try:
+        repo.prune_endpoint_averages(keep_urls=_active_endpoint_urls())
+    except Exception as exc:
+        log.info("endpoint avg prune skipped err=%s", exc)
+
     # Ask/ranker hold long-lived OllamaClient URLs from process start. After a GPU
     # role/port change (e.g. dropping :11435), bounce them so the next Ask does
     # not hit Connection refused on a stopped worker.
@@ -6112,34 +6252,107 @@ def _failed_item_key(item: dict[str, Any]) -> str:
     )
 
 
-def _load_failed_queue_acks() -> dict[str, dict[str, Any]]:
+def _load_failed_queue_ack_state() -> dict[str, Any]:
+    """Return ``{acks, unacks, ack_all_before}`` from disk."""
     path = _failed_queue_ack_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return {}
-    items = raw.get("acks") if isinstance(raw, dict) else None
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    items = raw.get("acks")
     if not isinstance(items, dict):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
+        items = {}
+    acks: dict[str, dict[str, Any]] = {}
     for key, meta in items.items():
         k = str(key or "").strip()
         if not k:
             continue
-        out[k] = meta if isinstance(meta, dict) else {"acked_at": str(meta or "")}
-    return out
+        acks[k] = meta if isinstance(meta, dict) else {"acked_at": str(meta or "")}
+    unacks_raw = raw.get("unacks")
+    unacks: set[str] = set()
+    if isinstance(unacks_raw, dict):
+        unacks = {str(k).strip() for k in unacks_raw if str(k).strip()}
+    elif isinstance(unacks_raw, list):
+        unacks = {str(k).strip() for k in unacks_raw if str(k).strip()}
+    before = str(raw.get("ack_all_before") or "").strip() or None
+    return {"acks": acks, "unacks": unacks, "ack_all_before": before}
 
 
-def _save_failed_queue_acks(acks: dict[str, dict[str, Any]]) -> None:
+def _load_failed_queue_acks() -> dict[str, dict[str, Any]]:
+    return _load_failed_queue_ack_state()["acks"]
+
+
+def _save_failed_queue_ack_state(
+    acks: dict[str, dict[str, Any]],
+    *,
+    unacks: set[str] | None = None,
+    ack_all_before: str | None = None,
+    clear_watermark: bool = False,
+) -> None:
     path = _failed_queue_ack_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    prev = _load_failed_queue_ack_state()
+    if unacks is None:
+        unacks = set(prev.get("unacks") or set())
+    if clear_watermark:
+        before: str | None = None
+    elif ack_all_before is not None:
+        before = str(ack_all_before).strip() or None
+    else:
+        before = prev.get("ack_all_before")
     tmp = path.with_suffix(".tmp")
     payload = {
         "acks": acks,
+        "unacks": sorted(unacks),
+        "ack_all_before": before,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _save_failed_queue_acks(acks: dict[str, dict[str, Any]]) -> None:
+    _save_failed_queue_ack_state(acks)
+
+
+def _normalize_ts(value: str | None) -> str:
+    """Normalize ISO timestamps so Z and +00:00 compare correctly."""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # Drop subseconds for stable watermark compares against second-resolution stamps.
+    if "." in s and "+" in s:
+        head, _, rest = s.partition(".")
+        tz = rest[rest.find("+") :] if "+" in rest else rest[rest.find("-") :] if "-" in rest[1:] else ""
+        s = head + (tz if tz.startswith(("+", "-")) else "")
+    elif "." in s and s.count("-") >= 2:
+        head, _, _frac = s.partition(".")
+        s = head
+    return s
+
+
+def _failed_item_is_acked(
+    item: dict[str, Any],
+    *,
+    acks: dict[str, dict[str, Any]],
+    unacks: set[str],
+    ack_all_before: str | None,
+) -> bool:
+    key = _failed_item_key(item)
+    if key in unacks:
+        return False
+    if key in acks:
+        return True
+    if ack_all_before:
+        updated = _normalize_ts(str(item.get("updated_at") or ""))
+        before = _normalize_ts(ack_all_before)
+        if updated and before and updated <= before:
+            return True
+    return False
 
 
 def _failed_queue_with_acks(
@@ -6147,22 +6360,71 @@ def _failed_queue_with_acks(
     include_acked: bool = False,
     only_acked: bool = False,
     limit: int = 500,
+    for_ack_all: bool = False,
 ) -> dict[str, Any]:
-    raw = repo.list_failed_queue(limit=limit)
-    acks = _load_failed_queue_acks()
-    items_out: list[dict[str, Any]] = []
+    """List failed items with ack overlays.
+
+    Counts always use a full (keys-only) scan so the header badge is not capped
+    at the UI page size. Stale ack pruning only runs against that complete key
+    set — never against a truncated page (that was wiping ack-all results).
+    """
+    # Complete universe for counts + safe stale pruning. Ack-all reuses one full
+    # fetch (with error text); normal UI uses a keys-only scan + a small page.
+    if for_ack_all:
+        page = repo.list_failed_queue(limit=None, keys_only=False)
+        universe_items = list(page.get("items") or [])
+        page_items = universe_items
+        count_base = dict(page.get("counts") or {})
+    else:
+        universe = repo.list_failed_queue(limit=None, keys_only=True)
+        universe_items = list(universe.get("items") or [])
+        page = repo.list_failed_queue(limit=limit, keys_only=False)
+        page_items = list(page.get("items") or [])
+        count_base = dict(universe.get("counts") or {})
+        count_base.update(page.get("counts") or {})
+
+    live_keys = {_failed_item_key(it) for it in universe_items}
+    state = _load_failed_queue_ack_state()
+    acks: dict[str, dict[str, Any]] = state["acks"]
+    unacks: set[str] = set(state.get("unacks") or set())
+    ack_all_before: str | None = state.get("ack_all_before")
+    # Only prune individual ack/unack keys against the full universe — never a
+    # truncated UI page (that used to wipe acknowledge-all).
+    stale_acks = [k for k in acks if k not in live_keys]
+    stale_unacks = [k for k in unacks if k not in live_keys]
+    if stale_acks or stale_unacks:
+        for k in stale_acks:
+            acks.pop(k, None)
+        unacks -= set(stale_unacks)
+        try:
+            _save_failed_queue_ack_state(acks, unacks=unacks)
+        except OSError:
+            pass
+
     active = 0
     acked = 0
-    # Drop stale ack keys that no longer appear in the live failed set.
-    live_keys: set[str] = set()
-    for item in raw.get("items") or []:
-        key = _failed_item_key(item)
-        live_keys.add(key)
-        is_acked = key in acks
-        if is_acked:
+    for item in universe_items:
+        if _failed_item_is_acked(
+            item, acks=acks, unacks=unacks, ack_all_before=ack_all_before
+        ):
             acked += 1
         else:
             active += 1
+
+    # Watermark covers failures outside the hard-max fetch window too.
+    db_est = int(count_base.get("db_total_est") or len(universe_items))
+    if ack_all_before and db_est > len(universe_items):
+        # Everything not loaded is older than the newest hard-max window and was
+        # present at ack-all time → treat overflow as acknowledged.
+        acked += db_est - len(universe_items)
+        # active stays as counted among the loaded universe only.
+
+    items_out: list[dict[str, Any]] = []
+    for item in page_items:
+        key = _failed_item_key(item)
+        is_acked = _failed_item_is_acked(
+            item, acks=acks, unacks=unacks, ack_all_before=ack_all_before
+        )
         row = dict(item)
         row["acknowledged"] = is_acked
         row["ack_key"] = key
@@ -6171,20 +6433,15 @@ def _failed_queue_with_acks(
         if not include_acked and not only_acked and is_acked:
             continue
         items_out.append(row)
-    stale = [k for k in acks if k not in live_keys]
-    if stale:
-        for k in stale:
-            acks.pop(k, None)
-        try:
-            _save_failed_queue_acks(acks)
-        except OSError:
-            pass
-        acked = sum(1 for it in (raw.get("items") or []) if _failed_item_key(it) in acks)
-        active = max(0, len(raw.get("items") or []) - acked)
-    counts = dict(raw.get("counts") or {})
+
+    counts = count_base
     counts["active"] = active
     counts["acked"] = acked
-    counts["total"] = active if not include_acked and not only_acked else len(items_out)
+    counts["total"] = active if not include_acked and not only_acked else (
+        acked if only_acked else active + acked
+    )
+    counts["shown"] = len(items_out)
+    counts["universe"] = len(universe_items)
     return {
         "items": items_out,
         "counts": counts,
@@ -6228,11 +6485,14 @@ def _match_failed_refs(
 
 @app.get("/ops/failed-queue")
 def get_failed_queue(
-    limit: int = Query(500, ge=1, le=2000),
+    limit: int = Query(500, ge=1, le=10000),
     include_acked: bool = Query(False),
     only_acked: bool = Query(False),
 ) -> dict[str, Any]:
-    """List failed jobs/files. Default hides acknowledged items."""
+    """List failed jobs/files. Default hides acknowledged items.
+
+    ``counts.active`` / ``counts.acked`` reflect the full queue (not just this page).
+    """
     return _failed_queue_with_acks(
         include_acked=bool(include_acked),
         only_acked=bool(only_acked),
@@ -6246,7 +6506,7 @@ def reprocess_failed_queue(req: FailedQueueReprocessRequest) -> dict[str, Any]:
     if not req.all and not req.items:
         raise HTTPException(status_code=400, detail="Provide items or set all=true")
     # Reprocess clears acknowledgements for matched items so retries show again if they fail.
-    live = repo.list_failed_queue(limit=2000).get("items") or []
+    live = repo.list_failed_queue(limit=None).get("items") or []
     matched = _match_failed_refs(
         live, req.items, all_items=bool(req.all)
     )
@@ -6276,14 +6536,44 @@ def acknowledge_failed_queue(req: FailedQueueAckRequest) -> dict[str, Any]:
     """Mark selected (or all active) failed items as acknowledged / won't reprocess for now."""
     if not req.all and not req.items:
         raise HTTPException(status_code=400, detail="Provide items or set all=true")
-    payload = _failed_queue_with_acks(include_acked=True, limit=2000)
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    state = _load_failed_queue_ack_state()
+    acks: dict[str, dict[str, Any]] = state["acks"]
+    unacks: set[str] = set(state.get("unacks") or set())
+
+    if req.all:
+        # Watermark covers every current failure (including beyond the list cap)
+        # without writing hundreds of thousands of ack keys.
+        before_count = int(
+            (_failed_queue_with_acks(include_acked=False, limit=1).get("counts") or {}).get(
+                "active"
+            )
+            or 0
+        )
+        try:
+            _save_failed_queue_ack_state(
+                {},
+                unacks=set(),
+                ack_all_before=now,
+            )
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        refreshed = _failed_queue_with_acks(include_acked=False, limit=500)
+        _invalidate_status_cache()
+        return {
+            "ok": True,
+            "acknowledged": before_count,
+            "failed_queue": refreshed,
+            "summary": f"Acknowledged {before_count:,} failed item(s)",
+        }
+
+    payload = _failed_queue_with_acks(include_acked=True, limit=10_000)
     live = payload.get("items") or []
     active = [it for it in live if not it.get("acknowledged")]
-    matched = _match_failed_refs(active, req.items, all_items=bool(req.all))
-    acks = _load_failed_queue_acks()
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    matched = _match_failed_refs(active, req.items, all_items=False)
     for it in matched:
         key = _failed_item_key(it)
+        unacks.discard(key)
         acks[key] = {
             "acked_at": now,
             "path": it.get("path") or "",
@@ -6293,7 +6583,7 @@ def acknowledge_failed_queue(req: FailedQueueAckRequest) -> dict[str, Any]:
             "error": str(it.get("error") or "")[:500],
         }
     try:
-        _save_failed_queue_acks(acks)
+        _save_failed_queue_ack_state(acks, unacks=unacks)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     refreshed = _failed_queue_with_acks(include_acked=False, limit=500)
@@ -6311,14 +6601,39 @@ def unacknowledge_failed_queue(req: FailedQueueAckRequest) -> dict[str, Any]:
     """Restore acknowledged items to the active failed queue list."""
     if not req.all and not req.items:
         raise HTTPException(status_code=400, detail="Provide items or set all=true")
-    payload = _failed_queue_with_acks(only_acked=True, limit=2000)
+    state = _load_failed_queue_ack_state()
+    acks: dict[str, dict[str, Any]] = state["acks"]
+    unacks: set[str] = set(state.get("unacks") or set())
+
+    if req.all:
+        before = int(
+            (_failed_queue_with_acks(only_acked=True, limit=1).get("counts") or {}).get("acked")
+            or 0
+        )
+        try:
+            _save_failed_queue_ack_state({}, unacks=set(), clear_watermark=True)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        refreshed = _failed_queue_with_acks(only_acked=True, limit=500)
+        _invalidate_status_cache()
+        return {
+            "ok": True,
+            "unacknowledged": before,
+            "failed_queue": refreshed,
+            "summary": f"Unacknowledged {before:,} item(s)",
+        }
+
+    payload = _failed_queue_with_acks(only_acked=True, limit=10_000)
     acked_items = payload.get("items") or []
-    matched = _match_failed_refs(acked_items, req.items, all_items=bool(req.all))
-    acks = _load_failed_queue_acks()
+    matched = _match_failed_refs(acked_items, req.items, all_items=False)
     for it in matched:
-        acks.pop(_failed_item_key(it), None)
+        key = _failed_item_key(it)
+        acks.pop(key, None)
+        # Explicitly carve out of an ack-all watermark when present.
+        if state.get("ack_all_before"):
+            unacks.add(key)
     try:
-        _save_failed_queue_acks(acks)
+        _save_failed_queue_ack_state(acks, unacks=unacks)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     refreshed = _failed_queue_with_acks(only_acked=True, limit=500)
@@ -7373,6 +7688,30 @@ def ops_save_ollama_endpoints(req: OllamaEndpointsUpdateRequest) -> dict[str, An
             applied = apply_ollama_gpus(OllamaGpusApplyRequest(restart_indexers=True))
         except Exception:
             applied = {"indexer_units": _systemctl_indexer_units("restart")}
+    else:
+        # Still drop status rows / remapped bench entries for removed remotes.
+        try:
+            from marvinos_common.rag_concurrency import remap_bench_to_gpus
+
+            remap_bench_to_gpus(gpus_path=settings.config_dir / "ollama_gpus.json")
+        except Exception:
+            pass
+        try:
+            # Temporarily clear settings cache so resolved URLs match the new file.
+            from marvinos_common.config import get_settings
+
+            get_settings.cache_clear()
+            repo.prune_endpoint_averages(keep_urls=_active_endpoint_urls())
+        except Exception:
+            pass
+        # Endpoint role/URL edits still need sticky workers rebuilt even when
+        # GPU apply is skipped.
+        try:
+            applied = {
+                "indexer_units": _systemctl_indexer_units("restart"),
+            }
+        except Exception as exc:
+            applied = {"indexer_restart_error": str(exc)}
     return {"status": "saved", "endpoints": ep_payload, "applied": applied}
 
 

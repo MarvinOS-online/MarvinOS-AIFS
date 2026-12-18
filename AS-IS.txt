@@ -1,0 +1,38 @@
+MarvinOS AS-IS Notice (hardware and software risk)
+=================================================
+
+IMPORTANT — READ BEFORE INSTALLING OR RUNNING MarvinOS / marvinos-desktop /
+marvinos-setup / the MarvinOS installer ISO.
+
+THE SOFTWARE AND ANY ASSOCIATED INSTALLER, DRIVERS, FIRMWARE HELPERS, AND
+CONFIGURATION CHANGES ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL THE
+AUTHORS, COPYRIGHT HOLDERS, DISTRIBUTORS, OR CONTRIBUTORS BE LIABLE FOR ANY
+CLAIM, DAMAGES, OR OTHER LIABILITY — WHETHER IN CONTRACT, TORT, OR OTHERWISE —
+ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE, INCLUDING WITHOUT LIMITATION:
+
+  • Loss of data, files, or encryption keys
+  • Disk repartitioning, LUKS/encryption, or bootloader changes
+  • NVIDIA / GPU driver installation, replacement, downgrade, or removal
+  • Kernel module (DKMS) builds, Secure Boot / signing issues
+  • System instability, boot failure, display/GPU failure, or "bricked" hardware
+  • Thermal, power, or performance side effects
+  • Network exposure, misconfiguration, or security incidents
+  • Any direct, indirect, incidental, special, consequential, or punitive damages
+
+You acknowledge that setup may download or install third-party components
+(including proprietary NVIDIA drivers and CUDA/cuDNN runtime libraries) under
+their own licenses, and that those components can modify low-level system
+software. You accept full responsibility for backups, testing, and recovery
+before running installation or setup on production machines.
+
+By checking the installer acceptance box for this notice (or by installing /
+running the software), you confirm that you have read and understood this
+AS-IS notice and agree to use the software at your own risk.
+
+Copyright notices and the GNU Affero General Public License v3 for
+MarvinOS-authored software are provided separately (see LICENSE).

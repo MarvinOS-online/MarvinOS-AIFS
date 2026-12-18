@@ -154,11 +154,19 @@ class FailedQueueDialog(Adw.Window):
         self.refresh_btn.set_sensitive(not busy)
         self.select_all_btn.set_sensitive(not busy and bool(self._visible_rows))
         self.select_none_btn.set_sensitive(not busy and bool(self._selected_keys))
-        self.reprocess_all_btn.set_sensitive(not busy and bool(self._all_items) and self._view == "active")
+        active = int(self._counts.get("active") or 0)
+        acked = int(self._counts.get("acked") or 0)
+        self.reprocess_all_btn.set_sensitive(
+            not busy and self._view == "active" and (active > 0 or bool(self._all_items))
+        )
         self.reprocess_selected_btn.set_sensitive(not busy and bool(self._selected_keys))
-        self.ack_all_btn.set_sensitive(not busy and bool(self._all_items) and self._view == "active")
+        self.ack_all_btn.set_sensitive(
+            not busy and self._view == "active" and (active > 0 or bool(self._all_items))
+        )
         self.ack_selected_btn.set_sensitive(not busy and bool(self._selected_keys) and self._view == "active")
-        self.unack_all_btn.set_sensitive(not busy and bool(self._all_items) and self._view == "acked")
+        self.unack_all_btn.set_sensitive(
+            not busy and self._view == "acked" and (acked > 0 or bool(self._all_items))
+        )
         self.unack_selected_btn.set_sensitive(not busy and bool(self._selected_keys) and self._view == "acked")
 
     def apply_data(self, data: dict) -> None:
@@ -203,12 +211,24 @@ class FailedQueueDialog(Adw.Window):
         acked = int(self._counts.get("acked", len(self._all_items) if self._view == "acked" else 0))
         shown = len(self._all_items)
         sel = len(self._selected_keys)
+        truncated = bool(self._counts.get("truncated")) or (
+            self._view == "active" and active > shown > 0
+        ) or (self._view == "acked" and acked > shown > 0)
         if self._view == "acked":
             if shown == 0:
-                self.summary_label.set_text("No acknowledged failures.")
-            else:
                 self.summary_label.set_text(
-                    f"{shown:,} acknowledged · {sel:,} selected · {active:,} still active"
+                    f"No acknowledged failures · {active:,} still active"
+                    if active
+                    else "No acknowledged failures."
+                )
+            else:
+                head = (
+                    f"Showing {shown:,} of {acked:,} acknowledged"
+                    if truncated and acked > shown
+                    else f"{acked:,} acknowledged"
+                )
+                self.summary_label.set_text(
+                    f"{head} · {sel:,} selected · {active:,} still active"
                 )
         else:
             if shown == 0:
@@ -218,7 +238,12 @@ class FailedQueueDialog(Adw.Window):
                     else "No failed items in the queue."
                 )
             else:
-                bits = [f"{shown:,} unacknowledged"]
+                head = (
+                    f"Showing {shown:,} of {active:,} unacknowledged"
+                    if truncated and active > shown
+                    else f"{active:,} unacknowledged"
+                )
+                bits = [head]
                 if acked:
                     bits.append(f"{acked:,} acknowledged")
                 bits.append(f"{sel:,} selected")
