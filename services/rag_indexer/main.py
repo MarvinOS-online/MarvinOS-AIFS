@@ -21,6 +21,7 @@ if _COMMON_ROOT.is_dir():
 from marvinos_common import fleet_router
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository
+from marvinos_common.ollama_config_watch import OllamaConfigWatcher
 from marvinos_common.fleet_sync_state import safe_record_rag_op
 from marvinos_common.sidecar import (
     find_matching_sidecar,
@@ -489,12 +490,50 @@ class RagIndexer:
         self.settings.ensure_dirs()
         self.log = setup_logging(self.settings.logs_dir, "rag_indexer")
         self.repo = FSIRepository(self.settings.db_path)
-        rag_timeout = max(60.0, float(self.settings.rag_ollama_timeout))
-        self._ollama_clients = self.settings.make_sticky_ollama_clients(
-            timeout=rag_timeout, role="rag"
+        self._rag_timeout = max(60.0, float(self.settings.rag_ollama_timeout))
+        self._bind_ollama_workers()
+        self.qdrant = QdrantClient(
+            self.settings.qdrant_uri,
+            self.settings.qdrant_api_key,
+            self.settings.qdrant_collection,
         )
+        self.pending_upserts = PendingUpsertStore(
+            self.settings.data_dir / "rag_pending_upserts"
+        )
+        self._stop = False
+        self._worker_gen = 0
+        self._worker_threads: list[threading.Thread] = []
+        self._worker_lock = threading.Lock()
+        self._config_watch = OllamaConfigWatcher(self.settings.config_dir)
+        self._vector_size: int | None = None
+        self._vector_lock = threading.Lock()
+        self._delete_lock = threading.Lock()
+        self._qdrant_down_log_at = 0.0
+        self._activity = WorkerActivityStore(
+            self.settings.config_dir / "worker_activity.json"
+        )
+        self._lock_dir = self.settings.config_dir / "locks"
+        try:
+            self._activity.clear_role("rag")
+        except Exception:
+            pass
+        pending_n = self.pending_upserts.count()
+        if pending_n:
+            self.log.info(
+                "rag pending upsert files=%s dir=%s",
+                pending_n,
+                self.pending_upserts.root,
+            )
+
+    def stop(self, *_args) -> None:
+        self._stop = True
+
+    def _bind_ollama_workers(self) -> None:
         from marvinos_common.fleet import rag_concurrency_for_endpoint
 
+        self._ollama_clients = self.settings.make_sticky_ollama_clients(
+            timeout=self._rag_timeout, role="rag"
+        )
         per_gpu_counts: dict[str, int] = {}
         buckets: list[list[Any]] = []
         for c in self._ollama_clients:
@@ -520,37 +559,62 @@ class RagIndexer:
             per_gpu_counts,
             per_host,
         )
-        self.qdrant = QdrantClient(
-            self.settings.qdrant_uri,
-            self.settings.qdrant_api_key,
-            self.settings.qdrant_collection,
-        )
-        self.pending_upserts = PendingUpsertStore(
-            self.settings.data_dir / "rag_pending_upserts"
-        )
-        self._stop = False
-        self._vector_size: int | None = None
-        self._vector_lock = threading.Lock()
-        self._delete_lock = threading.Lock()
-        self._qdrant_down_log_at = 0.0
-        self._activity = WorkerActivityStore(
-            self.settings.config_dir / "worker_activity.json"
-        )
-        self._lock_dir = self.settings.config_dir / "locks"
-        try:
-            self._activity.clear_role("rag")
-        except Exception:
-            pass
-        pending_n = self.pending_upserts.count()
-        if pending_n:
-            self.log.info(
-                "rag pending upsert files=%s dir=%s",
-                pending_n,
-                self.pending_upserts.root,
-            )
 
-    def stop(self, *_args) -> None:
-        self._stop = True
+    def _start_rag_workers(self) -> None:
+        gen = self._worker_gen
+        threads: list[threading.Thread] = []
+        for worker_id in range(self._workers):
+            thread = threading.Thread(
+                target=self.worker_loop,
+                args=(worker_id, gen),
+                daemon=True,
+                name=f"rag-worker-{worker_id}-g{gen}",
+            )
+            thread.start()
+            threads.append(thread)
+        self._worker_threads = threads
+
+    def _reload_ollama_workers(self) -> None:
+        with self._worker_lock:
+            if self._stop:
+                return
+            self.log.info("ollama config changed — rebuilding rag sticky workers")
+            self._worker_gen += 1
+            old = list(self._worker_threads)
+            for thread in old:
+                thread.join(timeout=45.0)
+            alive = [t.name for t in old if t.is_alive()]
+            if alive:
+                self.log.info(
+                    "rag workers still finishing in-flight jobs after reload: %s",
+                    alive,
+                )
+            try:
+                get_settings.cache_clear()
+            except Exception:
+                pass
+            self.settings = get_settings()
+            self._rag_timeout = max(60.0, float(self.settings.rag_ollama_timeout))
+            self._bind_ollama_workers()
+            try:
+                self.repo.set_stage_parallel_workers("rag", self._workers)
+            except Exception:
+                pass
+            try:
+                self._activity.clear_role("rag")
+            except Exception:
+                pass
+            self._start_rag_workers()
+            self._config_watch.mark_current()
+
+    def _maybe_reload_ollama_workers(self) -> None:
+        if self._stop:
+            return
+        if self._config_watch.poll_ready():
+            try:
+                self._reload_ollama_workers()
+            except Exception as exc:  # noqa: BLE001
+                self.log.info("ollama worker reload failed err=%s", exc)
 
     def _doc_id(self, path: str, sha256: str) -> str:
         return hashlib.sha256(f"{path}:{sha256}".encode()).hexdigest()
@@ -1178,14 +1242,15 @@ class RagIndexer:
         excl: EndpointExclusiveLock,
         worker_id: int,
         endpoint: str,
+        gen: int = 0,
     ) -> bool:
         """Block until this sticky host is free of a concurrent vision job.
 
         Uses a shared lock (LOCK_SH) so multiple RAG workers run concurrently on
         the same GPU while still remaining mutually exclusive with Vision (LOCK_EX).
         """
-        while not self._stop:
-            if self.repo.indexing_paused():
+        while not self._stop and self._worker_gen == gen:
+            if self.repo.indexing_held():
                 time.sleep(1.0)
                 continue
             if excl.acquire(blocking=False, shared=True):
@@ -1200,19 +1265,19 @@ class RagIndexer:
             time.sleep(0.25)
         return False
 
-    def worker_loop(self, worker_id: int = 0) -> None:
+    def worker_loop(self, worker_id: int = 0, gen: int = 0) -> None:
         from marvinos_common.fleet import endpoint_can_accept_batch
         from marvinos_common.ollama_client import PeerRateLimited
 
         # Per-thread sticky client (never store on self — races across workers).
         ollama = self._worker_clients[worker_id % len(self._worker_clients)]
         excl = EndpointExclusiveLock(self._lock_dir, ollama.base_url)
-        while not self._stop:
+        while not self._stop and self._worker_gen == gen:
             try:
                 if not self.settings.rag_enabled:
                     time.sleep(5)
                     continue
-                if self.repo.indexing_paused():
+                if self.repo.indexing_held():
                     time.sleep(1.0)
                     continue
 
@@ -1262,20 +1327,22 @@ class RagIndexer:
                         if not endpoint_can_accept_batch(ollama.base_url, "rag"):
                             if rec and rec.id:
                                 self.repo.set_rag_status(rec.id, "pending")
-                            self.repo.fail_job(
+                            self.repo.release_job_wait(
                                 job.id,
                                 f"fair-share wait on {ollama.base_url}",
-                                retry=True,
+                                delay_seconds=2.0,
                             )  # type: ignore[arg-type]
                             time.sleep(2.0)
                             continue
                         if not self._acquire_endpoint(
-                            excl=excl, worker_id=worker_id, endpoint=ollama.base_url
+                            excl=excl, worker_id=worker_id, endpoint=ollama.base_url, gen=gen
                         ):
                             if rec and rec.id:
                                 self.repo.set_rag_status(rec.id, "pending")
-                            self.repo.fail_job(
-                                job.id, "shutdown before exclusive acquire", retry=True
+                            self.repo.release_job_wait(
+                                job.id,
+                                "shutdown before exclusive acquire",
+                                delay_seconds=0.5,
                             )  # type: ignore[arg-type]
                             continue
                         try:
@@ -1296,8 +1363,10 @@ class RagIndexer:
                             )
                             if rec and rec.id:
                                 self.repo.set_rag_status(rec.id, "pending")
-                            self.repo.fail_job(
-                                job.id, str(exc), retry=True
+                            self.repo.release_job_wait(
+                                job.id,
+                                str(exc),
+                                delay_seconds=float(exc.retry_after or 2.0),
                             )  # type: ignore[arg-type]
                             time.sleep(exc.retry_after)
                         except Exception as exc:
@@ -1339,7 +1408,7 @@ class RagIndexer:
                     time.sleep(2.0)
                     continue
                 if not self._acquire_endpoint(
-                    excl=excl, worker_id=worker_id, endpoint=ollama.base_url
+                    excl=excl, worker_id=worker_id, endpoint=ollama.base_url, gen=gen
                 ):
                     if rec.id:
                         self.repo.set_rag_status(rec.id, "pending")
@@ -1407,17 +1476,7 @@ class RagIndexer:
         except Exception as exc:  # noqa: BLE001
             self.log.info("startup stale rag reclaim failed err=%s", exc)
         self.log.info("rag indexer running workers=%s", self._workers)
-        threads = [
-            threading.Thread(
-                target=self.worker_loop,
-                args=(worker_id,),
-                daemon=True,
-                name=f"rag-worker-{worker_id}",
-            )
-            for worker_id in range(self._workers)
-        ]
-        for thread in threads:
-            thread.start()
+        self._start_rag_workers()
         # Backfill same-hash twins in the background so workers are not blocked.
         if self.settings.rag_enabled:
             threading.Thread(
@@ -1430,10 +1489,11 @@ class RagIndexer:
         )
         last_stale_reclaim = time.monotonic()
         while not self._stop:
+            self._maybe_reload_ollama_workers()
             now_m = time.monotonic()
             if now_m - last_stale_reclaim >= 60.0:
                 last_stale_reclaim = now_m
-                if not self.repo.indexing_paused():
+                if not self.repo.indexing_held():
                     try:
                         reclaimed = self.repo.reclaim_stale_jobs(
                             ["rag_index", "rag_delete"],
@@ -1453,7 +1513,7 @@ class RagIndexer:
                     except Exception as exc:  # noqa: BLE001
                         self.log.info("stale rag job reclaim failed err=%s", exc)
             time.sleep(1)
-        for thread in threads:
+        for thread in list(self._worker_threads):
             thread.join(timeout=2)
         self.log.info("rag indexer stopped")
 

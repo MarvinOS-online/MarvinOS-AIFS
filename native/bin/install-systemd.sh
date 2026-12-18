@@ -11,10 +11,208 @@ DB_DIR="${MARVINOS_DB_DIR:-/var/lib/marvinos/indexer}"
 # migration source (MARVINOS_SRC_DATA=...), moved (not symlinked) into DATA_ROOT.
 SRC_DATA="${MARVINOS_SRC_DATA:-}"
 
+# Prefer ISO/Calamares planted assets when present (network remains the fallback).
+# shellcheck source=offline-bundle-paths.sh
+source "${ROOT}/native/bin/offline-bundle-paths.sh"
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "Run as root: sudo $0" >&2
   exit 1
 fi
+
+# Minimal Ollama user + unit so offline binary installs match install.sh layout.
+_ensure_ollama_user_and_unit() {
+  if ! id ollama >/dev/null 2>&1; then
+    useradd --system --create-home --home-dir /usr/share/ollama \
+      --shell /usr/sbin/nologin --user-group ollama 2>/dev/null \
+      || useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama
+  fi
+  usermod -aG render,video ollama 2>/dev/null || true
+  if [ ! -f /etc/systemd/system/ollama.service ]; then
+    cat >/etc/systemd/system/ollama.service <<'EOF'
+[Unit]
+Description=Ollama Service
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/ollama serve
+User=ollama
+Group=ollama
+Restart=always
+RestartSec=3
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[Install]
+WantedBy=default.target
+EOF
+  fi
+}
+
+# Ollama ≥0.40 needs /usr/local/lib/ollama/llama-server (+ CUDA libs). Bare
+# /usr/local/bin/ollama alone serves /api/tags but every embed/generate 500s.
+_ollama_runtime_ok() {
+  command -v ollama >/dev/null 2>&1 || return 1
+  id ollama >/dev/null 2>&1 || return 1
+  [ -x /usr/local/lib/ollama/llama-server ] || [ -x /usr/local/bin/llama-server ] || return 1
+  return 0
+}
+
+# Install lib/ollama tree from a source directory (rsync/cp). Returns 0 if
+# llama-server lands under /usr/local/lib/ollama/.
+_install_ollama_lib_from_dir() {
+  local src="$1"
+  local dest="/usr/local/lib/ollama"
+  [ -n "${src}" ] && [ -d "${src}" ] || return 1
+  mkdir -p /usr/local/lib
+  rm -rf "${dest}"
+  mkdir -p "${dest}"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a "${src}/" "${dest}/"
+  else
+    cp -a "${src}/." "${dest}/"
+  fi
+  chmod 755 "${dest}" 2>/dev/null || true
+  find "${dest}" -type f -name 'llama-server' -exec chmod 755 {} + 2>/dev/null || true
+  [ -x "${dest}/llama-server" ] || [ -x /usr/local/bin/llama-server ]
+}
+
+# Locate planted lib/ollama next to a binary (or under offline roots).
+_find_ollama_lib_dir() {
+  local bin="${1:-}" root cand
+  if [ -n "${bin}" ]; then
+    for cand in \
+      "$(dirname "${bin}")/../lib/ollama" \
+      "$(dirname "${bin}")/lib/ollama" \
+      "$(dirname "${bin}")/../lib" \
+      "$(dirname "${bin}")/lib"
+    do
+      if [ -d "${cand}" ] && [ -e "${cand}/llama-server" ]; then
+        printf '%s\n' "$(cd "${cand}" && pwd)"
+        return 0
+      fi
+    done
+  fi
+  while IFS= read -r root; do
+    for cand in \
+      "${root}/ollama/lib/ollama" \
+      "${root}/ollama/lib" \
+      "${root}/lib/ollama"
+    do
+      if [ -d "${cand}" ] && [ -e "${cand}/llama-server" ]; then
+        printf '%s\n' "${cand}"
+        return 0
+      fi
+    done
+  done < <(marvinos_offline_roots)
+  return 1
+}
+
+_find_ollama_archive() {
+  local archive root cand
+  archive="$(marvinos_offline_find \
+    ollama/ollama-linux-amd64.tar.zst \
+    ollama/ollama-linux-amd64.tgz \
+    ollama/ollama-linux-amd64.tar.gz \
+    ollama/ollama-linux-amd64.zip \
+    2>/dev/null || true)"
+  if [ -z "${archive}" ]; then
+    while IFS= read -r root; do
+      for cand in \
+        "${root}/ollama/"ollama-linux-amd64.* \
+        "${root}/ollama/"*.tar.zst \
+        "${root}/ollama/"*.tgz \
+        "${root}/ollama/"*.tar.gz \
+        "${root}/ollama/"*.zip
+      do
+        [ -f "${cand}" ] || continue
+        # Skip ROCm/Jetson/MLX extras — want the default CUDA amd64 bundle.
+        case "$(basename "${cand}")" in
+          *rocm*|*jetpack*|*mlx*) continue ;;
+        esac
+        archive="${cand}"
+        break 2
+      done
+    done < <(marvinos_offline_roots)
+  fi
+  [ -n "${archive}" ] && [ -f "${archive}" ] || return 1
+  printf '%s\n' "${archive}"
+}
+
+# Install full Ollama runtime (bin + lib/ollama) from offline plant.
+# Prefer official archive; accept unpacked bin+lib; never succeed on bare binary.
+_install_ollama_from_offline() {
+  local bin="" archive="" tmp="" extracted="" libdir=""
+
+  archive="$(_find_ollama_archive 2>/dev/null || true)"
+  if [ -n "${archive}" ] && [ -f "${archive}" ]; then
+    echo "==> Installing Ollama from offline archive (${archive})"
+    tmp="$(mktemp -d /tmp/marvinos-ollama-offline.XXXXXX)"
+    case "${archive}" in
+      *.tar.zst|*.tzst)
+        if command -v zstd >/dev/null 2>&1; then
+          zstd -d -c "${archive}" | tar -x -C "${tmp}"
+        else
+          tar --use-compress-program=zstd -xf "${archive}" -C "${tmp}" 2>/dev/null \
+            || { rm -rf "${tmp}"; return 1; }
+        fi
+        ;;
+      *.zip)
+        unzip -q "${archive}" -d "${tmp}" || { rm -rf "${tmp}"; return 1; }
+        ;;
+      *)
+        tar -xzf "${archive}" -C "${tmp}" || tar -xf "${archive}" -C "${tmp}" \
+          || { rm -rf "${tmp}"; return 1; }
+        ;;
+    esac
+    extracted="$(find "${tmp}" -type f -name ollama | head -1 || true)"
+    if [ -z "${extracted}" ] || [ ! -f "${extracted}" ]; then
+      echo "ERROR: offline Ollama archive has no ollama binary" >&2
+      rm -rf "${tmp}"
+      return 1
+    fi
+    install -m 0755 "${extracted}" /usr/local/bin/ollama
+    libdir="$(_find_ollama_lib_dir "${extracted}" 2>/dev/null || true)"
+    if [ -z "${libdir}" ]; then
+      # Upstream layout is lib/ollama relative to archive root.
+      for cand in "${tmp}/lib/ollama" "${tmp}/usr/local/lib/ollama"; do
+        if [ -d "${cand}" ] && [ -e "${cand}/llama-server" ]; then
+          libdir="${cand}"
+          break
+        fi
+      done
+    fi
+    if [ -z "${libdir}" ] || ! _install_ollama_lib_from_dir "${libdir}"; then
+      echo "ERROR: offline Ollama archive missing lib/ollama/llama-server" >&2
+      rm -rf "${tmp}"
+      return 1
+    fi
+    rm -rf "${tmp}"
+    _ensure_ollama_user_and_unit
+    _ollama_runtime_ok && return 0
+    echo "ERROR: Ollama archive install incomplete (llama-server missing)" >&2
+    return 1
+  fi
+
+  bin="$(marvinos_offline_find ollama/bin/ollama ollama/ollama 2>/dev/null || true)"
+  if [ -n "${bin}" ] && [ -f "${bin}" ] && { [ -x "${bin}" ] || [ -r "${bin}" ]; }; then
+    libdir="$(_find_ollama_lib_dir "${bin}" 2>/dev/null || true)"
+    if [ -z "${libdir}" ]; then
+      echo "ERROR: offline plant has ${bin} but no lib/ollama/llama-server" >&2
+      echo "  Stage ollama/lib/ollama/ (from host /usr/local/lib/ollama) or" >&2
+      echo "  ollama/ollama-linux-amd64.tar.zst (full upstream archive)." >&2
+      return 1
+    fi
+    echo "==> Installing Ollama from offline plant (${bin} + ${libdir})"
+    install -m 0755 "${bin}" /usr/local/bin/ollama
+    _install_ollama_lib_from_dir "${libdir}" || return 1
+    _ensure_ollama_user_and_unit
+    _ollama_runtime_ok && return 0
+    echo "ERROR: offline Ollama plant install incomplete" >&2
+    return 1
+  fi
+
+  return 1
+}
 
 if [ "${MARVINOS_LUKS_CHECKED:-0}" != "1" ] && [ -f "${ROOT}/native/bin/check-luks.sh" ]; then
   bash "${ROOT}/native/bin/check-luks.sh" || true
@@ -62,40 +260,53 @@ if [ -d "${STACK_ROOT}/prompts" ]; then
   rsync -a "${STACK_ROOT}/prompts/" "${DATA_ROOT}/indexer/prompts/"
 fi
 
-# Ensure Ollama is installed (full mode only). Download + checksum-pin the
-# upstream install script (never curl|sh). Override pin only with
-# MARVINOS_OLLAMA_INSTALL_INSECURE=1 for break-glass.
+# Ensure Ollama is installed (full mode only). Prefer ISO offline plant; else
+# download + checksum-pin the upstream install script (never curl|sh).
+# Override pin only with MARVINOS_OLLAMA_INSTALL_INSECURE=1 for break-glass.
 INSTALL_MODE="${MARVINOS_MODE:-full}"
 if [ "${INSTALL_MODE}" = "full" ]; then
-  if ! command -v ollama >/dev/null 2>&1 || ! id ollama >/dev/null 2>&1; then
-    echo "==> Installing Ollama (checksum-pinned install script)"
-    OLLAMA_SHA_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/env/ollama-install.sha256"
-    EXPECTED_SHA="$(grep -E '^[0-9a-f]{64}$' "${OLLAMA_SHA_FILE}" 2>/dev/null | head -n1 || true)"
-    if [ -z "${EXPECTED_SHA}" ]; then
-      echo "ERROR: missing pinned digest in ${OLLAMA_SHA_FILE}" >&2
-      exit 1
+  # Repair bare-binary plants (bin without lib/ollama/llama-server) on re-setup.
+  if ! _ollama_runtime_ok; then
+    if command -v ollama >/dev/null 2>&1; then
+      echo "==> Ollama binary present but llama-server missing — repairing runtime"
     fi
-    echo "    pinned sha256=${EXPECTED_SHA}"
-    OLLAMA_SCRIPT="$(mktemp /tmp/marvinos-ollama-install.XXXXXX.sh)"
-    cleanup_ollama_script() { rm -f "${OLLAMA_SCRIPT}"; }
-    trap cleanup_ollama_script EXIT
-    curl -fsSL "https://ollama.com/install.sh" -o "${OLLAMA_SCRIPT}"
-    ACTUAL_SHA="$(sha256sum "${OLLAMA_SCRIPT}" | awk '{print $1}')"
-    if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
-      echo "ERROR: Ollama install.sh checksum mismatch" >&2
-      echo "  expected: ${EXPECTED_SHA}" >&2
-      echo "  actual:   ${ACTUAL_SHA}" >&2
-      echo "  Refresh native/env/ollama-install.sha256 after reviewing upstream," >&2
-      echo "  or set MARVINOS_OLLAMA_INSTALL_INSECURE=1 to bypass (break-glass)." >&2
-      if [ "${MARVINOS_OLLAMA_INSTALL_INSECURE:-0}" != "1" ]; then
+    if _install_ollama_from_offline; then
+      echo "    offline Ollama ready: $(command -v ollama) (+ /usr/local/lib/ollama)"
+    else
+      echo "==> Installing Ollama (checksum-pinned install script)"
+      OLLAMA_SHA_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/env/ollama-install.sha256"
+      EXPECTED_SHA="$(grep -E '^[0-9a-f]{64}$' "${OLLAMA_SHA_FILE}" 2>/dev/null | head -n1 || true)"
+      if [ -z "${EXPECTED_SHA}" ]; then
+        echo "ERROR: missing pinned digest in ${OLLAMA_SHA_FILE}" >&2
         exit 1
       fi
-      echo "WARNING: proceeding with mismatched script (INSECURE override)" >&2
+      echo "    pinned sha256=${EXPECTED_SHA}"
+      OLLAMA_SCRIPT="$(mktemp /tmp/marvinos-ollama-install.XXXXXX.sh)"
+      cleanup_ollama_script() { rm -f "${OLLAMA_SCRIPT}"; }
+      trap cleanup_ollama_script EXIT
+      curl -fsSL "https://ollama.com/install.sh" -o "${OLLAMA_SCRIPT}"
+      ACTUAL_SHA="$(sha256sum "${OLLAMA_SCRIPT}" | awk '{print $1}')"
+      if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+        echo "ERROR: Ollama install.sh checksum mismatch" >&2
+        echo "  expected: ${EXPECTED_SHA}" >&2
+        echo "  actual:   ${ACTUAL_SHA}" >&2
+        echo "  Refresh native/env/ollama-install.sha256 after reviewing upstream," >&2
+        echo "  or set MARVINOS_OLLAMA_INSTALL_INSECURE=1 to bypass (break-glass)." >&2
+        if [ "${MARVINOS_OLLAMA_INSTALL_INSECURE:-0}" != "1" ]; then
+          exit 1
+        fi
+        echo "WARNING: proceeding with mismatched script (INSECURE override)" >&2
+      fi
+      chmod 0700 "${OLLAMA_SCRIPT}"
+      sh "${OLLAMA_SCRIPT}"
+      trap - EXIT
+      cleanup_ollama_script
     fi
-    chmod 0700 "${OLLAMA_SCRIPT}"
-    sh "${OLLAMA_SCRIPT}"
-    trap - EXIT
-    cleanup_ollama_script
+    if ! _ollama_runtime_ok; then
+      echo "ERROR: Ollama install finished without /usr/local/lib/ollama/llama-server" >&2
+      echo "  Embeddings and chat will 500 until the full runtime is installed." >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -329,47 +540,103 @@ for s in run-tts.sh run-file-api.sh run-ranker.sh run-context-builder.sh; do
   :
 done
 
-# Bootstrap venv + deps
+# Bootstrap venv + deps (prefer ISO offline pip-wheels when present)
 echo "==> Bootstrap Python venv"
 sudo -u marvinos bash -lc "true" 2>/dev/null || true
 # venv as root so indexer (root) and marvinos can both execute it
 bash "${STACK_ROOT}/native/bin/bootstrap-venv.sh"
-"${STACK_ROOT}/native/.venv/bin/pip" install -q -r "${STACK_ROOT}/services/indexer/requirements.txt"
-"${STACK_ROOT}/native/.venv/bin/pip" install -q -r "${STACK_ROOT}/services/rag_indexer/requirements.txt"
-"${STACK_ROOT}/native/.venv/bin/pip" install -q -r "${STACK_ROOT}/services/vision_indexer/requirements.txt"
+PIP_BIN="${STACK_ROOT}/native/.venv/bin/pip"
+marvinos_pip_install "${PIP_BIN}" -q -r "${STACK_ROOT}/services/indexer/requirements.txt"
+marvinos_pip_install "${PIP_BIN}" -q -r "${STACK_ROOT}/services/rag_indexer/requirements.txt"
+marvinos_pip_install "${PIP_BIN}" -q -r "${STACK_ROOT}/services/vision_indexer/requirements.txt"
 if [ "${INSTALL_MODE}" = "full" ]; then
-  "${STACK_ROOT}/native/.venv/bin/pip" install -q "faster-whisper>=1.0.0"
+  marvinos_pip_install "${PIP_BIN}" -q "faster-whisper>=1.0.0"
   if [ "${WHISPER_DEVICE}" = "cuda" ]; then
     # ctranslate2 4.x is built for CUDA 12 + cuDNN 9. Ship those runtime libraries in the
     # venv so Whisper does not depend on a system CUDA toolkit. The cu12 builds are also
     # the right choice for Maxwell/Pascal/Volta: CUDA 13 libraries dropped those GPUs.
     echo "==> Installing CUDA 12 runtime libraries for Whisper (cuBLAS + cuDNN 9)"
-    "${STACK_ROOT}/native/.venv/bin/pip" install -q nvidia-cublas-cu12 nvidia-cudnn-cu12 \
+    marvinos_pip_install "${PIP_BIN}" -q nvidia-cublas-cu12 nvidia-cudnn-cu12 \
       || echo "WARNING: could not install CUDA 12 runtime wheels; Whisper will fall back to CPU" >&2
   fi
 fi
 chmod -R a+rX "${STACK_ROOT}/native/.venv"
 
-# Download qdrant binary if missing (full mode only)
+# Plant Whisper model cache from offline bundle when present (skip HF download later).
+_WHISPER_CACHE_NAME="models--Systran--faster-whisper-small"
+_WHISPER_DEST="${DATA_ROOT}/whisper/${_WHISPER_CACHE_NAME}"
+if [ "${INSTALL_MODE}" = "full" ] && [ ! -d "${_WHISPER_DEST}" ]; then
+  _whisper_src="$(marvinos_offline_find \
+    "whisper/${_WHISPER_CACHE_NAME}" \
+    "whisper/models/${_WHISPER_CACHE_NAME}" \
+    2>/dev/null || true)"
+  if [ -n "${_whisper_src}" ] && [ -d "${_whisper_src}" ]; then
+    echo "==> Planting Whisper model cache from offline (${_whisper_src})"
+    mkdir -p "${DATA_ROOT}/whisper"
+    rsync -a "${_whisper_src}/" "${_WHISPER_DEST}/" \
+      || cp -a "${_whisper_src}/." "${_WHISPER_DEST}/"
+    chown -R marvinos:marvinos "${DATA_ROOT}/whisper" 2>/dev/null || true
+  fi
+fi
+
+# Qdrant binary: prefer offline plant, else download (full mode only)
 QBIN="${STACK_ROOT}/native/bin/qdrant"
 if [ "${INSTALL_MODE}" = "full" ] && [ ! -x "${QBIN}" ]; then
-  echo "==> Downloading Qdrant"
-  tmp="$(mktemp -d)"
-  ver="v1.13.4"
-  curl -fsSL -o "${tmp}/qdrant.tgz" \
-    "https://github.com/qdrant/qdrant/releases/download/${ver}/qdrant-x86_64-unknown-linux-musl.tar.gz" \
-    || curl -fsSL -o "${tmp}/qdrant.tgz" \
-    "https://github.com/qdrant/qdrant/releases/download/${ver}/qdrant-x86_64-unknown-linux-gnu.tar.gz"
-  tar -xzf "${tmp}/qdrant.tgz" -C "${tmp}"
-  install -m 0755 "${tmp}/qdrant" "${QBIN}"
-  rm -rf "${tmp}"
+  _q_ok=0
+  _q_bin="$(marvinos_offline_find qdrant/qdrant qdrant/bin/qdrant 2>/dev/null || true)"
+  if [ -n "${_q_bin}" ] && [ -f "${_q_bin}" ]; then
+    echo "==> Installing Qdrant from offline plant (${_q_bin})"
+    install -m 0755 "${_q_bin}" "${QBIN}"
+    _q_ok=1
+  else
+    _q_archive=""
+    while IFS= read -r _root; do
+      for _cand in \
+        "${_root}/qdrant/"qdrant-*.tar.gz \
+        "${_root}/qdrant/"*.tgz \
+        "${_root}/qdrant/"*.tar.gz
+      do
+        [ -f "${_cand}" ] || continue
+        _q_archive="${_cand}"
+        break 2
+      done
+    done < <(marvinos_offline_roots)
+    if [ -n "${_q_archive}" ]; then
+      echo "==> Installing Qdrant from offline archive (${_q_archive})"
+      tmp="$(mktemp -d)"
+      if tar -xzf "${_q_archive}" -C "${tmp}" \
+        && [ -f "${tmp}/qdrant" ]; then
+        install -m 0755 "${tmp}/qdrant" "${QBIN}"
+        _q_ok=1
+      fi
+      rm -rf "${tmp}"
+    fi
+  fi
+  if [ "${_q_ok}" -ne 1 ]; then
+    echo "==> Downloading Qdrant"
+    tmp="$(mktemp -d)"
+    ver="v1.13.4"
+    curl -fsSL -o "${tmp}/qdrant.tgz" \
+      "https://github.com/qdrant/qdrant/releases/download/${ver}/qdrant-x86_64-unknown-linux-musl.tar.gz" \
+      || curl -fsSL -o "${tmp}/qdrant.tgz" \
+      "https://github.com/qdrant/qdrant/releases/download/${ver}/qdrant-x86_64-unknown-linux-gnu.tar.gz"
+    tar -xzf "${tmp}/qdrant.tgz" -C "${tmp}"
+    install -m 0755 "${tmp}/qdrant" "${QBIN}"
+    rm -rf "${tmp}"
+  fi
 fi
 
 # Resolve advertise host: use reverse-DNS / FQDN / search-domain FQDN only if it resolves
 # to this host's IP; else use the IP.
-_host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+#
+# CRITICAL (offline / no default route): `ip route get` returns exit 2 (ENETUNREACH).
+# With `set -euo pipefail`, an unguarded `$(ip route get … | awk …)` aborts this script
+# immediately after the Qdrant plant — no TLS certs, no `install-systemd complete`.
+# Always tolerate route lookup failure.
+_host_ip=""
+_host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')" || true
 if [ -z "${_host_ip}" ]; then
-  _host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  _host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')" || true
 fi
 _hn="$(hostname -s 2>/dev/null || echo localhost)"
 _fqdn="$(hostname -f 2>/dev/null || echo "${_hn}")"

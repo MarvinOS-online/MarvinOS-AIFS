@@ -644,6 +644,19 @@ function fmtEta(s){
   const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60;
   return h ? `${h}h ${m}m` : m ? `${m}m ${sec}s` : `${sec}s`;
 }
+function fmtEtaFinish(s){
+  if(!s || s<=0) return '';
+  s = Number(s);
+  const finish = new Date(Date.now() + s * 1000);
+  const clock = finish.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12:true});
+  let stamp = clock;
+  if(s >= 86400 * 7){
+    stamp = finish.toLocaleDateString([], {month:'short', day:'numeric'});
+  }else if(s >= 86400){
+    stamp = `${finish.toLocaleDateString([], {weekday:'short'})} ${clock}`;
+  }
+  return `estimated completion time ~${stamp}`;
+}
 function fmtElapsed(s){
   if(s==null) return '';
   s = Math.max(0, Math.round(Number(s)));
@@ -768,9 +781,11 @@ async function pollStatus(){
     const mon = st.monitor_status || '?';
     $('header-status').textContent = `${total.toLocaleString()} files · ${wait.toLocaleString()} waiting · monitor ${mon}` + (indexingPaused ? ' · PAUSED' : '');
     const eta = fmtEta(st.eta_seconds);
+    const etaFinish = fmtEtaFinish(st.eta_seconds);
+    const etaBits = eta ? `${eta} left` + (etaFinish ? ` · ${etaFinish}` : '') : '';
     $('progress-label').textContent = indexingPaused
       ? `Indexing paused${eta ? ' · ' + eta + ' when resumed' : ''}`
-      : (wait ? `Indexing ${pct.toFixed(1)}%${eta ? ' · ' + eta + ' left' : ''}` : `Up to date (${pct.toFixed(1)}%)`);
+      : (wait ? `Indexing ${pct.toFixed(1)}%${etaBits ? ' · ' + etaBits : ''}` : `Up to date (${pct.toFixed(1)}%)`);
     const errs = Number(st.errors || 0);
     const unacked = Number(st.failed_queue_unacked != null ? st.failed_queue_unacked : errs);
     const acked = Number(st.failed_queue_acked || 0);
@@ -782,8 +797,12 @@ async function pollStatus(){
   try{
     const ld = await api('/api/file-api/system/load');
     const cpu = ld.cpu_percent != null ? `CPU ${Math.round(ld.cpu_percent)}%` : 'CPU —';
-    const gpus = (ld.gpus||[]).map(g=>`GPU ${g.util_percent??'?'}%`).join(' ');
-    $('load-line').textContent = [cpu, gpus || 'GPU —'].join(' · ');
+    const gpus = (ld.gpus||[]).map(g=>{
+      const name = (g.model||g.name||'GPU').replace(/^NVIDIA /,'').replace(/^GeForce /,'');
+      return `${name} ${g.util_percent??'?'}%`;
+    }).join(' · ');
+    const watts = ld.power && ld.power.watts != null ? `Est. Power Consumption ~${Math.round(ld.power.watts)} watts` : null;
+    $('load-line').textContent = [cpu, gpus || 'GPU —', watts].filter(Boolean).join(' · ');
   }catch{}
   try{
     const wa = await api('/api/file-api/system/worker-activity');
@@ -1597,8 +1616,8 @@ async function loadFailed(){
   $('failed-summary').textContent = 'Loading…';
   try{
     const q = failedView === 'acked'
-      ? '/api/file-api/ops/failed-queue?limit=500&only_acked=true'
-      : '/api/file-api/ops/failed-queue?limit=500';
+      ? '/api/file-api/ops/failed-queue?limit=2000&only_acked=true'
+      : '/api/file-api/ops/failed-queue?limit=2000';
     const data = await api(q);
     failedItems = data.items || [];
     failedCounts = data.counts || {};
@@ -1618,30 +1637,44 @@ function renderFailed(counts){
   const list = filteredFailed();
   const active = Number(counts.active ?? (failedView === 'active' ? failedItems.length : 0));
   const acked = Number(counts.acked ?? (failedView === 'acked' ? failedItems.length : 0));
+  const shown = failedItems.length;
   const sel = failedSelected.size;
+  const truncated = !!counts.truncated || (failedView === 'active' && active > shown && shown > 0)
+    || (failedView === 'acked' && acked > shown && shown > 0);
   if(failedView === 'acked'){
-    $('failed-summary').textContent = list.length
-      ? `${failedItems.length.toLocaleString()} acknowledged · ${sel.toLocaleString()} selected · ${active.toLocaleString()} still active`
-      : 'No acknowledged failures.';
-  }else if(!failedItems.length){
+    if(!shown){
+      $('failed-summary').textContent = active
+        ? `No acknowledged failures · ${active.toLocaleString()} still active`
+        : 'No acknowledged failures.';
+    }else{
+      const head = (truncated && acked > shown)
+        ? `Showing ${shown.toLocaleString()} of ${acked.toLocaleString()} acknowledged`
+        : `${acked.toLocaleString()} acknowledged`;
+      $('failed-summary').textContent =
+        `${head} · ${sel.toLocaleString()} selected · ${active.toLocaleString()} still active`;
+    }
+  }else if(!shown){
     $('failed-summary').textContent = acked
       ? `No unacknowledged failures · ${acked.toLocaleString()} acknowledged`
       : 'No failed items in the queue.';
   }else{
-    const bits = [`${failedItems.length.toLocaleString()} unacknowledged`];
+    const head = (truncated && active > shown)
+      ? `Showing ${shown.toLocaleString()} of ${active.toLocaleString()} unacknowledged`
+      : `${active.toLocaleString()} unacknowledged`;
+    const bits = [head];
     if(acked) bits.push(`${acked.toLocaleString()} acknowledged`);
     bits.push(`${sel.toLocaleString()} selected`);
     $('failed-summary').textContent = bits.join(' · ');
   }
   $('failed-reprocess-sel').disabled = sel === 0;
   $('failed-reprocess-sel').textContent = sel ? `Reprocess selected (${sel})` : 'Reprocess selected';
-  $('failed-reprocess-all').disabled = failedView !== 'active' || failedItems.length === 0;
+  $('failed-reprocess-all').disabled = failedView !== 'active' || active === 0;
   $('failed-ack-sel').disabled = failedView !== 'active' || sel === 0;
   $('failed-ack-sel').textContent = sel ? `Acknowledge selected (${sel})` : 'Acknowledge selected';
-  $('failed-ack-all').disabled = failedView !== 'active' || failedItems.length === 0;
+  $('failed-ack-all').disabled = failedView !== 'active' || active === 0;
   $('failed-unack-sel').disabled = failedView !== 'acked' || sel === 0;
   $('failed-unack-sel').textContent = sel ? `Unacknowledge selected (${sel})` : 'Unacknowledge selected';
-  $('failed-unack-all').disabled = failedView !== 'acked' || failedItems.length === 0;
+  $('failed-unack-all').disabled = failedView !== 'acked' || acked === 0;
   if(!list.length){
     const empty = failedItems.length
       ? 'No failed items match the current filter.'

@@ -210,8 +210,13 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MAX_SUMMARY_CHARS", "max_summary_chars"),
     )
     debounce_interval: float = Field(
-        default=1.5,
+        default=10.0,
         validation_alias=AliasChoices("DEBOUNCE_INTERVAL", "debounce_interval"),
+        description=(
+            "Seconds of FS quiet time before an inotify path is enqueued for indexing. "
+            "Each new event on the same path resets the timer so slowly-written files "
+            "(e.g. logs) do not thrash GPU/RAG until they stop changing."
+        ),
     )
     settle_checks: int = Field(
         default=2,
@@ -575,6 +580,18 @@ class Settings(BaseSettings):
     def indexer_parallelism(self, role: str | None = None) -> int:
         """Ollama-bound workers: one sticky pull-worker per enabled endpoint."""
         return max(1, len(self.resolved_ollama_urls(role=role)))
+
+    def text_concurrency_per_endpoint(self) -> int:
+        """Max concurrent text/summary LLM calls per sticky Ollama URL.
+
+        Setup's ``rag-concurrency.json`` / ``MARVINOS_RAG_CONCURRENCY_PER_GPU``
+        apply to embeddings only. Text defaults to 1 (one generate at a time per
+        GPU endpoint). Override with ``MARVINOS_TEXT_CONCURRENCY_PER_GPU``.
+        """
+        raw = (os.environ.get("MARVINOS_TEXT_CONCURRENCY_PER_GPU") or "").strip()
+        if raw.isdigit() and int(raw) >= 1:
+            return max(1, min(8, int(raw)))
+        return 1
 
     def filesystem_indexer_parallelism(self) -> int:
         """FS hash/metadata workers. Lighter on thin hosts to protect desktop RAM/IO."""

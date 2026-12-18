@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Apply ollama_gpus.json → systemd Ollama workers + ollama_endpoints.json roles.
-# Primary (first enabled) GPU owns ollama.service on :11434.
+# Primary = largest enabled VRAM (tie-break: lowest index) → ollama.service :11434.
 # Additional enabled GPUs get marvinos-ollama-gpu@PORT.service.
+# All local NVIDIA workers stay on CUDA (no Vulkan pin).
 set -euo pipefail
 
 CONFIG_DIR="${INDEXER_CONFIG_DIR:-/opt/MarvinOS_Data/indexer/config}"
@@ -78,6 +79,11 @@ def short_label(name: str) -> str:
     )[:64]
 
 
+def gpu_priority_key(g: dict) -> tuple:
+    """Largest VRAM first; stable tie-break on PCI index."""
+    return (-int(g.get("memory_mib") or 0), int(g.get("index") or 0))
+
+
 def ensure_gpus_config() -> dict:
     hardware = detect_gpus()
     existing: dict = {}
@@ -95,21 +101,26 @@ def ensure_gpus_config() -> dict:
         if item.get("uuid"):
             by_uuid[str(item["uuid"])] = item
 
+    # Rank by VRAM so default roles treat the biggest card as primary (not PCI order).
+    hardware_ranked = sorted(hardware, key=gpu_priority_key)
+    rank_by_uuid = {hw["uuid"]: i for i, hw in enumerate(hardware_ranked)}
+
     gpus: list[dict] = []
-    for ord_i, hw in enumerate(hardware):
+    for hw in hardware:
         prev = by_uuid.get(hw["uuid"]) or {}
         enabled = bool(prev["enabled"]) if "enabled" in prev else True
         mem = int(hw.get("memory_mib") or prev.get("memory_mib") or 0)
+        rank = int(rank_by_uuid.get(hw["uuid"], 0))
         if any(k in prev for k in ("text", "rag", "vision")):
             text = bool(prev.get("text", True))
             rag = bool(prev.get("rag", True))
             vision = bool(prev.get("vision", True))
-        elif ord_i == 0:
-            # Primary: vision + text; RAG only if this is the sole card.
-            text, rag, vision = True, len(hardware) < 2, True
+        elif rank == 0:
+            # Largest card: text + vision; RAG alone only when sole GPU.
+            text, rag, vision = True, True, True
         else:
-            # Secondary: RAG on smaller cards; full roles if ≥6 GiB.
-            if mem < 6000:
+            # Smaller cards: prefer RAG offload; avoid VL/text on tight VRAM.
+            if mem < 10000:
                 text, rag, vision = False, True, False
             else:
                 text, rag, vision = True, True, True
@@ -128,8 +139,9 @@ def ensure_gpus_config() -> dict:
             }
         )
 
+    # Primary port :11434 = largest enabled VRAM (not lowest PCI index).
     port = BASE_PORT
-    for item in sorted(gpus, key=lambda g: int(g["index"])):
+    for item in sorted(gpus, key=gpu_priority_key):
         if item["enabled"]:
             item["port"] = port
             item["primary"] = port == BASE_PORT
@@ -137,13 +149,15 @@ def ensure_gpus_config() -> dict:
         else:
             item["port"] = None
             item["primary"] = False
+    gpus.sort(key=lambda g: int(g["index"]))
 
     payload = {
         "gpus": gpus,
         "note": (
             "Local NVIDIA GPUs for MarvinOS Ollama workers. "
-            "Primary (lowest enabled index) uses ollama.service on :11434. "
-            "Extra enabled GPUs start marvinos-ollama-gpu@PORT."
+            "Primary (largest enabled VRAM) uses ollama.service on :11434. "
+            "Extra enabled GPUs start marvinos-ollama-gpu@PORT. "
+            "All workers pin CUDA only (UUID + PCI order; Vulkan disabled)."
         ),
     }
     GPUS_JSON.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -171,11 +185,33 @@ def apply_systemd(cfg: dict) -> dict:
 
     primary = enabled[0] if enabled else None
     extra_ports: list[int] = []
+    def cuda_pin_env(item: dict) -> list[str]:
+        """Pin one GPU. Prefer UUID; force PCI order so nvidia-smi index == CUDA index.
+
+        Without CUDA_DEVICE_ORDER=PCI_BUS_ID, CUDA may use fastest-first ordinals
+        (3090=0, 1080=1) while nvidia-smi lists PCI order (1080=0, 3090=1) —
+        then CUDA_VISIBLE_DEVICES=<smi-index> silently pins the wrong card.
+        """
+        idx = int(item["index"])
+        uuid = str(item.get("uuid") or "").strip()
+        visible = uuid if uuid.startswith("GPU-") else str(idx)
+        # After CUDA_VISIBLE_DEVICES isolates one GPU, that device is ordinal 0
+        # inside the process. PCI/nvidia-smi index must not be passed here —
+        # GPU_DEVICE_ORDINAL=1 with a UUID pin points past the only visible GPU.
+        lines = [
+            "CUDA_DEVICE_ORDER=PCI_BUS_ID",
+            f"CUDA_VISIBLE_DEVICES={visible}",
+            "GPU_DEVICE_ORDINAL=0",
+            "OLLAMA_VULKAN=0",
+        ]
+        return lines
+
     if primary:
-        cuda = int(primary["index"])
+        lines = cuda_pin_env(primary)
+        env_block = "".join(f"Environment={line}\n" for line in lines)
         (DROP_DIR / "marvinos-cuda.conf").write_text(
             "[Service]\n"
-            f"Environment=CUDA_VISIBLE_DEVICES={cuda}\n"
+            f"{env_block}"
             "Environment=OLLAMA_HOST=127.0.0.1:11434\n"
             "Environment=OLLAMA_MODELS=/var/lib/marvinos/ollama/models\n"
             "Environment=HOME=/usr/share/ollama\n"
@@ -190,15 +226,11 @@ def apply_systemd(cfg: dict) -> dict:
 
     for item in enabled[1:]:
         port = int(item["port"])
-        cuda = int(item["index"])
         extra_ports.append(port)
-        # CUDA_VISIBLE_DEVICES pins CUDA; GGML_VK_VISIBLE_DEVICES pins Vulkan when
-        # newer Ollama builds refuse Maxwell/Pascal-era CUDA on older drivers.
+        lines = cuda_pin_env(item)
+        lines.append(f"OLLAMA_HOST=127.0.0.1:{port}")
         (ENV_DIR / f"ollama-gpu-{port}.env").write_text(
-            f"CUDA_VISIBLE_DEVICES={cuda}\n"
-            f"GGML_VK_VISIBLE_DEVICES={cuda}\n"
-            f"GPU_DEVICE_ORDINAL={cuda}\n"
-            f"OLLAMA_HOST=127.0.0.1:{port}\n",
+            "\n".join(lines) + "\n",
             encoding="utf-8",
         )
 
@@ -322,5 +354,33 @@ print(
     f"==> Synced endpoints local={synced.get('local')} "
     f"extras={len(synced.get('endpoints') or [])}"
 )
+
+# Keep /etc/marvinos/rag-concurrency.json keyed to the current ports (by GPU UUID).
+try:
+    import sys
+
+    for _common in (
+        "/opt/marvinos/services/common",
+        str(Path(os.environ.get("MARVINOS_STACK_ROOT", "/opt/marvinos")) / "services" / "common"),
+    ):
+        if _common and Path(_common).is_dir() and _common not in sys.path:
+            sys.path.insert(0, _common)
+    from marvinos_common.rag_concurrency import remap_bench_to_gpus
+
+    if remap_bench_to_gpus(gpus_path=GPUS_JSON):
+        print("==> Remapped rag-concurrency.json to current GPU ports")
+    else:
+        print("==> rag-concurrency.json already matched current GPUs")
+except Exception as exc:
+    print(f"==> rag-concurrency remap skipped: {exc}")
+
 print("==> Done")
 PY
+
+# Sticky indexer workers capture endpoint lists at process start. Tear them
+# down and let systemd build them back up so role/port changes take effect.
+# try-restart leaves paused/stopped indexers alone.
+for _unit in marvinos-indexer.service marvinos-rag-indexer.service marvinos-vision-indexer.service; do
+  systemctl try-restart "${_unit}" || true
+done
+echo "==> Restarted indexer workers for new GPU/endpoint config"

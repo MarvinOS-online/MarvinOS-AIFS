@@ -386,61 +386,93 @@ def remove_link(target: str) -> bool:
 
 
 def purge_manual_endpoint(url: str, config_dir: str | Path | None = None) -> bool:
-    """Drop a peer's ``.../peer/ollama`` from ollama_endpoints.json.
+    """Drop a peer's Ollama URLs from ollama_endpoints.json + related status state.
 
     Older joins persisted the peer as a plain "manual" Ollama server; unlinking must
-    remove that too or the host would keep sending work to the peer.
+    remove that too or the host would keep sending work to the peer. Also prunes
+    ``rag-concurrency.json`` and per-endpoint EMA maps so Files status stops
+    reporting GPUs that are no longer in the fleet.
     """
+    from marvinos_common.rag_concurrency import (
+        drop_urls_from_bench,
+        related_endpoint_urls,
+    )
+
     base = _norm_base(url)
     if not base:
         return False
+    related = related_endpoint_urls(url) | related_endpoint_urls(base)
     cdir = Path(config_dir or os.environ.get("INDEXER_CONFIG_DIR", "/opt/MarvinOS_Data/indexer/config"))
     path = cdir / "ollama_endpoints.json"
-    if not path.is_file():
-        return False
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(data, dict):
-        return False
-
-    def is_peer(u: str) -> bool:
-        return gateway_base(u) == base and "/peer" in u
-
     changed = False
-    for key in ("extra_urls", "urls"):
-        vals = data.get(key)
-        if isinstance(vals, list):
-            kept = [v for v in vals if not (isinstance(v, str) and is_peer(v))]
-            if len(kept) != len(vals):
-                data[key] = kept
-                changed = True
-    eps = data.get("endpoints")
-    if isinstance(eps, list):
-        kept_eps = []
-        for item in eps:
-            u = item if isinstance(item, str) else (item or {}).get("url", "")
-            if isinstance(u, str) and is_peer(u):
-                changed = True
-                continue
-            kept_eps.append(item)
-        data["endpoints"] = kept_eps
-    roles = data.get("roles")
-    if isinstance(roles, dict):
-        for k in [k for k in roles if is_peer(str(k))]:
-            roles.pop(k)
-            changed = True
-    if changed:
-        st = path.stat()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if path.is_file():
         try:
-            os.chmod(tmp, st.st_mode & 0o777)
-            os.chown(tmp, st.st_uid, st.st_gid)
-        except OSError:
-            pass
-        tmp.replace(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+
+            def is_gone(u: str) -> bool:
+                nu = (u or "").strip().rstrip("/")
+                if not nu:
+                    return False
+                if nu in related:
+                    return True
+                return gateway_base(nu) == base
+
+            for key in ("extra_urls", "urls"):
+                vals = data.get(key)
+                if isinstance(vals, list):
+                    kept = [v for v in vals if not (isinstance(v, str) and is_gone(v))]
+                    if len(kept) != len(vals):
+                        data[key] = kept
+                        changed = True
+            eps = data.get("endpoints")
+            if isinstance(eps, list):
+                kept_eps = []
+                for item in eps:
+                    u = item if isinstance(item, str) else (item or {}).get("url", "")
+                    if isinstance(u, str) and is_gone(u):
+                        changed = True
+                        continue
+                    kept_eps.append(item)
+                data["endpoints"] = kept_eps
+            roles = data.get("roles")
+            if isinstance(roles, dict):
+                for k in [k for k in roles if is_gone(str(k))]:
+                    roles.pop(k)
+                    changed = True
+            if changed:
+                st = path.stat()
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                try:
+                    os.chmod(tmp, st.st_mode & 0o777)
+                    os.chown(tmp, st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+                tmp.replace(path)
+
+    try:
+        if drop_urls_from_bench(related):
+            changed = True
+    except Exception:
+        pass
+
+    # Best-effort prune of Files status EMA rows for this host.
+    try:
+        db_path = Path(
+            os.environ.get("FSI_DB_PATH")
+            or os.environ.get("MARVINOS_DB_PATH")
+            or "/var/lib/marvinos/indexer/fsi.db"
+        )
+        if db_path.is_file():
+            from marvinos_common.db import FSIRepository
+
+            if FSIRepository(db_path).prune_endpoint_averages(drop_urls=related):
+                changed = True
+    except Exception:
+        pass
     return changed
 
 

@@ -4,12 +4,13 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 try:
     import numpy as _np
@@ -32,6 +33,28 @@ _PERMANENT_PROCESSING_ERROR_MARKERS = (
 def is_permanent_processing_error(error: str | None) -> bool:
     text = (error or "").lower()
     return any(marker in text for marker in _PERMANENT_PROCESSING_ERROR_MARKERS)
+
+
+# Interactive Search/Ask GPU yield: crash-safe lease + short idle grace.
+INTERACTIVE_YIELD_LEASE_SEC = 20.0
+INTERACTIVE_YIELD_GRACE_SEC = 3.0
+INTERACTIVE_YIELD_REFRESH_SEC = 5.0
+
+# Admission-control / GPU-busy waits — not real processing failures.
+_ADMISSION_WAIT_ERROR_MARKERS = (
+    "text concurrency wait on ",
+    "vision exclusive wait on ",
+    "fair-share wait on ",
+    "peer fair-share",
+    "fair-share limit",
+    "fair-share exhausted",
+)
+
+
+def is_admission_wait_error(error: str | None) -> bool:
+    """True when last_error is only a concurrency / fair-share wait message."""
+    text = (error or "").lower()
+    return any(marker in text for marker in _ADMISSION_WAIT_ERROR_MARKERS)
 
 
 def segment_child_path(parent_path: str, part_index: int) -> str:
@@ -713,6 +736,10 @@ class FSIRepository:
         self._ve_load_lock = threading.Lock()
         # kind -> {dim: _VisualEntityBucket}
         self._ve_cache: dict[str, dict[int, Any]] = {}
+        self._yield_lock = threading.Lock()
+        self._yield_holders = 0
+        self._yield_refresh_stop = threading.Event()
+        self._yield_refresh_thread: threading.Thread | None = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
 
@@ -3060,6 +3087,8 @@ class FSIRepository:
                 "last_successful_scan": last_scan,
                 "monitor_status": monitor,
                 "indexing_paused": self._truthy_state(paused_raw),
+                "indexing_yielded": self.indexing_yielded(),
+                "indexing_held": self.indexing_held(),
             }
 
     def set_state(self, key: str, value: str) -> None:
@@ -3191,6 +3220,58 @@ class FSIRepository:
                     (ep_key, json.dumps(ep_map, separators=(",", ":"))),
                 )
 
+    def prune_endpoint_averages(
+        self,
+        *,
+        keep_urls: Iterable[str] | None = None,
+        drop_urls: Iterable[str] | None = None,
+    ) -> int:
+        """Drop stale per-URL EMAs after fleet unlink / GPU remap.
+
+        Prefer ``keep_urls`` (active endpoints). ``drop_urls`` removes specific
+        hosts (and is applied even when keep_urls is set).
+        Returns the number of URL entries removed across vision+rag maps.
+        """
+        keep: set[str] | None = None
+        if keep_urls is not None:
+            keep = {str(u).strip().rstrip("/") for u in keep_urls if str(u).strip()}
+        drop = {str(u).strip().rstrip("/") for u in (drop_urls or []) if str(u).strip()}
+        removed = 0
+        with self.connect() as conn:
+            for stage in ("vision", "rag"):
+                key = f"{stage}_endpoint_avg_json"
+                row = conn.execute(
+                    "SELECT value FROM index_state WHERE key = ?", (key,)
+                ).fetchone()
+                if not row or not row["value"]:
+                    continue
+                try:
+                    data = json.loads(row["value"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                new_map: dict = {}
+                for url, info in data.items():
+                    u = str(url).rstrip("/")
+                    if drop and u in drop:
+                        removed += 1
+                        continue
+                    if keep is not None and u not in keep:
+                        removed += 1
+                        continue
+                    new_map[url] = info
+                if new_map == data:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO index_state(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, json.dumps(new_map, separators=(",", ":"))),
+                )
+        return removed
+
     def _endpoint_stage_averages(self, stage: str) -> list[dict]:
         """Per-Ollama-URL EMA samples for Files countdown display."""
         stage = (stage or "").strip().lower()
@@ -3264,6 +3345,76 @@ class FSIRepository:
 
     def set_indexing_paused(self, paused: bool) -> None:
         self.set_state("indexing_paused", "1" if paused else "")
+
+    def indexing_yielded(self) -> bool:
+        """True while an interactive Search/Ask GPU lease (or grace) is active."""
+        raw = (self.get_state("indexing_yield_until") or "").strip()
+        if not raw:
+            return False
+        try:
+            until = float(raw)
+        except ValueError:
+            return False
+        return time.time() < until
+
+    def indexing_held(self) -> bool:
+        """True when indexers must not claim new work (manual pause or interactive yield)."""
+        return self.indexing_paused() or self.indexing_yielded()
+
+    def _write_yield_until(self, until: float) -> None:
+        self.set_state("indexing_yield_until", f"{until:.3f}")
+
+    def refresh_interactive_yield(self) -> None:
+        """Extend the crash-safe lease while File API still holds interactive work."""
+        with self._yield_lock:
+            if self._yield_holders <= 0:
+                return
+            self._write_yield_until(time.time() + INTERACTIVE_YIELD_LEASE_SEC)
+
+    def _yield_refresh_loop(self) -> None:
+        while not self._yield_refresh_stop.wait(INTERACTIVE_YIELD_REFRESH_SEC):
+            try:
+                self.refresh_interactive_yield()
+            except Exception:
+                pass
+
+    def _ensure_yield_refresh_thread(self) -> None:
+        thread = self._yield_refresh_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._yield_refresh_stop.clear()
+        thread = threading.Thread(
+            target=self._yield_refresh_loop,
+            name="marvinos-interactive-yield",
+            daemon=True,
+        )
+        self._yield_refresh_thread = thread
+        thread.start()
+
+    def begin_interactive_yield(self) -> None:
+        """Stop new indexer claims for the duration of a GPU Search/Ask."""
+        with self._yield_lock:
+            self._yield_holders += 1
+            self._write_yield_until(time.time() + INTERACTIVE_YIELD_LEASE_SEC)
+            self._ensure_yield_refresh_thread()
+
+    def end_interactive_yield(self) -> None:
+        """Drop one interactive holder; keep a short grace lease when idle."""
+        with self._yield_lock:
+            if self._yield_holders > 0:
+                self._yield_holders -= 1
+            if self._yield_holders <= 0:
+                self._yield_holders = 0
+                self._yield_refresh_stop.set()
+                self._write_yield_until(time.time() + INTERACTIVE_YIELD_GRACE_SEC)
+
+    @contextmanager
+    def interactive_yield(self) -> Iterator[None]:
+        self.begin_interactive_yield()
+        try:
+            yield
+        finally:
+            self.end_interactive_yield()
 
     @staticmethod
     def _self_write_paths(path: str) -> list[str]:
@@ -3645,6 +3796,65 @@ class FSIRepository:
                     (error[:2000], now, job_id),
                 )
 
+    def release_job_wait(
+        self,
+        job_id: int,
+        reason: str,
+        *,
+        delay_seconds: float = 0.5,
+    ) -> None:
+        """Return a claimed job to pending without burning an attempt.
+
+        Claim increments ``attempts``; admission waits (GPU concurrency, vision
+        exclusive lock, fair-share) must undo that so busy endpoints cannot
+        push jobs into permanent ``error`` after three waits.
+        """
+        now = utc_now()
+        delay = max(0.0, float(delay_seconds))
+        available = datetime.now(timezone.utc).timestamp() + delay
+        available_at = (
+            datetime.fromtimestamp(available, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'pending',
+                    attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                    last_error = ?,
+                    updated_at = ?,
+                    available_at = ?
+                WHERE id = ? AND status = 'processing'
+                """,
+                ((reason or "")[:2000], now, available_at, int(job_id)),
+            )
+
+    def requeue_admission_wait_errors(self) -> dict[str, int]:
+        """Reset jobs that hit permanent error only from admission/GPU waits."""
+        now = utc_now()
+        # SQL LIKE keeps this O(index scan) instead of loading every error row.
+        clauses = " OR ".join(
+            "lower(COALESCE(last_error, '')) LIKE ?"
+            for _ in _ADMISSION_WAIT_ERROR_MARKERS
+        )
+        like_params = [f"%{m.lower()}%" for m in _ADMISSION_WAIT_ERROR_MARKERS]
+        with self.connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE jobs
+                SET status = 'pending',
+                    attempts = 0,
+                    available_at = ?,
+                    updated_at = ?,
+                    last_error = NULL
+                WHERE status = 'error' AND ({clauses})
+                """,
+                [now, now, *like_params],
+            )
+            return {"requeued_jobs": int(cur.rowcount or 0)}
+
     def reclaim_stale_jobs(
         self,
         job_types: list[str],
@@ -3943,9 +4153,29 @@ class FSIRepository:
             count += 1
         return count
 
-    def list_failed_queue(self, limit: int = 500) -> dict[str, Any]:
-        """Return failed jobs and failed file rows for inspection and selective retry."""
-        limit = max(1, min(2000, int(limit)))
+    # Hard ceiling so a pathological DB cannot OOM the API. Ack-all / counts use this.
+    FAILED_QUEUE_HARD_MAX = 100_000
+    # Default UI page size; status badge must not treat this as the universe.
+    FAILED_QUEUE_DEFAULT_LIMIT = 500
+
+    def list_failed_queue(
+        self,
+        limit: int | None = 500,
+        *,
+        keys_only: bool = False,
+    ) -> dict[str, Any]:
+        """Return failed jobs and failed file rows for inspection and selective retry.
+
+        ``limit=None`` returns every failure up to ``FAILED_QUEUE_HARD_MAX`` (for
+        ack-all / accurate counts). ``keys_only`` omits error text to keep that
+        path lighter.
+        """
+        if limit is None:
+            fetch_limit = self.FAILED_QUEUE_HARD_MAX
+            truncate_to: int | None = None
+        else:
+            fetch_limit = max(1, min(self.FAILED_QUEUE_HARD_MAX, int(limit)))
+            truncate_to = fetch_limit
         with self.connect() as conn:
             job_rows = conn.execute(
                 """
@@ -3955,7 +4185,7 @@ class FSIRepository:
                 ORDER BY updated_at DESC, id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (fetch_limit,),
             ).fetchall()
             proc_rows = conn.execute(
                 """
@@ -3966,7 +4196,7 @@ class FSIRepository:
                 ORDER BY updated_at DESC, id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (fetch_limit,),
             ).fetchall()
             rag_rows = conn.execute(
                 """
@@ -3976,8 +4206,27 @@ class FSIRepository:
                 ORDER BY updated_at DESC, id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (fetch_limit,),
             ).fetchall()
+            jobs_total = int(
+                conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'error'").fetchone()[0]
+            )
+            proc_total = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM files
+                    WHERE deleted = 0 AND parent_id IS NULL AND processing_status = 'error'
+                    """
+                ).fetchone()[0]
+            )
+            rag_total = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM files
+                    WHERE deleted = 0 AND parent_id IS NULL AND rag_status = 'error'
+                    """
+                ).fetchone()[0]
+            )
 
         items: list[dict[str, Any]] = []
         rag_job_paths: set[str] = set()
@@ -3986,68 +4235,88 @@ class FSIRepository:
             jt = str(r["job_type"] or "job")
             if jt == "rag_index" and p:
                 rag_job_paths.add(p)
-            items.append(
-                {
-                    "source": "job",
-                    "job_id": int(r["id"]),
-                    "file_id": None,
-                    "job_type": jt,
-                    "path": p,
-                    "filename": Path(p).name if p else "",
-                    "attempts": int(r["attempts"] or 0),
-                    "max_attempts": int(r["max_attempts"] or 3),
-                    "error": str(r["last_error"] or ""),
-                    "updated_at": str(r["updated_at"] or ""),
-                }
-            )
+            row = {
+                "source": "job",
+                "job_id": int(r["id"]),
+                "file_id": None,
+                "job_type": jt,
+                "path": p,
+                "filename": Path(p).name if p else "",
+                "attempts": int(r["attempts"] or 0),
+                "max_attempts": int(r["max_attempts"] or 3),
+                "updated_at": str(r["updated_at"] or ""),
+            }
+            if not keys_only:
+                row["error"] = str(r["last_error"] or "")
+            items.append(row)
         for r in proc_rows:
             p = str(r["path"] or "")
-            items.append(
-                {
-                    "source": "file_processing",
-                    "job_id": None,
-                    "file_id": int(r["id"]),
-                    "job_type": f"processing ({r['content_type'] or 'file'})",
-                    "path": p,
-                    "filename": str(r["filename"] or (Path(p).name if p else "")),
-                    "attempts": int(r["processing_failures"] or 0),
-                    "max_attempts": PROCESSING_FAILURE_LIMIT,
-                    "error": (
-                        ("[permanent] " if int(r["processing_permanent"] or 0) else "")
-                        + str(r["processing_error"] or "")
-                    ),
-                    "updated_at": str(r["updated_at"] or ""),
-                }
-            )
+            row = {
+                "source": "file_processing",
+                "job_id": None,
+                "file_id": int(r["id"]),
+                "job_type": f"processing ({r['content_type'] or 'file'})",
+                "path": p,
+                "filename": str(r["filename"] or (Path(p).name if p else "")),
+                "attempts": int(r["processing_failures"] or 0),
+                "max_attempts": PROCESSING_FAILURE_LIMIT,
+                "updated_at": str(r["updated_at"] or ""),
+            }
+            if not keys_only:
+                row["error"] = (
+                    ("[permanent] " if int(r["processing_permanent"] or 0) else "")
+                    + str(r["processing_error"] or "")
+                )
+            items.append(row)
         extra_rag = 0
         for r in rag_rows:
             p = str(r["path"] or "")
             if p and p in rag_job_paths:
                 continue
             extra_rag += 1
-            items.append(
-                {
-                    "source": "file_rag",
-                    "job_id": None,
-                    "file_id": int(r["id"]),
-                    "job_type": "rag_index",
-                    "path": p,
-                    "filename": str(r["filename"] or (Path(p).name if p else "")),
-                    "attempts": None,
-                    "max_attempts": None,
-                    "error": str(r["processing_error"] or ""),
-                    "updated_at": str(r["updated_at"] or ""),
-                }
-            )
+            row = {
+                "source": "file_rag",
+                "job_id": None,
+                "file_id": int(r["id"]),
+                "job_type": "rag_index",
+                "path": p,
+                "filename": str(r["filename"] or (Path(p).name if p else "")),
+                "attempts": None,
+                "max_attempts": None,
+                "updated_at": str(r["updated_at"] or ""),
+            }
+            if not keys_only:
+                row["error"] = str(r["processing_error"] or "")
+            items.append(row)
 
         items.sort(key=lambda it: str(it.get("updated_at") or ""), reverse=True)
+        # Approximate distinct failures: jobs + processing + rag rows not already
+        # covered by a rag_index job (same dedupe as the item list).
+        rag_job_count = int(
+            sum(1 for r in job_rows if str(r["job_type"] or "") == "rag_index")
+        )
+        # Scale rag-without-job estimate when the job query was truncated.
+        db_total_est = jobs_total + proc_total + max(0, rag_total - rag_job_count)
+        truncated = (
+            jobs_total > len(job_rows)
+            or proc_total > len(proc_rows)
+            or rag_total > len(rag_rows)
+            or (truncate_to is not None and len(items) > truncate_to)
+        )
+        out_items = items if truncate_to is None else items[:truncate_to]
         return {
-            "items": items[:limit],
+            "items": out_items,
             "counts": {
-                "total": len(items),
+                "total": len(items) if truncate_to is None else len(out_items),
                 "jobs": len(job_rows),
                 "processing": len(proc_rows),
                 "rag": extra_rag,
+                "jobs_db": jobs_total,
+                "processing_db": proc_total,
+                "rag_db": rag_total,
+                "db_total_est": db_total_est,
+                "truncated": truncated,
+                "hard_max": self.FAILED_QUEUE_HARD_MAX,
             },
         }
 

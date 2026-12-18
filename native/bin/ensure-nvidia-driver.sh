@@ -67,6 +67,14 @@ say() { echo "[nvidia-driver] $*"; }
 warn() { echo "[nvidia-driver] WARNING: $*" >&2; }
 die() { echo "[nvidia-driver] ERROR: $*" >&2; exit 11; }
 
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Prefer-local offline helpers (nvidia/debs, soft apt update).
+# shellcheck source=offline-bundle-paths.sh
+if [ -f "${_SCRIPT_DIR}/offline-bundle-paths.sh" ]; then
+  # shellcheck disable=SC1091
+  source "${_SCRIPT_DIR}/offline-bundle-paths.sh"
+fi
+
 if [ "${MARVINOS_SKIP_DRIVER_CHECK:-}" = "1" ] || [ "${MARVINOS_FORCE_DEVICE:-}" = "cpu" ] || [ "${MARVINOS_FORCE_DEVICE:-}" = "CPU" ]; then
   say "driver check skipped (MARVINOS_SKIP_DRIVER_CHECK / FORCE_DEVICE=cpu)"
   exit 0
@@ -383,10 +391,28 @@ purge_distro_nvidia() {
 
 ensure_build_prereqs() {
   [ "${HAVE_APT}" = 1 ] || { warn "apt not found - make sure dkms, a compiler and kernel headers are installed"; return 0; }
-  say "installing build prerequisites (dkms, compiler, kernel headers for $(uname -r))"
-  apt-get update -qq >/dev/null 2>&1 || true
-  apt-get install -y -qq dkms build-essential pkg-config "linux-headers-$(uname -r)" >/dev/null \
-    || die "could not install dkms/build tools/linux-headers-$(uname -r)"
+  local hdr="linux-headers-$(uname -r)"
+  local need=()
+  local pkg
+  for pkg in dkms build-essential pkg-config "${hdr}"; do
+    if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q 'install ok installed'; then
+      need+=("${pkg}")
+    fi
+  done
+  if [ "${#need[@]}" -eq 0 ]; then
+    say "build prerequisites already installed (dkms, compiler, ${hdr})"
+    apt-mark manual dkms build-essential >/dev/null 2>&1 || true
+    return 0
+  fi
+  say "installing missing build prerequisites: ${need[*]}"
+  if declare -F marvinos_apt_update_soft >/dev/null 2>&1; then
+    marvinos_apt_update_soft
+  else
+    apt-get update -qq >/dev/null 2>&1 || true
+  fi
+  if ! apt-get install -y -qq "${need[@]}" >/dev/null; then
+    die "could not install build tools (${need[*]}). Offline ISO should preseed dkms/build-essential/${hdr}."
+  fi
   # Keep them: an earlier 'autoremove' of the purged distro driver took dkms with it.
   apt-mark manual dkms build-essential >/dev/null 2>&1 || true
 }
@@ -562,23 +588,76 @@ cuda_repo_distro() {
   esac
 }
 
+# Install nvidia-open (and deps) from a planted directory of .deb files only.
+install_open_driver_from_debs() {
+  local dir="$1"
+  local -a debs=()
+  local f
+  shopt -s nullglob
+  for f in "${dir}"/*.deb; do
+    debs+=("${f}")
+  done
+  shopt -u nullglob
+  [ "${#debs[@]}" -gt 0 ] || return 1
+  say "installing nvidia-open from offline debs (${dir}, ${#debs[@]} package(s))"
+  # Prefer apt so dependencies among the local set resolve; fall back to dpkg.
+  if apt-get install -y "${debs[@]}" >/dev/null 2>&1; then
+    return 0
+  fi
+  if dpkg -i "${debs[@]}" >/dev/null 2>&1; then
+    apt-get -f install -y >/dev/null 2>&1 || true
+    return 0
+  fi
+  warn "offline nvidia deb install failed in ${dir}"
+  return 1
+}
+
 install_open_driver() {
   [ "${HAVE_APT}" = 1 ] || die "automatic driver install needs apt (Debian/Ubuntu); install an R${MIN_MAJOR}+ open driver manually"
-  local distro arch
+  local distro arch debs_dir=""
+  rm -f "${PIN_FILE}"
+
+  # --- Prefer ISO / Calamares planted nvidia/debs (no NVIDIA network) ---
+  if declare -F marvinos_offline_nvidia_debs_dir >/dev/null 2>&1; then
+    debs_dir="$(marvinos_offline_nvidia_debs_dir 2>/dev/null || true)"
+  fi
+  if [ -z "${debs_dir}" ] && [ -d /var/cache/marvinos/nvidia/debs ]; then
+    debs_dir="/var/cache/marvinos/nvidia/debs"
+  fi
+  if [ -n "${debs_dir}" ] && declare -F marvinos_offline_nvidia_debs_usable >/dev/null 2>&1; then
+    if marvinos_offline_nvidia_debs_usable "${debs_dir}"; then
+      if install_open_driver_from_debs "${debs_dir}"; then
+        say "nvidia-open installed from offline plant (${debs_dir})"
+        return 0
+      fi
+      warn "offline nvidia debs present but install failed; trying network CUDA repo"
+    fi
+  elif [ -n "${debs_dir}" ] && compgen -G "${debs_dir}/*.deb" >/dev/null 2>&1; then
+    if install_open_driver_from_debs "${debs_dir}"; then
+      say "nvidia-open installed from offline plant (${debs_dir})"
+      return 0
+    fi
+  fi
+
+  # --- Network fallback (online installs) ---
   distro="$(cuda_repo_distro)"
   [ -n "${distro}" ] || die "unsupported distribution for the NVIDIA CUDA repo; install an R${MIN_MAJOR}+ driver manually"
   case "$(uname -m)" in x86_64) arch="x86_64" ;; aarch64) arch="sbsa" ;; *) die "unsupported CPU architecture $(uname -m)" ;; esac
-  rm -f "${PIN_FILE}"
   if ! ls /etc/apt/sources.list.d/cuda* >/dev/null 2>&1; then
     say "adding the NVIDIA CUDA apt repository (${distro}/${arch})"
     curl -fsSL -o /tmp/cuda-keyring.deb \
       "https://developer.download.nvidia.com/compute/cuda/repos/${distro}/${arch}/cuda-keyring_1.1-1_all.deb" \
-      || die "could not fetch the CUDA repo keyring for ${distro}/${arch}"
+      || die "could not fetch the CUDA repo keyring for ${distro}/${arch} (and no usable offline nvidia/debs/)"
     dpkg -i /tmp/cuda-keyring.deb >/dev/null
   fi
-  apt-get update -qq >/dev/null
+  if declare -F marvinos_apt_update_soft >/dev/null 2>&1; then
+    marvinos_apt_update_soft
+  else
+    apt-get update -qq >/dev/null 2>&1 || true
+  fi
   say "installing nvidia-open (open kernel modules, latest R${MIN_MAJOR}+ branch)"
-  apt-get install -y nvidia-open >/dev/null || die "apt could not install nvidia-open"
+  apt-get install -y nvidia-open >/dev/null \
+    || die "apt could not install nvidia-open (offline plant missing and network/CUDA repo failed)"
 }
 
 # ------------------------------------------------------------------------- apply

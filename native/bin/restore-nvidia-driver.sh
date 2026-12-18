@@ -112,7 +112,16 @@ reinstall_saved_packages() {
     return 1
   fi
   say "reinstalling ${#specs[@]} previously recorded NVIDIA package(s) via apt"
-  apt-get update -qq >/dev/null 2>&1 || true
+  # Soft update: unreachable Pages (marvinos-aifs) must not abort restore.
+  if [ -f /opt/marvinos/native/bin/offline-bundle-paths.sh ]; then
+    # shellcheck disable=SC1091
+    source /opt/marvinos/native/bin/offline-bundle-paths.sh
+  fi
+  if declare -F marvinos_apt_update_soft >/dev/null 2>&1; then
+    marvinos_apt_update_soft
+  else
+    apt-get update -qq >/dev/null 2>&1 || true
+  fi
   if ! apt-get install -y --allow-downgrades "${specs[@]}" >/dev/null 2>&1; then
     warn "exact-version reinstall failed; trying package names only"
     local names=()

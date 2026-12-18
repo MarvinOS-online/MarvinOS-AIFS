@@ -169,7 +169,7 @@ def format_eta(seconds) -> str | None:
 
 
 def format_eta_finish(seconds) -> str | None:
-    """Wall-clock finish hint from ETA seconds, local time."""
+    """Wall-clock finish hint from ETA seconds, local 12-hour time."""
     try:
         seconds = float(seconds)
     except (TypeError, ValueError):
@@ -179,11 +179,14 @@ def format_eta_finish(seconds) -> str | None:
     from datetime import datetime, timedelta
 
     finish = datetime.now() + timedelta(seconds=seconds)
+    clock = finish.strftime("%-I:%M %p")
     if seconds < 86400:
-        return finish.strftime("done ~%H:%M")
-    if seconds < 86400 * 7:
-        return finish.strftime("done ~%a %H:%M")
-    return finish.strftime("done ~%b %d")
+        stamp = clock
+    elif seconds < 86400 * 7:
+        stamp = f"{finish.strftime('%a')} {clock}"
+    else:
+        stamp = finish.strftime("%b %-d")
+    return f"estimated completion time ~{stamp}"
 
 
 def short_gpu(name: str) -> str:
@@ -338,7 +341,16 @@ def format_host_load(data: dict) -> str:
             vram = f"{float(used) / 1024:.1f}/{float(total) / 1024:.1f}G"
         gpu_bits.append(f"{model} {util} {vram}")
     gpu_bit = " · ".join(gpu_bits) if gpu_bits else "GPU —"
-    return f"{cpu} · {cpu_bit} · {ram} · {gpu_bit}"
+    power = data.get("power") if isinstance(data.get("power"), dict) else {}
+    watts = power.get("watts") if isinstance(power, dict) else None
+    power_bit = ""
+    if watts is not None:
+        try:
+            # Mix of measured (GPU/CPU) + class estimates (RAM/storage).
+            power_bit = f" · Est. Power Consumption ~{float(watts):.0f} watts"
+        except (TypeError, ValueError):
+            power_bit = ""
+    return f"{cpu} · {cpu_bit} · {ram} · {gpu_bit}{power_bit}"
 
 
 def is_image(item: dict) -> bool:
@@ -773,6 +785,8 @@ class FilesWindow(Adw.ApplicationWindow):
 
     def _poll_load(self) -> bool:
         run_bg(lambda: self.client.request("GET", "/file-api/system/load", timeout=4), self._apply_load)
+        # GLib.timeout_add_seconds stops unless we return True (chat_app already does).
+        return True
 
     def _poll_workers(self) -> bool:
         run_bg(self._fetch_worker_activity, self._apply_workers)
@@ -2301,11 +2315,12 @@ class FilesWindow(Adw.ApplicationWindow):
 
         def fetch_failed() -> dict:
             view = dialog.current_view()
-            query: dict[str, str] = {"limit": "500"}
+            # Page size for the list; counts.active/acked are full-universe.
+            query: dict[str, str] = {"limit": "2000"}
             if view == "acked":
                 query["only_acked"] = "true"
             return self.client.request(
-                "GET", "/file-api/ops/failed-queue", query=query, timeout=30
+                "GET", "/file-api/ops/failed-queue", query=query, timeout=60
             )
 
         def on_refresh(*_a) -> None:
@@ -2368,8 +2383,12 @@ class FilesWindow(Adw.ApplicationWindow):
             dialog.set_busy(True)
 
             def work() -> dict:
+                # Ack-all may walk the full failed set; allow a longer timeout.
                 return self.client.request(
-                    "POST", endpoint, json_body=payload, timeout=30
+                    "POST",
+                    endpoint,
+                    json_body=payload,
+                    timeout=180 if all_items else 60,
                 )
 
             def done(data, err) -> bool:
@@ -2379,6 +2398,15 @@ class FilesWindow(Adw.ApplicationWindow):
                     self.notify(f"{verb} failed: {err or 'no data'}")
                     return False
                 self.notify(str(data.get("summary") or "Updated acknowledgements"))
+                # Prefer server counts from the ack response when present.
+                fq = data.get("failed_queue") if isinstance(data.get("failed_queue"), dict) else None
+                if fq:
+                    dialog.apply_data(fq)
+                    counts = fq.get("counts") or {}
+                    self._apply_failed_queue_button(
+                        int(counts.get("active") or 0),
+                        int(counts.get("acked") or 0),
+                    )
                 on_refresh()
                 self._poll_status()
                 return False

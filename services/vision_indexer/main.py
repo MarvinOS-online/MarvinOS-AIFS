@@ -39,6 +39,7 @@ if _COMMON_ROOT.is_dir():
 
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository, utc_now
+from marvinos_common.ollama_config_watch import OllamaConfigWatcher
 from marvinos_common.image_meta_write import write_image_description_keywords
 from marvinos_common.sidecar import read_vision_sidecar, sidecar_path_for, write_vision_sidecar
 from marvinos_common.prompts import PromptLoader
@@ -93,26 +94,14 @@ class VisionIndexerService:
         self.settings.ensure_dirs()
         self.log = setup_logging(self.settings.logs_dir, "vision_indexer")
         self.repo = FSIRepository(self.settings.db_path)
-        vision_timeout = max(120.0, float(self.settings.vision_ollama_timeout))
-        self._ollama_clients = self.settings.make_sticky_ollama_clients(
-            timeout=vision_timeout, role="vision"
-        )
-        self._workers = len(self._ollama_clients)
-        per_host = {c.base_url: int(c.preferred.timeout) for c in self._ollama_clients}
-        self.log.info(
-            "ollama sticky endpoints=%s role=vision workers=%s timeouts=%s "
-            "(pull-next when free, preferred-only; exclusive vs rag per host)",
-            [c.base_url for c in self._ollama_clients],
-            self._workers,
-            per_host,
-        )
+        self._vision_timeout = max(120.0, float(self.settings.vision_ollama_timeout))
+        self._bind_ollama_workers()
         self.prompts = PromptLoader(self.settings.prompts_dir)
         self._stop = False
-        self._vision_timeout = vision_timeout
-        self._max_sticky_timeout = max(
-            (float(c.preferred.timeout) for c in self._ollama_clients),
-            default=vision_timeout,
-        )
+        self._worker_gen = 0
+        self._worker_threads: list[threading.Thread] = []
+        self._worker_lock = threading.Lock()
+        self._config_watch = OllamaConfigWatcher(self.settings.config_dir)
         self._last_stale_reclaim = 0.0
         self._activity = WorkerActivityStore(
             self.settings.config_dir / "worker_activity.json"
@@ -126,6 +115,80 @@ class VisionIndexerService:
     def stop(self, *_args) -> None:
         self.log.info("shutdown requested")
         self._stop = True
+
+    def _bind_ollama_workers(self) -> None:
+        self._ollama_clients = self.settings.make_sticky_ollama_clients(
+            timeout=self._vision_timeout, role="vision"
+        )
+        self._workers = len(self._ollama_clients)
+        per_host = {c.base_url: int(c.preferred.timeout) for c in self._ollama_clients}
+        self._max_sticky_timeout = max(
+            (float(c.preferred.timeout) for c in self._ollama_clients),
+            default=self._vision_timeout,
+        )
+        self.log.info(
+            "ollama sticky endpoints=%s role=vision workers=%s timeouts=%s "
+            "(pull-next when free, preferred-only; exclusive vs rag per host)",
+            [c.base_url for c in self._ollama_clients],
+            self._workers,
+            per_host,
+        )
+
+    def _start_vision_workers(self) -> None:
+        gen = self._worker_gen
+        threads: list[threading.Thread] = []
+        for worker_id in range(self._workers):
+            thread = threading.Thread(
+                target=self.worker_loop,
+                args=(worker_id, gen),
+                daemon=True,
+                name=f"vision-worker-{worker_id}-g{gen}",
+            )
+            thread.start()
+            threads.append(thread)
+        self._worker_threads = threads
+
+    def _reload_ollama_workers(self) -> None:
+        with self._worker_lock:
+            if self._stop:
+                return
+            self.log.info("ollama config changed — rebuilding vision sticky workers")
+            self._worker_gen += 1
+            old = list(self._worker_threads)
+            for thread in old:
+                thread.join(timeout=45.0)
+            alive = [t.name for t in old if t.is_alive()]
+            if alive:
+                self.log.info(
+                    "vision workers still finishing in-flight jobs after reload: %s",
+                    alive,
+                )
+            try:
+                get_settings.cache_clear()
+            except Exception:
+                pass
+            self.settings = get_settings()
+            self._vision_timeout = max(120.0, float(self.settings.vision_ollama_timeout))
+            self._bind_ollama_workers()
+            try:
+                self.repo.set_stage_parallel_workers("vision", self._workers)
+            except Exception:
+                pass
+            try:
+                self._activity.clear_role("vision")
+            except Exception:
+                pass
+            self._start_vision_workers()
+            self._config_watch.mark_current()
+
+    def _maybe_reload_ollama_workers(self) -> None:
+        if self._stop:
+            return
+        if self._config_watch.poll_ready():
+            try:
+                self._reload_ollama_workers()
+            except Exception as exc:  # noqa: BLE001
+                self.log.info("ollama worker reload failed err=%s", exc)
 
     def _reclaim_stale_claims(self) -> None:
         """Free jobs stuck in processing_vision past the sticky-host timeout."""
@@ -154,10 +217,11 @@ class VisionIndexerService:
         excl: EndpointExclusiveLock,
         worker_id: int,
         endpoint: str,
+        gen: int = 0,
     ) -> bool:
         """Block until this sticky host is free of a concurrent rag job."""
-        while not self._stop:
-            if self.repo.indexing_paused():
+        while not self._stop and self._worker_gen == gen:
+            if self.repo.indexing_held():
                 time.sleep(1.0)
                 continue
             if excl.acquire(blocking=False):
@@ -172,17 +236,17 @@ class VisionIndexerService:
             time.sleep(0.5)
         return False
 
-    def worker_loop(self, worker_id: int = 0) -> None:
+    def worker_loop(self, worker_id: int = 0, gen: int = 0) -> None:
         from marvinos_common.fleet import endpoint_can_accept_batch
         from marvinos_common.ollama_client import PeerRateLimited
 
         ollama = self._ollama_clients[worker_id % len(self._ollama_clients)]
         excl = EndpointExclusiveLock(self._lock_dir, ollama.base_url)
-        while not self._stop:
+        while not self._stop and self._worker_gen == gen:
             if not self.settings.vision_enabled:
                 time.sleep(5.0)
                 continue
-            if self.repo.indexing_paused():
+            if self.repo.indexing_held():
                 time.sleep(1.0)
                 continue
             # Soft fair-share gate: leave jobs for other sticky hosts when this
@@ -226,7 +290,7 @@ class VisionIndexerService:
                 if self.try_import_vision_from_peer_hash(rec):
                     break
                 if not self._acquire_endpoint(
-                    excl=excl, worker_id=worker_id, endpoint=ollama.base_url
+                    excl=excl, worker_id=worker_id, endpoint=ollama.base_url, gen=gen
                 ):
                     note = "vision requeue: shutdown before exclusive acquire"
                     if not self.repo.requeue_vision(rec.id, note=note):
@@ -295,17 +359,7 @@ class VisionIndexerService:
             self.settings.vision_model,
             self._workers,
         )
-        threads = [
-            threading.Thread(
-                target=self.worker_loop,
-                args=(worker_id,),
-                daemon=True,
-                name=f"vision-worker-{worker_id}",
-            )
-            for worker_id in range(self._workers)
-        ]
-        for thread in threads:
-            thread.start()
+        self._start_vision_workers()
         # Backfill same-hash twins in the background so workers are not blocked.
         if self.settings.vision_enabled:
             threading.Thread(
@@ -314,8 +368,9 @@ class VisionIndexerService:
                 name="vision-hash-backfill",
             ).start()
         while not self._stop:
+            self._maybe_reload_ollama_workers()
             time.sleep(1)
-        for thread in threads:
+        for thread in list(self._worker_threads):
             thread.join(timeout=2)
 
     def _startup_hash_backfill(self) -> None:

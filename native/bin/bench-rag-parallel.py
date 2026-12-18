@@ -59,7 +59,9 @@ PAUSE_UNITS = (
     "marvinos-rag-indexer.service",
     "marvinos-vision-indexer.service",
 )
-QUIET_UTIL_PCT = 3.0  # GPU counts as idle at or below this utilization
+# Display GPUs (desktop on the same card) often never fall to ~0%; override with
+# MARVINOS_BENCH_QUIET_UTIL when needed (e.g. 40 on a GNOME host GPU).
+QUIET_UTIL_PCT = float(os.environ.get("MARVINOS_BENCH_QUIET_UTIL", "3"))
 QUIET_STABLE_SAMPLES = 5  # consecutive 1s samples required
 QUIET_TIMEOUT_SEC = float(os.environ.get("MARVINOS_BENCH_QUIET_TIMEOUT", "300"))
 

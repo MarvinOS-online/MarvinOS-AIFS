@@ -101,6 +101,27 @@ def format_eta(seconds) -> str | None:
     return f"~{days}d {hours}h" if hours else f"~{days}d"
 
 
+def format_eta_finish(seconds) -> str | None:
+    """Wall-clock finish hint from ETA seconds, local 12-hour time."""
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    from datetime import datetime, timedelta
+
+    finish = datetime.now() + timedelta(seconds=seconds)
+    clock = finish.strftime("%-I:%M %p")
+    if seconds < 86400:
+        stamp = clock
+    elif seconds < 86400 * 7:
+        stamp = f"{finish.strftime('%a')} {clock}"
+    else:
+        stamp = finish.strftime("%b %-d")
+    return f"estimated completion time ~{stamp}"
+
+
 def short_gpu(name: str) -> str:
     text = (name or "").replace("NVIDIA ", "").replace("GeForce ", "").strip()
     return text or "GPU"
@@ -121,19 +142,32 @@ def format_host_load(data: dict) -> str:
     ram = "—"
     if data.get("ram_used_gib") is not None and data.get("ram_total_gib") is not None:
         ram = f"{format_gib(data['ram_used_gib'])}/{format_gib(data['ram_total_gib'])} RAM"
-    gpu = data.get("gpu") or {}
-    if gpu.get("available"):
+    gpus = data.get("gpus") if isinstance(data.get("gpus"), list) else None
+    if not gpus:
+        gpu = data.get("gpu") or {}
+        gpus = [gpu] if gpu.get("available") else []
+    gpu_bits: list[str] = []
+    for gpu in gpus:
+        if not isinstance(gpu, dict) or not gpu.get("available"):
+            continue
         model = short_gpu(gpu.get("model") or gpu.get("name") or "")
         util = f"{float(gpu.get('util_percent') or 0):.0f}%"
         used = gpu.get("mem_used_mib")
         total = gpu.get("mem_total_mib")
         vram = "—"
         if used is not None and total is not None:
-            vram = f"{float(used) / 1024:.1f}/{float(total) / 1024:.1f}G VRAM"
-        gpu_bit = f"{model} · {util} · {vram}"
-    else:
-        gpu_bit = "GPU —"
-    return f"{cpu} · {cpu_bit} · {ram} · {gpu_bit}"
+            vram = f"{float(used) / 1024:.1f}/{float(total) / 1024:.1f}G"
+        gpu_bits.append(f"{model} {util} {vram}")
+    gpu_bit = " · ".join(gpu_bits) if gpu_bits else "GPU —"
+    power = data.get("power") if isinstance(data.get("power"), dict) else {}
+    watts = power.get("watts") if isinstance(power, dict) else None
+    power_bit = ""
+    if watts is not None:
+        try:
+            power_bit = f" · Est. Power Consumption ~{float(watts):.0f} watts"
+        except (TypeError, ValueError):
+            power_bit = ""
+    return f"{cpu} · {cpu_bit} · {ram} · {gpu_bit}{power_bit}"
 
 
 def is_image(item: dict) -> bool:
@@ -1525,6 +1559,10 @@ class ChatWindow(Adw.ApplicationWindow):
         )
         self.progress.set_fraction(max(0.0, min(1.0, progress / 100.0)))
         eta = format_eta(status.get("eta_seconds"))
+        eta_finish = format_eta_finish(status.get("eta_seconds"))
+        eta_short = f"{eta} left" if eta else "estimating…"
+        if eta and eta_finish:
+            eta_short = f"{eta} left · {eta_finish}"
         rate = status.get("index_rate_per_minute")
         waiting_pct = float(status.get("waiting_percent") or 0)
         pending_jobs = int(status.get("pending_jobs") or 0)
@@ -1540,7 +1578,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 self.progress_label.set_text("Waiting for vision")
             else:
                 self.progress_label.set_text("Indexing in progress")
-            self.progress.set_text(f"{progress:.1f}%" + (f" · {eta} left" if eta else " · estimating…"))
+            self.progress.set_text(f"{progress:.1f}% · {eta_short}")
             bits = [
                 f"{waiting} waiting ({waiting_pct:.1f}%)",
                 f"{done} complete",
@@ -1556,10 +1594,15 @@ class ChatWindow(Adw.ApplicationWindow):
                 bits.append(f"{pending_jobs} jobs")
             if rate:
                 bits.append(f"{float(rate):.1f}/min")
+            if eta_finish:
+                bits.append(eta_finish)
             self.progress_detail.set_text(" · ".join(bits))
         elif rag_waiting > 0:
             self.progress_label.set_text("RAG embedding in progress")
-            self.progress.set_text(f"{progress:.1f}% indexed · {rag_waiting} RAG left")
+            rag_text = f"{progress:.1f}% indexed · {rag_waiting} RAG left"
+            if eta_finish:
+                rag_text += f" · {eta_finish}"
+            self.progress.set_text(rag_text)
             self.progress_detail.set_text(
                 f"0 file waiting · {done} processed · {total} in index · {rag_waiting} RAG embedding (GPU)"
             )
