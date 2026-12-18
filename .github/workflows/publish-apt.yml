@@ -14,13 +14,31 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  actions: write
 
 concurrency:
   group: pages-apt
   cancel-in-progress: true
 
 jobs:
+  # github-pages only allows deployments from main. A Release event runs on the
+  # tag, so re-dispatch this workflow on main instead of deploying from the tag.
+  dispatch-from-release:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish apt from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run publish-apt.yml \
+            -R "${{ github.repository }}" \
+            --ref main \
+            -f tag="${{ github.event.release.tag_name }}"
+
   publish-apt:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -56,11 +74,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${{ github.event.release.tag_name }}"
-          fi
+          TAG="${{ inputs.tag }}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "Publishing apt from release ${TAG}"
 
