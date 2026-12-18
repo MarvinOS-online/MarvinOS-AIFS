@@ -62,6 +62,14 @@ def load() -> dict:
     data.setdefault("wake_listen", True)
     # Speak every answer aloud (menu / Speak checkbox). Voice requests always speak.
     data["speak_replies"] = bool(data.get("speak_replies", False))
+    # RAG/search working bed. Empty path means the shipped working.mp3.
+    data["thinking_sound_path"] = str(data.get("thinking_sound_path") or "").strip()
+    try:
+        data["thinking_sound_volume"] = max(
+            0, min(100, int(data.get("thinking_sound_volume", 75)))
+        )
+    except (TypeError, ValueError):
+        data["thinking_sound_volume"] = 75
     # TTS voice id from the speech service (e.g. "piper:en_US-libritts-high",
     # "espeak:en-us"). Empty means the speech service default.
     data["voice_id"] = str(data.get("voice_id") or "").strip()

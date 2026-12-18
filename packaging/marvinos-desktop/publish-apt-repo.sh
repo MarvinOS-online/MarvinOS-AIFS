@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a signed static apt repository from one or more marvinos-desktop .deb files.
+# Build a signed static apt repository from one or more .deb files.
 # Output: packaging/marvinos-desktop/apt/out/  (safe to publish to GitHub Pages root)
 set -euo pipefail
 
@@ -11,7 +11,7 @@ PUB_GPG="${APT_DIR}/marvinos-aifs.gpg"
 PUB_ASC="${APT_DIR}/marvinos-aifs.asc"
 
 if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 <marvinos-desktop_*.deb> [more.deb…]" >&2
+  echo "Usage: $0 <package.deb> [more.deb…]" >&2
   exit 2
 fi
 

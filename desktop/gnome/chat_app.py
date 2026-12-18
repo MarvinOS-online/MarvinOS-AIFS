@@ -203,23 +203,79 @@ def access_bits(fs: dict) -> str:
     return text
 
 
+_COPY_FILENAME_RE = re.compile(
+    r" \(\d+\)(?=\.[^.]+$)|(?: - copy| copy)(?=\.[^.]+$)",
+    re.IGNORECASE,
+)
+
+
+def citation_filename(name: str) -> str:
+    """Drop download/copy suffixes so 'Profile (1).pdf' still matches 'Profile.pdf'."""
+    return _COPY_FILENAME_RE.sub("", (name or "").strip())
+
+
+def _filename_mentioned(blob: str, name: str) -> bool:
+    if not name:
+        return False
+    return bool(
+        re.search(rf"(?:^|[^\w.-]){re.escape(name)}(?=$|[^\w.-])", blob, re.IGNORECASE)
+    )
+
+
 def filenames_in_text(text: str, sources: list[dict]) -> list[dict]:
     blob = text or ""
-    hits = []
-    seen: set[str] = set()
     ranked = sorted(
         [row for row in sources if row.get("filename") and row.get("path")],
         key=lambda row: len(str(row.get("filename"))),
         reverse=True,
     )
+    hits: list[dict] = []
+    seen_paths: set[str] = set()
+    exact_names: set[str] = set()
     for src in ranked:
         name = str(src["filename"])
-        key = name.lower()
-        if key in seen:
+        path = str(src["path"])
+        if path in seen_paths:
             continue
-        if re.search(rf"(?:^|[^\w.-]){re.escape(name)}(?=$|[^\w.-])", blob, re.IGNORECASE):
-            seen.add(key)
+        if _filename_mentioned(blob, name):
+            seen_paths.add(path)
+            exact_names.add(name.lower())
             hits.append(src)
+    for src in ranked:
+        name = str(src["filename"])
+        path = str(src["path"])
+        if path in seen_paths:
+            continue
+        cited = citation_filename(name)
+        # Answers often drop " (1)" from the real filename. Attach that file
+        # unless the unsuffixed name already matched a different source.
+        if (
+            cited
+            and cited.lower() != name.lower()
+            and cited.lower() not in exact_names
+            and _filename_mentioned(blob, cited)
+        ):
+            seen_paths.add(path)
+            hits.append(src)
+
+    def appear_at(src: dict) -> int:
+        name = str(src.get("filename") or "")
+        positions = [
+            match.start()
+            for candidate in (name, citation_filename(name))
+            if candidate
+            for match in [
+                re.search(
+                    rf"(?:^|[^\w.-]){re.escape(candidate)}(?=$|[^\w.-])",
+                    blob,
+                    re.IGNORECASE,
+                )
+            ]
+            if match
+        ]
+        return min(positions) if positions else 10**9
+
+    hits.sort(key=appear_at)
     return hits
 
 
@@ -327,6 +383,26 @@ def strip_any_wake_word(transcript: str, keywords: list[str]) -> str:
     return strip_wake_word(transcript, matched)
 
 
+def keyword_edge(transcript: str, keyword: str) -> str | None:
+    """Return 'start', 'end', or 'middle' when the wake word is present."""
+    words = content_words(transcript)
+    key = normalize_spoken(keyword)
+    if not words or not key:
+        return None
+    first = normalize_spoken(words[0])
+    last = normalize_spoken(words[-1])
+    # Whisper may split "Blackbox" into "black box".
+    head = normalize_spoken(" ".join(words[:2])) if len(words) >= 2 else first
+    tail = normalize_spoken(" ".join(words[-2:])) if len(words) >= 2 else last
+    if first == key or head == key or first.startswith(key) or key.startswith(first) and len(first) >= 4:
+        return "start"
+    if last == key or tail == key or last.endswith(key) or key.endswith(last) and len(last) >= 4:
+        return "end"
+    if keyword_heard(transcript, keyword):
+        return "middle"
+    return None
+
+
 def merge_spoken_commands(*parts: str) -> str:
     merged: list[str] = []
     seen = ""
@@ -381,121 +457,43 @@ def ensure_wake_beep() -> str:
     return path
 
 
-def ensure_thinking_loop() -> str:
-    """1950s sci-fi computer room loop (played while Ask/RAG runs)."""
-    # v5: longer seamless bed (crossfaded self-join) so mpv --loop-file has no gap.
-    path = os.path.join(_cache_dir(), "thinking-computer-50s-v5.wav")
-    if os.path.isfile(path) and os.path.getsize(path) > 5000:
-        return path
+DEFAULT_THINKING_VOLUME = 75
 
-    def _ffmpeg(args: list[str]) -> bool:
-        try:
-            proc = subprocess.run(
-                args,
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=45,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return proc.returncode == 0 and os.path.isfile(path) and os.path.getsize(path) > 5000
 
-    raw = os.path.join(_cache_dir(), "thinking-computer-50s-v5-raw.wav")
-    # Forbidden-Planet console: deep hum + bright, frequent teletype blips.
-    ok = _ffmpeg(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=88:duration=8",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=175:duration=8",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=920:duration=8",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=1840:duration=8",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=1380:duration=8",
-            "-filter_complex",
-            (
-                "[0]vibrato=f=5:d=0.7,volume=0.70[a];"
-                "[1]tremolo=f=9:d=0.95,volume=0.55[b];"
-                "[2]volume=0.85,afade=t=in:st=0:d=0.003,afade=t=out:st=0.035:d=0.018,"
-                "aloop=loop=64:size=1764,volume=1.45[c];"
-                "[3]volume=0.55,afade=t=in:st=0:d=0.002,afade=t=out:st=0.028:d=0.015,"
-                "aloop=loop=48:size=2646,volume=1.15[d];"
-                "[4]volume=0.50,afade=t=in:st=0:d=0.002,afade=t=out:st=0.022:d=0.012,"
-                "aloop=loop=40:size=4410,volume=1.05[e];"
-                "[a][b][c][d][e]amix=inputs=5:duration=first:dropout_transition=0,"
-                "highpass=f=60,lowpass=f=5500,volume=2.6,alimiter=limit=0.97"
-            ),
-            raw,
-        ]
+def thinking_volume(cfg: dict | None = None) -> int:
+    try:
+        return max(0, min(100, int((cfg or {}).get("thinking_sound_volume", DEFAULT_THINKING_VOLUME))))
+    except (TypeError, ValueError):
+        return DEFAULT_THINKING_VOLUME
+
+
+def default_working_sound_path() -> str:
+    """Return the shipped working.mp3 used while Ask/RAG is running."""
+    here = Path(__file__).resolve().parent
+    candidates = (
+        here / "working.mp3",
+        Path("/usr/lib/marvinos-desktop/working.mp3"),
+        Path("/opt/marvinos/services/web_ui/static/working.mp3"),
     )
-    if ok:
-        # Crossfade the clip onto itself so file-loop boundaries are continuous.
-        ok = _ffmpeg(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                raw,
-                "-i",
-                raw,
-                "-filter_complex",
-                "[0][1]acrossfade=d=0.35:c1=tri:c2=tri,alimiter=limit=0.97",
-                path,
-            ]
-        )
-        try:
-            os.remove(raw)
-        except OSError:
-            pass
-    if not ok:
-        ok = _ffmpeg(
-            [
-                "ffmpeg",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=160:duration=8",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=980:duration=8",
-                "-filter_complex",
-                (
-                    "[0]tremolo=f=8:d=0.8,volume=0.85[a];"
-                    "[1]volume=0.65,afade=t=out:st=0.04:d=0.02,"
-                    "aloop=loop=50:size=1764,volume=1.4[b];"
-                    "[a][b]amix=inputs=2:duration=first,volume=2.4,alimiter=limit=0.97"
-                ),
-                path,
-            ]
-        )
-    if not ok:
-        for legacy in (
-            os.path.join(_cache_dir(), "thinking-computer-50s-v4.wav"),
-            os.path.join(_cache_dir(), "thinking-computer-50s-v3.wav"),
-            os.path.join(_cache_dir(), "thinking-computer-50s-v2.wav"),
-            os.path.join(_cache_dir(), "thinking-computer-50s.wav"),
-            os.path.join(_cache_dir(), "thinking-computer.wav"),
-        ):
-            if os.path.isfile(legacy) and os.path.getsize(legacy) > 5000:
-                return legacy
-    return path
+    for path in candidates:
+        if path.is_file() and path.stat().st_size > 1000:
+            return str(path)
+    return str(candidates[0])
+
+
+def working_sound_path(cfg: dict | None = None) -> str:
+    """Custom search sound if the user chose one; otherwise the shipped default."""
+    custom = str((cfg or {}).get("thinking_sound_path") or "").strip()
+    if custom:
+        path = Path(custom).expanduser()
+        if path.is_file() and path.stat().st_size > 1000:
+            return str(path)
+    return default_working_sound_path()
+
+
+def ensure_thinking_loop() -> str:
+    """Compatibility alias for the Ask/RAG working bed."""
+    return default_working_sound_path()
 
 
 def espeak_wav(text: str, path: str, *, speed: int = 150, amplitude: int = 220) -> str:
@@ -585,6 +583,7 @@ def play_wav(
     *,
     loop: bool = False,
     prefer_default: bool = False,
+    volume: int = 100,
 ) -> subprocess.Popen | None:
     """Play a WAV. Spoken cues use EC when active; the computer bed prefers default."""
     if not path or not isinstance(path, (str, os.PathLike)) or not os.path.isfile(path):
@@ -592,12 +591,13 @@ def play_wav(
     ensure_playback_audible()
     attempts: list[list[str]] = []
     ec = echo_playback_args()
+    level = max(0, min(100, int(volume)))
     # Stereo upmix avoids a mono/front-center path that WirePlumber often restores quiet.
     mpv_base = [
         "mpv",
         "--no-video",
         "--really-quiet",
-        "--volume=100",
+        f"--volume={level}",
         "--audio-channels=stereo",
     ]
     if loop:
@@ -631,7 +631,7 @@ def play_wav(
             )
         except OSError:
             continue
-        force_sink_input_audible(proc)
+        force_sink_input_audible(proc, volume=f"{level}%")
         return proc
     return None
 
@@ -1203,10 +1203,14 @@ class ChatWindow(Adw.ApplicationWindow):
         self._speaking = False
         # Extra silence after our own audio so room echo cannot re-trigger the wake word.
         self._wake_deaf_until = 0.0
+        self._pending_prewake = ""
+        self._pending_prewake_at = 0.0
+        self._clarify_listen = False
+        self._ask_ack_phrase = ""
         # Free the mic if a previous Chat session left pw-record running.
         kill_orphaned_recorders()
         # Warm audio assets in the background so the first wake beep is instant.
-        threading.Thread(target=lambda: (ensure_wake_beep(), ensure_thinking_loop()), daemon=True).start()
+        threading.Thread(target=ensure_wake_beep, daemon=True).start()
 
         self.toast = Adw.ToastOverlay()
         self.set_content(self.toast)
@@ -1223,6 +1227,7 @@ class ChatWindow(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append("Speak replies", "win.speak-replies")
         menu.append("Voice…", "win.voice")
+        menu.append("Sound effects…", "win.search-sound")
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic")
         menu_btn.set_menu_model(menu)
         header.pack_end(menu_btn)
@@ -1302,6 +1307,9 @@ class ChatWindow(Adw.ApplicationWindow):
         voice_action = Gio.SimpleAction.new("voice", None)
         voice_action.connect("activate", lambda *_: self.show_voice_prefs())
         self.add_action(voice_action)
+        sound_action = Gio.SimpleAction.new("search-sound", None)
+        sound_action.connect("activate", lambda *_: self.show_search_sound_prefs())
+        self.add_action(sound_action)
 
         GLib.timeout_add_seconds(5, self._poll_status)
         GLib.timeout_add_seconds(1, self._poll_load)
@@ -1548,7 +1556,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self.progress.set_fraction(0)
             self.progress_detail.set_text(str(err) if err else "")
             return False
-        waiting = int(status.get("files_waiting") or status.get("pending_jobs") or 0)
+        waiting = int(status.get("files_waiting") or 0)
         done = int(status.get("files_done") or 0)
         total = int(status.get("total_files") or 0)
         progress = float(status.get("progress_percent") or (100 if waiting == 0 else 0))
@@ -2348,6 +2356,143 @@ class ChatWindow(Adw.ApplicationWindow):
             sample_text=f"Hi, I'm {self._wake_word()}. This is how I sound.",
         )
 
+    def show_search_sound_prefs(self) -> None:
+        """Choose the RAG/search working sound and its playback volume."""
+        window = Adw.Window(
+            transient_for=self,
+            modal=True,
+            title="Sound effects",
+            default_width=520,
+            default_height=360,
+        )
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.append(Adw.HeaderBar())
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        form.set_margin_start(16)
+        form.set_margin_end(16)
+        form.set_margin_bottom(16)
+        heading = Gtk.Label(label="Search sound effect", xalign=0)
+        heading.add_css_class("heading")
+        form.append(heading)
+        note = Gtk.Label(
+            label="This sound loops while Chat searches, then stops as soon as the result returns.",
+            xalign=0,
+            wrap=True,
+        )
+        note.add_css_class("caption")
+        form.append(note)
+
+        chosen = {"path": str(self.cfg.get("thinking_sound_path") or "").strip()}
+        path_label = Gtk.Label(xalign=0, wrap=True)
+        path_label.add_css_class("caption")
+
+        def refresh_path() -> None:
+            current = working_sound_path({"thinking_sound_path": chosen["path"]})
+            if chosen["path"]:
+                path_label.set_text(f"Using {current}")
+            else:
+                path_label.set_text(f"Default: {current}")
+
+        refresh_path()
+        form.append(path_label)
+
+        preview: dict[str, subprocess.Popen | None] = {"proc": None}
+
+        def stop_preview() -> None:
+            proc = preview.get("proc")
+            preview["proc"] = None
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+
+        def play_preview() -> None:
+            stop_preview()
+            path = working_sound_path({"thinking_sound_path": chosen["path"]})
+            preview["proc"] = play_wav(
+                path,
+                loop=True,
+                prefer_default=True,
+                volume=int(volume.get_value()),
+            )
+
+        buttons = Gtk.Box(spacing=8)
+        choose_btn = Gtk.Button(label="Choose sound…")
+        reset_btn = Gtk.Button(label="Use default")
+        test_btn = Gtk.Button(label="Test")
+        buttons.append(choose_btn)
+        buttons.append(reset_btn)
+        buttons.append(test_btn)
+        form.append(buttons)
+
+        form.append(Gtk.Label(label="Volume", xalign=0))
+        volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        volume.set_value(float(thinking_volume(self.cfg)))
+        volume.set_hexpand(True)
+        volume.set_draw_value(True)
+        volume.set_digits(0)
+        form.append(volume)
+
+        save = Gtk.Button(label="Save")
+        save.add_css_class("suggested-action")
+        save.set_halign(Gtk.Align.END)
+        form.append(save)
+        box.append(form)
+        window.set_content(box)
+
+        def on_choose(*_args) -> None:
+            dialog = Gtk.FileDialog(title="Choose sound effect")
+            filt = Gtk.FileFilter()
+            filt.set_name("Audio")
+            for pattern in ("*.mp3", "*.wav", "*.ogg", "*.flac", "*.m4a", "*.MP3", "*.WAV"):
+                filt.add_pattern(pattern)
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(filt)
+            dialog.set_filters(filters)
+
+            def opened(dlg, result) -> None:
+                try:
+                    gfile = dlg.open_finish(result)
+                except GLib.Error:
+                    return
+                if gfile is None:
+                    return
+                src = gfile.get_path()
+                if not src or not os.path.isfile(src):
+                    self.notify("That sound file could not be opened")
+                    return
+                dest_dir = Path.home() / ".config" / "marvinos" / "sounds"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / f"search-sound{Path(src).suffix.lower() or '.mp3'}"
+                try:
+                    shutil.copy2(src, dest)
+                except OSError as exc:
+                    self.notify(f"Could not save that sound: {exc}")
+                    return
+                chosen["path"] = str(dest)
+                refresh_path()
+
+            dialog.open(window, None, opened)
+
+        def on_reset(*_args) -> None:
+            chosen["path"] = ""
+            refresh_path()
+
+        def on_save(*_args) -> None:
+            stop_preview()
+            self.cfg["thinking_sound_path"] = chosen["path"]
+            self.cfg["thinking_sound_volume"] = int(volume.get_value())
+            save_config(self.cfg)
+            self.notify(
+                f"Sound effects saved at {self.cfg['thinking_sound_volume']}% volume"
+            )
+            window.close()
+
+        choose_btn.connect("clicked", on_choose)
+        reset_btn.connect("clicked", on_reset)
+        test_btn.connect("clicked", lambda *_: play_preview())
+        save.connect("clicked", on_save)
+        window.connect("close-request", lambda *_: stop_preview() or False)
+        window.present()
+
     def _ask_buffer_text(self) -> str:
         buf = self.ask_view.get_buffer()
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
@@ -2420,17 +2565,18 @@ class ChatWindow(Adw.ApplicationWindow):
         self._ask_started_at = now
         self._barge_armed_at = now + 2.5
         self._ignore_bursts_before = now
-        self._set_step("search", "Searching files…")
-        self._start_thinking_sound()
-        self._schedule_ask_received_ack()
+        self._ask_ack_phrase = ""
+        self._set_step("search", "Understanding the request…")
+        speak_now = bool(from_voice) or self.speak_answer.get_active()
 
         def work():
             final = None
             error = None
+            prepared_plan = None
             try:
-                for line in self.client.iter_lines(
+                prep = self.client.request(
                     "POST",
-                    "/file-api/ask/stream",
+                    "/file-api/ask/prepare",
                     json_body={
                         "question": question,
                         "mode": mode,
@@ -2442,10 +2588,62 @@ class ChatWindow(Adw.ApplicationWindow):
                         "search_again": search_again,
                         "assistant_name": self._wake_word(),
                     },
+                    timeout=120,
+                ) or {}
+            except Exception as exc:  # noqa: BLE001
+                prep = {"action": "search", "acknowledgment": ""}
+                self._ask_log(f"ask-prepare failed err={exc}")
+            if pending.get("cancelled") or epoch != self._ask_epoch:
+                return
+            action = str(prep.get("action") or "search")
+            if action == "clarify":
+                clarify = str(prep.get("clarify_question") or "").strip() or (
+                    "What specifically should I look up?"
+                )
+                GLib.idle_add(
+                    self._finish_clarify,
+                    question,
+                    pending,
+                    clarify,
+                    epoch,
+                    bool(from_voice),
+                )
+                return
+            ack = str(prep.get("acknowledgment") or "").strip()
+            if not ack:
+                ack = f"I'll look through your files for {question.rstrip('.?!')}."
+            self._ask_ack_phrase = ack
+            prepared_plan = prep.get("retrieval_plan") if isinstance(prep.get("retrieval_plan"), dict) else None
+            GLib.idle_add(self._show_ask_ack, ack, epoch)
+            if speak_now:
+                # Acknowledge first, then start retrieval.
+                self._speak_blocking(ack)
+            if pending.get("cancelled") or epoch != self._ask_epoch:
+                return
+            GLib.idle_add(self._start_ask_search, epoch)
+            try:
+                stream_body = {
+                    "question": question,
+                    "mode": mode,
+                    "scope": scope,
+                    "limit": 12,
+                    "reuse_paths": reuse_paths,
+                    "reuse_context": reuse_context,
+                    "history": history,
+                    "search_again": search_again,
+                    "assistant_name": self._wake_word(),
+                }
+                if prepared_plan:
+                    stream_body["retrieval_plan"] = prepared_plan
+                for line in self.client.iter_lines(
+                    "POST",
+                    "/file-api/ask/stream",
+                    json_body=stream_body,
                     timeout=600,
                     accept="application/x-ndjson",
                 ):
                     if pending.get("cancelled") or epoch != self._ask_epoch:
+                        self._stop_thinking_sound()
                         return
                     trimmed = line.strip()
                     if not trimmed:
@@ -2492,12 +2690,31 @@ class ChatWindow(Adw.ApplicationWindow):
                         GLib.idle_add(self._set_step, step, label)
                     elif event.get("type") == "result":
                         final = event.get("data") or {}
+                        # Kill the working bed as soon as RAG returns; do not wait
+                        # for the current loop cycle or for answer speech to start.
+                        self._stop_thinking_sound()
                     elif event.get("type") == "error":
                         error = event.get("detail") or "Ask failed"
+                        self._stop_thinking_sound()
                         break
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
+                self._stop_thinking_sound()
             if pending.get("cancelled") or epoch != self._ask_epoch:
+                self._stop_thinking_sound()
+                return
+            if isinstance(final, dict) and str(final.get("local_intent") or "") == "clarify":
+                clarify = str(final.get("answer") or "").strip() or (
+                    "What specifically should I look up?"
+                )
+                GLib.idle_add(
+                    self._finish_clarify,
+                    question,
+                    pending,
+                    clarify,
+                    epoch,
+                    bool(from_voice),
+                )
                 return
             GLib.idle_add(self._finish_ask, question, pending, final, error, epoch)
 
@@ -2705,16 +2922,110 @@ class ChatWindow(Adw.ApplicationWindow):
         pending = self._ask_pending
         if pending and pending.get("live"):
             pending["answer"].set_use_markup(False)
-            pending["answer"].set_text(label or "Thinking…")
+            # Keep the intelligent acknowledgment visible while retrieval runs.
+            shown = (getattr(self, "_ask_ack_phrase", "") or "").strip() or (label or "Thinking…")
+            pending["answer"].set_text(shown)
         return False
 
-    def _schedule_ask_received_ack(self) -> None:
-        """Computer bed first, then ~0.5s later acknowledge that RAG search started.
+    def _show_ask_ack(self, phrase: str, epoch: int) -> bool:
+        """Show the intelligent acknowledgment before retrieval starts."""
+        if epoch != self._ask_epoch or not self._ask_busy:
+            return False
+        self._ask_ack_phrase = phrase
+        self._last_progress_phrase = phrase
+        self._set_step("search", phrase or "Searching files…")
+        pending = self._ask_pending
+        if pending and pending.get("live") and phrase:
+            pending["answer"].set_use_markup(False)
+            pending["answer"].set_text(phrase)
+        return False
 
-        Uses the same Voice… API as answers (no local espeak bypass).
-        The bed keeps looping under the spoken ack and only stops when answer TTS begins.
-        """
-        phrase = "Got it. Searching the knowledge base."
+    def _start_ask_search(self, epoch: int) -> bool:
+        """Start the search bed only after the request has been acknowledged."""
+        if epoch != self._ask_epoch or not self._ask_busy:
+            return False
+        self._start_thinking_sound()
+        return False
+
+    def _finish_clarify(
+        self,
+        question: str,
+        pending: dict,
+        clarify: str,
+        epoch: int,
+        from_voice: bool,
+    ) -> bool:
+        """Ask a question back and wait; do not start RAG yet."""
+        if pending.get("cancelled") or epoch != self._ask_epoch:
+            return False
+        self._stop_thinking_sound()
+        self._ask_busy = False
+        self.ask_button.set_sensitive(True)
+        pending["live"] = False
+        pending["answer"].set_use_markup(False)
+        pending["answer"].set_text(clarify)
+        self.ask_history.append({"role": "user", "content": question})
+        self.ask_history.append({"role": "assistant", "content": clarify})
+        self.ask_paths = []
+        self.ask_context = ""
+        self.ask_status.set_text(clarify)
+        self._ask_from_voice = False
+        self._reveal_chat()
+        self._ask_log(f"clarify question={question!r} follow_up={clarify!r}")
+        if from_voice:
+            threading.Thread(
+                target=self._clarify_voice_followup,
+                args=(clarify,),
+                daemon=True,
+            ).start()
+        elif self.speak_answer.get_active():
+            self._schedule_ask_received_ack(clarify)
+        return False
+
+    def _clarify_voice_followup(self, clarify: str) -> None:
+        """Speak the clarifying question, then listen for the answer without a wake word."""
+        self._wake_busy = True
+        self._clarify_listen = True
+        try:
+            self._speak_blocking(clarify)
+            self._mute_speakers()
+            self._set_wake_status("Listening for the missing detail…")
+            reply = self._capture_command_text(max_seconds=10.0, require_speech=True)
+            reply = strip_any_wake_word(reply, self._wake_keywords()) if reply else ""
+            if not content_words(reply):
+                self._set_wake_status("Still need a clearer request")
+                return
+            GLib.idle_add(self._apply_wake_command, reply)
+        finally:
+            self._restore_speakers()
+            self._clarify_listen = False
+            if not self._ask_busy:
+                self._wake_busy = False
+
+    def _speak_blocking(self, text: str) -> None:
+        """Synthesize and play a short phrase, waiting until playback finishes."""
+        spoken = speakable(text)
+        if not spoken:
+            return
+        self._speaking = True
+        try:
+            audio = synthesize_pref(self.client, spoken, self.cfg)
+            if not audio:
+                return
+            done = threading.Event()
+            self._play_tts_audio(audio, role="status", on_done=done.set)
+            done.wait(timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            self._ask_log(f"speak-blocking failed err={exc}")
+        finally:
+            self._speaking = False
+            self._deaf_wake_for(0.4)
+
+    def _schedule_ask_received_ack(self, phrase: str | None = None) -> None:
+        """Speak the prepared acknowledgment. The thinking bed may already be playing."""
+        phrase = (phrase or self._ask_ack_phrase or "").strip()
+        if not phrase:
+            return
         self._last_progress_phrase = phrase
         epoch = self._ask_epoch
 
@@ -2887,11 +3198,9 @@ class ChatWindow(Adw.ApplicationWindow):
             f"mode {data.get('mode')} · {len(used)} source(s) · {chars} context chars{extra}{status_extra}"
         )
         self._set_step("answer", f"Done · {len(self.ask_paths)} source(s) · {chars} chars")
+        self._stop_thinking_sound()
         if speak_now:
-            # Keep the computer bed rolling until answer audio actually starts.
             self._play_answer(answer, reason="keyword request" if was_voice else "reply")
-        else:
-            self._stop_thinking_sound()
         self.sources_meta.set_text(f"{len(used)} source file(s) used for this answer")
         self._source_rows = used
         self._clear_list(self.sources_box)
@@ -3390,9 +3699,9 @@ class ChatWindow(Adw.ApplicationWindow):
         """Stop spoken/search output immediately and wait for the next voice query."""
         self._wake_busy = True
         self._set_wake_status("Interrupted — listening…")
-        play_wake_ack()
         self._stop_speech(deaf_seconds=0.0)
         self._stop_thinking_sound()
+        self._speak_blocking("I'm listening.")
         # Cancel in-flight Ask so a late stream result cannot speak over the new query.
         pending = self._ask_pending
         if pending is not None:
@@ -3495,6 +3804,10 @@ class ChatWindow(Adw.ApplicationWindow):
             return False  # silence/noise hallucination
         heard = any_keyword_heard(text, self._wake_keywords())
         if not heard:
+            if len(content_words(text)) >= 2:
+                # Keep a request spoken just before the wake word.
+                self._pending_prewake = text
+                self._pending_prewake_at = time.time()
             self._set_wake_status(f"Heard “{text}”")
             return False
         self._handle_wake(text, heard)
@@ -3640,19 +3953,24 @@ class ChatWindow(Adw.ApplicationWindow):
         keyword = matched or any_keyword_heard(transcript, keywords) or self._wake_word()
         remainder = strip_any_wake_word(transcript, keywords)
         already = content_words(remainder)
+        prior = self._take_pending_prewake()
+        if prior and (not already or keyword_edge(transcript, keyword) == "end"):
+            remainder = merge_spoken_commands(prior, remainder)
+            already = content_words(remainder)
+            transcript = merge_spoken_commands(prior, transcript)
         self._set_wake_status(f"Heard “{keyword}”…")
-        play_wake_ack()
-        # Let the acknowledgment beep finish before muting the speakers.
-        time.sleep(0.4)
         self._mute_speakers()
         self._set_wake_status(f"Heard “{keyword}”… listening for the rest")
         queued = False
         try:
-            # Always keep the mic open briefly after the name so a trailing
-            # clause ("…how are you today?") is not chopped by the wake window.
-            if already:
+            edge = keyword_edge(transcript, keyword)
+            # Keyword at the end already includes the request; only keep listening
+            # after a leading/mid name so a trailing clause is not chopped.
+            if already and edge != "end":
                 trailing = self._capture_command_text(max_seconds=3.5, require_speech=False)
                 command = merge_spoken_commands(transcript, trailing)
+            elif already:
+                command = remainder
             else:
                 self._set_wake_status(f"Heard “{keyword}”… say your request")
                 command = self._capture_command_text(max_seconds=10.0, require_speech=True)
@@ -3694,6 +4012,15 @@ class ChatWindow(Adw.ApplicationWindow):
                 self._wake_busy = False
                 if not self._wake_stop.is_set():
                     self._set_wake_status(None)
+
+    def _take_pending_prewake(self) -> str:
+        text = (self._pending_prewake or "").strip()
+        age = time.time() - float(self._pending_prewake_at or 0)
+        self._pending_prewake = ""
+        self._pending_prewake_at = 0.0
+        if text and age <= 12.0:
+            return text
+        return ""
 
     def _wake_greeting_prompt(self, prompt: str) -> bool:
         """Show the wake greeting in the conversation pane."""
@@ -4074,6 +4401,7 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _apply_wake_command(self, command: str) -> bool:
         try:
+            command = strip_any_wake_word(command, self._wake_keywords()) or command
             self.ask_view.get_buffer().set_text(command)
             self.notify(f"Wake request: {command}")
             self._refresh_wake_label()
@@ -4092,21 +4420,22 @@ class ChatWindow(Adw.ApplicationWindow):
         if getattr(self, "_wake_muted_by_us", False):
             self._restore_speakers()
         ensure_playback_audible()
-        path = ensure_thinking_loop()
+        path = working_sound_path(self.cfg)
+        volume = thinking_volume(self.cfg)
         if not path or not os.path.isfile(path) or os.path.getsize(path) < 1000:
             self._ask_log(f"thinking loop missing path={path!r}")
             return
         self._deaf_wake_for(0.5)
         # Prefer the default sink for the bed — EC-only routing was inaudible for
         # some HDMI setups even when Piper TTS on EC could be heard.
-        proc = play_wav(path, loop=True, prefer_default=True)
+        proc = play_wav(path, loop=True, prefer_default=True, volume=volume)
         if proc is None:
             self._ask_log("thinking loop start failed: no player")
             return
         self._thinking_proc = proc
         self._ask_log(
             f"thinking loop started path={path} pid={proc.pid} "
-            f"prefer_default=1 muted={sink_is_muted()}"
+            f"volume={volume} prefer_default=1 muted={sink_is_muted()}"
         )
 
     def _stop_thinking_sound(self, *, also_status: bool = True) -> None:
@@ -4121,9 +4450,10 @@ class ChatWindow(Adw.ApplicationWindow):
             if item is None:
                 continue
             if item.poll() is None:
-                item.terminate()
+                # Kill immediately so the working bed does not finish its current cycle.
+                item.kill()
                 try:
-                    item.wait(timeout=1.5)
+                    item.wait(timeout=0.3)
                 except subprocess.TimeoutExpired:
                     item.kill()
         # Brief settle so the last computing chirp is not transcribed as speech.

@@ -14,6 +14,7 @@ Return ONLY one JSON object (no markdown, no commentary):
   "boost_terms": ["optional"],
   "needs_clarification": false,
   "clarify_question": "",
+  "acknowledgment": "one short spoken sentence restating what you will look up",
   "rationale": "one short sentence"
 }
 
@@ -23,7 +24,9 @@ Rules:
 - semantic_query: put the information need here (skills, employers, invoices, work history, …).
 - prefer_doc_classes when clearly helpful: resume, cover_letter, document, clinical, insurance, tax, invoice, media, credential; else [].
 - needs_clarification=true ONLY if you truly cannot tell who/what information to seek. Clear questions about a named person must search, not clarify.
-- Do not answer with facts — only plan or clarify.
+- If needs_clarification=true, clarify_question is one short question back to the user. Do not search yet.
+- acknowledgment: one short spoken sentence that shows you understood the request and what you will look up. Do not answer the question and do not mention RAG or searching internals.
+- Do not answer with facts — only plan, acknowledge, or clarify.
 
 User query:
 {{user_query}}

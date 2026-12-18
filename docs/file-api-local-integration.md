@@ -243,6 +243,7 @@ duplicate groups from the database without the per-path filter used by search.
 | Load meters | `GET /system/load` | Token |
 | Active workers | `GET /system/worker-activity` | Token |
 | Search | `GET /search` | Token + identity |
+| Ask prepare / clarify | `POST /ask/prepare` | Token + identity |
 | Ask | `POST /ask` or `POST /ask/stream` | Token + identity |
 | File metadata | `GET /files/{id}` | Token + identity + path ACL |
 | Thumbnail / bytes | `GET /files/{id}/content` | Token + identity + path ACL |

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to pull marvinos-desktop_*.deb from (e.g. v2026.12.12.0112)"
+        description: "Release tag that must exist before Pages is rebuilt (e.g. v2026.12.18.1510)"
         required: true
         type: string
 
@@ -64,22 +64,26 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "Publishing apt from release ${TAG}"
 
-      - name: Download .deb from Release
+      - name: Collect newest .deb for every released package
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          chmod +x packaging/marvinos-desktop/collect-release-debs.sh
           mkdir -p /tmp/aifs-debs
-          gh release download "${{ steps.tag.outputs.tag }}" \
-            -R "${{ github.repository }}" \
-            -p 'marvinos-desktop_*_amd64.deb' \
-            -D /tmp/aifs-debs
+          # Pages is rebuilt from scratch. Keep the newest .deb of every package
+          # that has ever been attached to an AIFS Release, not only this tag.
+          ./packaging/marvinos-desktop/collect-release-debs.sh \
+            "${{ github.repository }}" \
+            /tmp/aifs-debs \
+            "${{ steps.tag.outputs.tag }}"
           ls -la /tmp/aifs-debs
+          test -n "$(ls -1 /tmp/aifs-debs/*.deb 2>/dev/null)"
 
       - name: Build signed apt tree
         run: |
           set -euo pipefail
-          ./packaging/marvinos-desktop/publish-apt-repo.sh /tmp/aifs-debs/marvinos-desktop_*_amd64.deb
+          ./packaging/marvinos-desktop/publish-apt-repo.sh /tmp/aifs-debs/*.deb
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

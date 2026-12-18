@@ -8,6 +8,8 @@ from marvinos_common.ask_retrieval_plan import (
     plan_ask_retrieval,
     plan_ask_retrieval_fallback,
     question_entity_tokens,
+    plan_from_mapping,
+    spoken_acknowledgment,
 )
 
 
@@ -109,6 +111,49 @@ class AskRetrievalPlanTests(unittest.TestCase):
         )
         self.assertFalse(plan.needs_clarification)
         self.assertEqual(plan.search_keywords, "john vincent")
+
+    def test_planner_keeps_spoken_acknowledgment(self) -> None:
+        def fake_llm(model, prompt, **kwargs):
+            return (
+                '{"intent":"lookup",'
+                '"subject_tokens":["john","vincent"],'
+                '"relevant_information":["employers"],'
+                '"search_keywords":"john vincent",'
+                '"semantic_query":"employers",'
+                '"prefer_doc_classes":["resume"],'
+                '"needs_clarification":false,'
+                '"clarify_question":"",'
+                '"acknowledgment":"I will look up John Vincent employers.",'
+                '"rationale":"named person"}'
+            )
+
+        plan = plan_ask_retrieval(
+            "Where has John Vincent worked?",
+            llm_generate=fake_llm,
+            model="qwen2.5:1.5b",
+            prompt_text="{{user_query}}",
+        )
+        self.assertEqual(plan.acknowledgment, "I will look up John Vincent employers.")
+        self.assertEqual(
+            spoken_acknowledgment("Where has John Vincent worked?", plan),
+            "I will look up John Vincent employers.",
+        )
+
+    def test_prepared_plan_round_trips_for_reuse(self) -> None:
+        plan = plan_ask_retrieval_fallback("grocery spending last month")
+        restored = plan_from_mapping(plan.as_status())
+        self.assertIsNotNone(restored)
+        assert restored is not None
+        self.assertEqual(restored.search_keywords, plan.search_keywords)
+        self.assertEqual(restored.semantic_query, plan.semantic_query)
+        self.assertFalse(restored.needs_clarification)
+
+    def test_fallback_acknowledgment_restates_the_question(self) -> None:
+        plan = plan_ask_retrieval_fallback("grocery spending last month")
+        self.assertEqual(
+            spoken_acknowledgment("grocery spending last month", plan),
+            "I'll look through your files for grocery spending last month.",
+        )
 
 
 if __name__ == "__main__":

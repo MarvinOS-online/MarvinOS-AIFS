@@ -2824,9 +2824,10 @@ class FSIRepository:
     def stats(self, *, vision_pipeline: bool = False) -> dict[str, Any]:
         """Index progress with per-stage credit.
 
-        Each file is one unit of work. Within each pipeline category, a file that
-        has *started* counts halfway through that category; when the category
-        finishes it counts fully.
+        Each file is one unit of work. Job-queue rows are reported separately
+        and do not move the progress bar. Within each pipeline category, a file
+        that has *started* counts halfway through that category; when the
+        category finishes it counts fully.
 
         Without vision (one category — index):
           discovered/queued → 0.0
@@ -2911,12 +2912,7 @@ class FSIRepository:
                 credit = float(status_credit.get(str(status_name), 0.0))
                 earned += credit * int(count)
 
-            # Reprocess jobs for already-complete files: pending = not started (0),
-            # processing = halfway through a one-category redo.
-            job_units = pending_jobs + processing_jobs
-            earned += 0.5 * processing_jobs
-
-            work_total = float(total) + float(job_units)
+            work_total = float(total)
             if work_total <= 0:
                 progress_percent = 100.0
                 waiting_percent = 0.0
@@ -2942,7 +2938,7 @@ class FSIRepository:
             accounted = files_done + files_pending_status
             if int(total) > accounted:
                 files_pending_status += int(total) - accounted
-            files_waiting = int(files_pending_status) + pending_jobs + processing_jobs
+            files_waiting = int(files_pending_status)
             vision_waiting = int(by_status.get("pending_vision", 0)) + int(
                 by_status.get("processing_vision", 0)
             )
@@ -2955,12 +2951,10 @@ class FSIRepository:
             )
             stage_counts = {
                 "not_started": int(by_status.get("discovered", 0))
-                + int(by_status.get("queued", 0))
-                + pending_jobs,
+                + int(by_status.get("queued", 0)),
                 "index_started": int(by_status.get("processing", 0)),
                 "index_complete": int(by_status.get("pending_vision", 0)),
-                "vision_started": int(by_status.get("processing_vision", 0))
-                + processing_jobs,
+                "vision_started": int(by_status.get("processing_vision", 0)),
                 "complete": files_done,
             }
 

@@ -140,7 +140,7 @@ function formatEta(seconds) {
 }
 
 function updateProgress(status) {
-  const waiting = Number(status.files_waiting ?? status.pending_jobs ?? 0);
+  const waiting = Number(status.files_waiting ?? 0);
   const done = Number(status.files_done ?? 0);
   const progress = Number(status.progress_percent ?? 100);
   const waitingPct = Number(status.waiting_percent ?? 0);
@@ -271,7 +271,7 @@ async function loadStatus() {
     desktopAgentUrl = cfg.desktop_agent_url || desktopAgentUrl;
     osIdentity = null;
     await ensureOsIdentity();
-    const waiting = status.files_waiting ?? status.pending_jobs ?? 0;
+    const waiting = status.files_waiting ?? 0;
     els.status.textContent =
       `${status.total_files ?? 0} files · ${waiting} waiting · monitor ${status.monitor_status ?? "?"}`;
     updateProgress(status);

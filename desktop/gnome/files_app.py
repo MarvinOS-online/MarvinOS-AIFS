@@ -386,23 +386,79 @@ def access_bits(fs: dict) -> str:
     return text
 
 
+_COPY_FILENAME_RE = re.compile(
+    r" \(\d+\)(?=\.[^.]+$)|(?: - copy| copy)(?=\.[^.]+$)",
+    re.IGNORECASE,
+)
+
+
+def citation_filename(name: str) -> str:
+    """Drop download/copy suffixes so 'Profile (1).pdf' still matches 'Profile.pdf'."""
+    return _COPY_FILENAME_RE.sub("", (name or "").strip())
+
+
+def _filename_mentioned(blob: str, name: str) -> bool:
+    if not name:
+        return False
+    return bool(
+        re.search(rf"(?:^|[^\w.-]){re.escape(name)}(?=$|[^\w.-])", blob, re.IGNORECASE)
+    )
+
+
 def filenames_in_text(text: str, sources: list[dict]) -> list[dict]:
     blob = text or ""
-    hits = []
-    seen: set[str] = set()
     ranked = sorted(
         [row for row in sources if row.get("filename") and row.get("path")],
         key=lambda row: len(str(row.get("filename"))),
         reverse=True,
     )
+    hits: list[dict] = []
+    seen_paths: set[str] = set()
+    exact_names: set[str] = set()
     for src in ranked:
         name = str(src["filename"])
-        key = name.lower()
-        if key in seen:
+        path = str(src["path"])
+        if path in seen_paths:
             continue
-        if re.search(rf"(?:^|[^\w.-]){re.escape(name)}(?=$|[^\w.-])", blob, re.IGNORECASE):
-            seen.add(key)
+        if _filename_mentioned(blob, name):
+            seen_paths.add(path)
+            exact_names.add(name.lower())
             hits.append(src)
+    for src in ranked:
+        name = str(src["filename"])
+        path = str(src["path"])
+        if path in seen_paths:
+            continue
+        cited = citation_filename(name)
+        # Answers often drop " (1)" from the real filename. Attach that file
+        # unless the unsuffixed name already matched a different source.
+        if (
+            cited
+            and cited.lower() != name.lower()
+            and cited.lower() not in exact_names
+            and _filename_mentioned(blob, cited)
+        ):
+            seen_paths.add(path)
+            hits.append(src)
+
+    def appear_at(src: dict) -> int:
+        name = str(src.get("filename") or "")
+        positions = [
+            match.start()
+            for candidate in (name, citation_filename(name))
+            if candidate
+            for match in [
+                re.search(
+                    rf"(?:^|[^\w.-]){re.escape(candidate)}(?=$|[^\w.-])",
+                    blob,
+                    re.IGNORECASE,
+                )
+            ]
+            if match
+        ]
+        return min(positions) if positions else 10**9
+
+    hits.sort(key=appear_at)
     return hits
 
 
@@ -1121,7 +1177,7 @@ class FilesWindow(Adw.ApplicationWindow):
             self._indexing_paused = paused
             if not self._pause_busy:
                 self._apply_pause_button(paused)
-        waiting = int(status.get("files_waiting") or status.get("pending_jobs") or 0)
+        waiting = int(status.get("files_waiting") or 0)
         done = int(status.get("files_done") or 0)
         total = int(status.get("total_files") or 0)
         progress = float(status.get("progress_percent") or (100 if waiting == 0 else 0))

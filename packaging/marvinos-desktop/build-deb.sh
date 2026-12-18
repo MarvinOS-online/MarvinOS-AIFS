@@ -54,6 +54,7 @@ install -m 0644 \
   "${LIB_DIR}/"
 
 chmod 0755 "${LIB_DIR}/chat_app.py" "${LIB_DIR}/files_app.py"
+install -m 0644 "${APP_SRC}/working.mp3" "${LIB_DIR}/working.mp3"
 
 cat > "${BIN_DIR}/marvinos-chat" <<'EOF'
 #!/usr/bin/env bash
@@ -411,11 +412,22 @@ if [ -f /usr/share/pam-configs/marvinos-desktop ] && command -v pam-auth-update 
     pam-auth-update --package marvinos-desktop >/dev/null 2>&1 || true
 fi
 
-# $2 is set on upgrade (previous version). Restart stack; full setup only if gated.
-if [ -n "${2:-}" ] && [ -f /var/lib/marvinos/setup-completed ]; then
+# $2 is set on upgrade (previous version). Reload already-running stack units so
+# upgraded Python/static files take effect. try-restart is a no-op for inactive
+# units, so a host that never finished first bring-up is left alone.
+# Do not key this off /var/lib/marvinos/setup-completed: lived-in hosts can be
+# fully configured without that ISO marker. Restart the services themselves;
+# try-restart of marvinos.target does not restart WantedBy units that lack PartOf=.
+if [ -n "${2:-}" ]; then
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl try-restart marvinos.target >/dev/null 2>&1 || true
+    systemctl try-restart \
+      marvinos-file-api.service marvinos-web.service marvinos-ranker.service \
+      marvinos-context-builder.service marvinos-tts.service marvinos-indexer.service \
+      marvinos-rag-indexer.service marvinos-vision-indexer.service \
+      marvinos-desktop-agent.service marvinos-peer-gateway.service \
+      marvinos-fleet-sync.service marvinos-whisper.service \
+      >/dev/null 2>&1 || true
   fi
   # Maintainers: touch /var/lib/marvinos/needs-setup-after-upgrade or ship
   # /opt/marvinos/NEED_SETUP_ON_UPGRADE to force marvinos-setup after apt upgrade.

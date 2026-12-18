@@ -8,11 +8,14 @@ workers that this host can offer jobs to.
 
 ## Apt repo (GitHub Pages)
 
-- Signed `stable/main` apt tree for `marvinos-desktop`, published to GitHub Pages
-  on Release (`.github/workflows/publish-apt.yml`).
+- Signed `stable/main` apt tree for every MarvinOS `.deb` published on AIFS
+  GitHub Releases, served from GitHub Pages
+  (`.github/workflows/publish-apt.yml`). The workflow keeps the newest version
+  of each package name found on those Releases.
 - Package seeds `/etc/apt/sources.list.d/marvinos-aifs.list` + keyring +
   unattended-upgrades origin `MarvinOS-AIFS`.
-- Upgrades `try-restart marvinos.target`; full `marvinos-setup -y` only when
+- Upgrades `try-restart` the running MarvinOS services so upgraded code loads;
+  full `marvinos-setup -y` only when
   `/var/lib/marvinos/needs-setup-after-upgrade` or `/opt/marvinos/NEED_SETUP_ON_UPGRADE`
   is present.
 

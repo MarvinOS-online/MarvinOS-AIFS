@@ -196,6 +196,14 @@ def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
 
 
+@app.get("/working.mp3")
+def working_sound() -> FileResponse:
+    path = STATIC_DIR / "working.mp3"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="working sound missing")
+    return FileResponse(path, media_type="audio/mpeg")
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {"status": "ok", "hostname": socket.gethostname(), "mode": HOST_MODE}

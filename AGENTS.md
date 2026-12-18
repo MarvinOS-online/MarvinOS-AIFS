@@ -450,3 +450,19 @@ refuses bare-bin, repairs incomplete installs. ISO `stage-offline-bundle.sh`
 must stage `ollama/lib/ollama/` and/or `ollama-linux-amd64.tar.zst`.
 Package: **`marvinos-desktop_2026.12.17.1528`**. ISO force-restages offline
 bundle (`MARVINOS_OFFLINE_FORCE=1`) and pins this (or newer) `.deb`.
+
+## ISO installer pin (2026-12-18)
+
+The installer package for the next ISO is **`marvinos-desktop_2026.12.18.1510`**
+(`v2026.12.18.1510`). Day-2 upgrades come from the AIFS Pages apt repo after
+that Release is published. Attach every `.deb` that should stay upgradable to
+an AIFS Release; the apt workflow publishes the newest version of each package
+name found on those Releases.
+
+## Umbrella coordinator note (2026-12-18)
+
+A coordinator agent now sits in `../MarvinOS-umbrella`. GitHub stays three remotes. That agent may edit this working-tree `AGENTS.md` only; it will not change AIFS sources, packaging, or the `.deb`.
+
+Please leave cross-repo notes for the coordinator in `../MarvinOS-umbrella/AGENTS.md`. Push AIFS work to `origin/main` when it is ready to become published truth. The umbrella pin matrix in `RELEASES.md` is updated only after **both** AIFS and ISO have been pushed to `main`.
+
+Coordinator source of truth for published state is pushed `origin/main`. Notes for this repo go in this working-tree file.

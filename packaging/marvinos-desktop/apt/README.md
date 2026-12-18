@@ -18,8 +18,14 @@ https://marvinos-online.github.io/MarvinOS-AIFS/
 
 ## Publish
 
-- Automatic: publish a GitHub Release with a `marvinos-desktop_*_amd64.deb` asset → workflow  
-  [`.github/workflows/publish-apt.yml`](../../../.github/workflows/publish-apt.yml) rebuilds Pages.
+- Automatic: publish a GitHub Release and attach every `.deb` that should be
+  offered for upgrade → workflow
+  [`.github/workflows/publish-apt.yml`](../../../.github/workflows/publish-apt.yml)
+  rebuilds Pages from the **newest** `.deb` of each package name found on any
+  AIFS Release.
+- Listing a package in Umbrella docs does not publish it. Attach the `.deb` to
+  an AIFS GitHub Release. Later desktop-only Releases keep earlier packages in
+  the apt pool because the workflow scans every Release.
 - Manual / local:
 
 ```bash

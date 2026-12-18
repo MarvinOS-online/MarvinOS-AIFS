@@ -162,6 +162,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
         <button data-act="dirs">Directory setup…</button>
         <button data-act="conn">Connection…</button>
         <button data-act="voice">Voice…</button>
+        <button data-act="search-sound">Sound effects…</button>
         <hr>
         <button data-act="logout">Sign out</button>
       </div>
@@ -400,6 +401,37 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
   </div>
 </div>
 
+<!-- MODAL: SOUND EFFECTS (parity with desktop Chat ☰ Sound effects…) -->
+<div class="modal-bg hidden" id="modal-search-sound">
+  <div class="modal" style="max-width:560px">
+    <div class="modal-head">
+      <strong>Sound effects</strong>
+      <div class="spacer"></div>
+      <button onclick="closeModal('modal-search-sound')">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="section-box">
+        <strong>Search sound effect</strong>
+        <div class="small muted">This sound loops while Chat searches, then stops as soon as the result returns.</div>
+        <div class="small" id="pref-search-sound-path">Default: working.mp3</div>
+        <div class="row">
+          <label class="small muted">Choose sound effect… <input id="pref-search-sound-file" type="file" accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a"></label>
+          <button id="pref-search-sound-reset" type="button">Use default</button>
+          <button id="pref-search-sound-test" type="button">Test</button>
+        </div>
+        <div class="row">
+          <label class="small muted">Volume: <input id="pref-search-sound-volume" type="range" min="0" max="100" value="75" style="width:220px"></label>
+          <span class="small" id="pref-search-sound-volume-label">75%</span>
+        </div>
+        <div class="row">
+          <div class="spacer"></div>
+          <button class="primary" id="search-sound-save-btn" type="button">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- MODAL: DIRECTORY SETUP (exact parity with desktop Directory setup…) -->
 <div class="modal-bg hidden" id="modal-dirs">
   <div class="modal" style="max-width:660px">
@@ -546,7 +578,10 @@ async function api(path, opts={}){
   return ct.includes('application/json') ? r.json() : r.text();
 }
 function openModal(id){ $(id).classList.remove('hidden'); }
-window.closeModal = id => $(id).classList.add('hidden');
+window.closeModal = id => {
+  if(id === 'modal-search-sound') stopSearchSoundPreview();
+  $(id).classList.add('hidden');
+};
 document.querySelectorAll('.modal-bg').forEach(bg=>bg.addEventListener('click', e=>{ if(e.target===bg) bg.classList.add('hidden'); }));
 
 // Client prefs stored in localStorage
@@ -627,6 +662,7 @@ $('menu-drop').addEventListener('click', e=>{
   else if(a==='dirs') openDirsModal();
   else if(a==='conn') openConnModal();
   else if(a==='voice') openVoiceModal();
+  else if(a==='search-sound') openSearchSoundModal();
   else if(a==='rebuild-fsi') runRebuild('fsi');
   else if(a==='rebuild-rag') runRebuild('rag');
   else if(a==='rebuild-both') runRebuild('both');
@@ -865,6 +901,58 @@ applyOpsHealthButton('ok', opsLogHealth);
 
 // --- Chat Ask engine (Files view is search-only) ---
 let askHistory = [], askPaths = [], askContext = '', askBusy = false;
+function citationFilename(name){
+  return String(name || '').trim().replace(/ \(\d+\)(?=\.[^.]+$)|(?: - copy| copy)(?=\.[^.]+$)/i, '');
+}
+function filenameMentioned(blob, name){
+  if(!name) return false;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?:^|[^\\w.-])' + escaped + '(?=$|[^\\w.-])', 'i').test(blob || '');
+}
+function filenamesInText(text, sources){
+  const blob = text || '';
+  const ranked = (sources || []).filter(row => row && row.filename && row.path)
+    .slice().sort((a,b) => String(b.filename).length - String(a.filename).length);
+  const hits = [];
+  const seen = new Set();
+  const exact = new Set();
+  for(const src of ranked){
+    const name = String(src.filename), path = String(src.path);
+    if(seen.has(path)) continue;
+    if(filenameMentioned(blob, name)){
+      seen.add(path); exact.add(name.toLowerCase()); hits.push(src);
+    }
+  }
+  for(const src of ranked){
+    const name = String(src.filename), path = String(src.path);
+    if(seen.has(path)) continue;
+    const cited = citationFilename(name);
+    if(cited && cited.toLowerCase() !== name.toLowerCase() && !exact.has(cited.toLowerCase()) && filenameMentioned(blob, cited)){
+      seen.add(path); hits.push(src);
+    }
+  }
+  const appearAt = (src) => {
+    const name = String(src.filename || '');
+    const cited = citationFilename(name);
+    let best = 1e9;
+    for(const candidate of [name, cited]){
+      if(!candidate) continue;
+      const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = blob.match(new RegExp('(?:^|[^\\w.-])' + escaped + '(?=$|[^\\w.-])', 'i'));
+      if(m && m.index < best) best = m.index;
+    }
+    return best;
+  };
+  hits.sort((a,b) => appearAt(a) - appearAt(b));
+  return hits;
+}
+function selectedAskSources(data){
+  const results = (data && data.results) || [];
+  const chosen = new Set((data && data.selected_paths) || []);
+  let used = results.filter(row => chosen.has(row.path) || row.selected);
+  if(!used.length) used = results.slice(0, 5);
+  return used;
+}
 function appendConversation(role, text, sources){
   const box = $('chat-conv');
   if(!box) return;
@@ -975,37 +1063,86 @@ async function speakText(text, voice, {stopThink=false, speed, pitch, speaker}={
 }
 const voiceAsk = {};  // input id -> true when the question was dictated (always spoken)
 let askThinkAudio = null;
+function getSearchSoundVolume(){
+  const n = parseInt(localStorage.getItem('marvinos_thinking_volume') || '75', 10);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 25;
+}
+function getSearchSoundSrc(){
+  return localStorage.getItem('marvinos_thinking_sound') || '/working.mp3';
+}
 function startAskThinkSound(){
   stopAskThinkSound();
   try{
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const master = ctx.createGain(); master.gain.value = 0.08; master.connect(ctx.destination);
-    const mk = (freq, type, gain, lfoHz)=>{
-      const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq;
-      const g = ctx.createGain(); g.gain.value = gain;
-      if(lfoHz){
-        const l = ctx.createOscillator(); l.frequency.value = lfoHz;
-        const lg = ctx.createGain(); lg.gain.value = gain * 0.45;
-        l.connect(lg); lg.connect(g.gain); l.start();
-      }
-      o.connect(g); g.connect(master); o.start();
-      return o;
-    };
-    // 1950s computer-room bed: hum + tremolo + beep chirps
-    const nodes = [
-      mk(110, 'sine', 0.35, 5),
-      mk(220, 'triangle', 0.22, 9),
-      mk(660, 'square', 0.04, 0),
-      mk(1320, 'square', 0.03, 0),
-    ];
-    askThinkAudio = { ctx, nodes };
+    const audio = new Audio(getSearchSoundSrc());
+    audio.loop = true;
+    audio.volume = getSearchSoundVolume() / 100;
+    audio.play().catch(()=>{});
+    askThinkAudio = audio;
   }catch{}
 }
+let searchSoundPreview = null;
+function stopSearchSoundPreview(){
+  if(!searchSoundPreview) return;
+  try{ searchSoundPreview.pause(); }catch{}
+  searchSoundPreview = null;
+}
+let searchSoundDraft = null;
+function openSearchSoundModal(){
+  searchSoundDraft = localStorage.getItem('marvinos_thinking_sound');
+  const vol = getSearchSoundVolume();
+  $('pref-search-sound-volume').value = String(vol);
+  $('pref-search-sound-volume-label').textContent = vol + '%';
+  $('pref-search-sound-path').textContent = searchSoundDraft ? 'Using a custom sound' : 'Default: working.mp3';
+  $('pref-search-sound-file').value = '';
+  openModal('modal-search-sound');
+}
+$('pref-search-sound-volume').addEventListener('input', ()=>{
+  $('pref-search-sound-volume-label').textContent = $('pref-search-sound-volume').value + '%';
+});
+$('pref-search-sound-file').addEventListener('change', ()=>{
+  const file = $('pref-search-sound-file').files && $('pref-search-sound-file').files[0];
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = ()=>{
+    searchSoundDraft = String(reader.result || '');
+    $('pref-search-sound-path').textContent = 'Using ' + file.name;
+  };
+  reader.onerror = ()=> toast('Could not read that sound file');
+  reader.readAsDataURL(file);
+});
+$('pref-search-sound-reset').onclick = ()=>{
+  searchSoundDraft = null;
+  $('pref-search-sound-file').value = '';
+  $('pref-search-sound-path').textContent = 'Default: working.mp3';
+};
+$('pref-search-sound-test').onclick = ()=>{
+  stopSearchSoundPreview();
+  const audio = new Audio(searchSoundDraft || '/working.mp3');
+  audio.loop = true;
+  audio.volume = Math.max(0, Math.min(100, Number($('pref-search-sound-volume').value || 75))) / 100;
+  audio.play().catch(e=> toast('Playback blocked: ' + e.message));
+  searchSoundPreview = audio;
+};
+$('search-sound-save-btn').onclick = ()=>{
+  stopSearchSoundPreview();
+  const vol = Math.max(0, Math.min(100, Number($('pref-search-sound-volume').value || 75)));
+  try{
+    localStorage.setItem('marvinos_thinking_volume', String(vol));
+    if(searchSoundDraft) localStorage.setItem('marvinos_thinking_sound', searchSoundDraft);
+    else localStorage.removeItem('marvinos_thinking_sound');
+  }catch(e){
+    toast('Could not save that sound: ' + e.message);
+    return;
+  }
+  toast('Sound effects saved at ' + vol + '% volume');
+  closeModal('modal-search-sound');
+};
 function stopAskThinkSound(){
   try{
     if(askThinkAudio){
-      (askThinkAudio.nodes||[]).forEach(n=>{ try{ n.stop(); }catch{} });
-      askThinkAudio.ctx.close().catch(()=>{});
+      askThinkAudio.pause();
+      askThinkAudio.removeAttribute('src');
+      askThinkAudio.load();
     }
   }catch{}
   askThinkAudio = null;
@@ -1052,20 +1189,13 @@ async function runAsk(){
   inputEl.value = '';
   const searchAgain = againEl.checked; againEl.checked = false;
   appendConversation('user', q);
-  stepEl.textContent = 'Searching files…';
+  stepEl.textContent = 'Understanding the request…';
   lastAskProgressPhrase = '';
-  startAskThinkSound();
-  // Bed first, then ~0.5s later acknowledge RAG search (bed keeps playing).
-  setTimeout(()=>{
-    if(!askBusy) return;
-    lastAskProgressPhrase = '';
-    speakAskProgress('search', 'Searching files…');
-  }, 500);
   let spokeAnswer = false;
   try{
-    const resp = await fetch('/api/file-api/ask/stream', {
+    const prepResp = await fetch('/api/file-api/ask/prepare', {
       method:'POST',
-      headers:{'Content-Type':'application/json','Accept':'application/x-ndjson'},
+      headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
         question: q, mode: modeEl.value, scope: (scopeEl && scopeEl.value) || 'local', limit: 12,
         reuse_paths: searchAgain ? [] : askPaths,
@@ -1073,6 +1203,39 @@ async function runAsk(){
         history: askHistory, search_again: searchAgain,
         assistant_name: getWakeName()
       })
+    });
+    if(prepResp.status===401){ showLogin(); return; }
+    const prep = prepResp.ok ? await prepResp.json() : {action:'search', acknowledgment:'', retrieval_plan:null};
+    if((prep.action || '') === 'clarify'){
+      const clarify = (prep.clarify_question || 'What specifically should I look up?').trim();
+      stepEl.textContent = clarify;
+      appendConversation('assistant', clarify);
+      askHistory.push({role:'user', content:q}, {role:'assistant', content:clarify});
+      askPaths = [];
+      askContext = '';
+      if(speakEl.checked || fromVoice){
+        spokeAnswer = true;
+        await speakText(clarify, undefined, {stopThink:true});
+      }
+      return;
+    }
+    const ack = (prep.acknowledgment || '').trim() || `I'll look through your files for ${q.replace(/[.?!]+$/,'')}.`;
+    stepEl.textContent = ack;
+    lastAskProgressPhrase = ack;
+    if(speakEl.checked || fromVoice) await speakText(ack);
+    startAskThinkSound();
+    const streamBody = {
+      question: q, mode: modeEl.value, scope: (scopeEl && scopeEl.value) || 'local', limit: 12,
+      reuse_paths: searchAgain ? [] : askPaths,
+      reuse_context: searchAgain ? '' : askContext,
+      history: askHistory, search_again: searchAgain,
+      assistant_name: getWakeName()
+    };
+    if(prep.retrieval_plan) streamBody.retrieval_plan = prep.retrieval_plan;
+    const resp = await fetch('/api/file-api/ask/stream', {
+      method:'POST',
+      headers:{'Content-Type':'application/json','Accept':'application/x-ndjson'},
+      body: JSON.stringify(streamBody)
     });
     if(resp.status===401){ showLogin(); return; }
     const reader = resp.body.getReader(), dec = new TextDecoder();
@@ -1087,16 +1250,25 @@ async function runAsk(){
         try{
           const ev = JSON.parse(t);
           if(ev.type==='status'){
-            stepEl.textContent = ev.label || ev.step || '';
+            const label = ev.label || ev.step || '';
+            stepEl.textContent = (ev.step === 'plan' && ack) ? ack : label;
           }
-          else if(ev.type==='result') finalData = ev.data || {};
-          else if(ev.type==='error') errMsg = ev.detail || 'Ask failed';
+          else if(ev.type==='result'){
+            finalData = ev.data || {};
+            stopAskThinkSound();
+          }
+          else if(ev.type==='error'){
+            errMsg = ev.detail || 'Ask failed';
+            stopAskThinkSound();
+          }
         }catch{}
       }
     }
     if(errMsg) throw new Error(errMsg);
     const answer = (finalData && finalData.answer) || '(no answer)';
-    const sources = (finalData && finalData.sources) || [];
+    const used = selectedAskSources(finalData || {});
+    const mentioned = filenamesInText(answer, used);
+    const sources = mentioned.length ? mentioned : used;
     appendConversation('assistant', answer, sources);
     askHistory.push({role:'user', content:q}, {role:'assistant', content:answer});
     if(finalData){

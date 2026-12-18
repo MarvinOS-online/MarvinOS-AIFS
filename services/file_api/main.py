@@ -4749,6 +4749,8 @@ class AskRequest(BaseModel):
     # Desktop wake word / spoken name (e.g. hostname). Not a retrieval subject.
     assistant_name: str | None = None
     scope: Literal["local", "fleet"] = "local"
+    # Optional plan from POST /ask/prepare so Chat can acknowledge before RAG.
+    retrieval_plan: dict[str, Any] | None = None
 
 
 def _assistant_name_tokens(name: str | None) -> set[str]:
@@ -4781,6 +4783,14 @@ def _strip_assistant_name(text: str, name: str | None) -> str:
     if cleaned:
         return cleaned
     return words
+
+
+class AskPrepareResponse(BaseModel):
+    action: Literal["search", "clarify", "local"]
+    question: str
+    acknowledgment: str = ""
+    clarify_question: str = ""
+    retrieval_plan: dict[str, Any] | None = None
 
 
 class AskResponse(BaseModel):
@@ -5111,7 +5121,7 @@ def _format_health_answer(load: dict[str, Any], api_health: dict[str, Any], idx:
         bits.append("host metrics temporarily unavailable")
 
     ollama_ok = bool(api_health.get("ollama"))
-    waiting = int(idx.get("files_waiting") or idx.get("pending_jobs") or 0)
+    waiting = int(idx.get("files_waiting") or 0)
     total = int(idx.get("total_files") or 0)
     service = "Ollama is up" if ollama_ok else "Ollama looks down"
     qd = idx.get("qdrant") if isinstance(idx.get("qdrant"), dict) else {}
@@ -5395,7 +5405,7 @@ def _build_ask_context(question: str, search_result: SearchResponse) -> str:
 
 def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
     """Yield NDJSON-ready Ask progress events, ending with result or error."""
-    from marvinos_common.ask_retrieval_plan import plan_ask_retrieval
+    from marvinos_common.ask_retrieval_plan import plan_ask_retrieval, plan_from_mapping
     from marvinos_common.db import _fts_tokens
     from marvinos_common.prompts import PromptLoader
 
@@ -5503,20 +5513,24 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         "step": "plan",
         "label": "Planning retrieval…",
     }
-    try:
-        plan_prompt, _plan_ver = prompts.render(
-            "retrieval_plan.txt",
-            user_query=question_for_retrieval,
+    prepared = plan_from_mapping(req.retrieval_plan)
+    if prepared is not None:
+        retrieval_plan = prepared
+    else:
+        try:
+            plan_prompt, _plan_ver = prompts.render(
+                "retrieval_plan.txt",
+                user_query=question_for_retrieval,
+            )
+        except FileNotFoundError:
+            plan_prompt = ""
+        retrieval_plan = plan_ask_retrieval(
+            question_for_retrieval,
+            history_subjects=hist_subj,
+            llm_generate=ollama.generate if plan_prompt else None,
+            model=settings.ranking_model if plan_prompt else None,
+            prompt_text=plan_prompt or None,
         )
-    except FileNotFoundError:
-        plan_prompt = ""
-    retrieval_plan = plan_ask_retrieval(
-        question_for_retrieval,
-        history_subjects=hist_subj,
-        llm_generate=ollama.generate if plan_prompt else None,
-        model=settings.ranking_model if plan_prompt else None,
-        prompt_text=plan_prompt or None,
-    )
     if retrieval_plan.search_keywords.strip():
         retrieval_query = retrieval_plan.search_keywords.strip()
     prefer_doc_classes = list(retrieval_plan.prefer_doc_classes or [])
@@ -5889,6 +5903,88 @@ def _run_ask(
     if result is None:
         raise HTTPException(status_code=502, detail="ask produced no result")
     return result
+
+
+def _prepare_ask(req: AskRequest) -> AskPrepareResponse:
+    """Understand the request and either acknowledge it or ask a clarifying question.
+
+    This runs before RAG so Chat can speak an intelligent ack, or a question back,
+    without starting retrieval.
+    """
+    from marvinos_common.ask_retrieval_plan import (
+        collapse_spelled_letters,
+        plan_ask_retrieval,
+        spoken_acknowledgment,
+    )
+    from marvinos_common.prompts import PromptLoader
+
+    assistant_name = (req.assistant_name or "").strip() or None
+    question_for_retrieval = _strip_assistant_name(req.question, assistant_name) or req.question
+    try:
+        question_for_retrieval = collapse_spelled_letters(question_for_retrieval)
+    except Exception:
+        pass
+
+    if _is_health_intent(question_for_retrieval) or _is_health_intent(req.question):
+        return AskPrepareResponse(
+            action="local",
+            question=question_for_retrieval,
+            acknowledgment="I'll check how the system is doing.",
+        )
+    if _is_open_intent(question_for_retrieval) or _is_open_intent(req.question):
+        return AskPrepareResponse(
+            action="local",
+            question=question_for_retrieval,
+            acknowledgment="I'll find that file.",
+        )
+    if _is_casual_chat_intent(question_for_retrieval) or _is_casual_chat_intent(req.question):
+        return AskPrepareResponse(
+            action="local",
+            question=question_for_retrieval,
+            acknowledgment="I'll answer that.",
+        )
+
+    prompts = PromptLoader(settings.prompts_dir)
+    try:
+        plan_prompt, _plan_ver = prompts.render(
+            "retrieval_plan.txt",
+            user_query=question_for_retrieval,
+        )
+    except FileNotFoundError:
+        plan_prompt = ""
+    hist_subj = [
+        t
+        for t in _subjects_from_history(req.history)
+        if t not in _assistant_name_tokens(assistant_name)
+    ]
+    plan = plan_ask_retrieval(
+        question_for_retrieval,
+        history_subjects=hist_subj,
+        llm_generate=ollama.generate if plan_prompt else None,
+        model=settings.ranking_model if plan_prompt else None,
+        prompt_text=plan_prompt or None,
+    )
+    if plan.needs_clarification and plan.clarify_question.strip():
+        return AskPrepareResponse(
+            action="clarify",
+            question=question_for_retrieval,
+            acknowledgment="",
+            clarify_question=plan.clarify_question.strip(),
+            retrieval_plan=plan.as_status(),
+        )
+    return AskPrepareResponse(
+        action="search",
+        question=question_for_retrieval,
+        acknowledgment=spoken_acknowledgment(question_for_retrieval, plan),
+        retrieval_plan=plan.as_status(),
+    )
+
+
+@app.post("/ask/prepare", response_model=AskPrepareResponse)
+def ask_prepare(req: AskRequest) -> AskPrepareResponse:
+    """Acknowledge or clarify a Chat request before RAG retrieval starts."""
+    with _interactive_gpu_hold():
+        return _prepare_ask(req)
 
 
 @app.post("/ask", response_model=AskResponse)

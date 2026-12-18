@@ -156,11 +156,44 @@ class RetrievalPlan:
     relevant_information: list[str] = field(default_factory=list)
     needs_clarification: bool = False
     clarify_question: str = ""
+    acknowledgment: str = ""
     rationale: str = ""
     source: str = "llm"  # llm | fallback
 
     def as_status(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def plan_from_mapping(data: dict[str, Any] | None) -> RetrievalPlan | None:
+    """Rebuild a prepared plan so Ask can reuse it instead of planning twice."""
+    if not isinstance(data, dict) or not data:
+        return None
+    subject = data.get("subject_tokens") or []
+    if not isinstance(subject, list):
+        subject = [str(subject)]
+    info = data.get("relevant_information") or []
+    if not isinstance(info, list):
+        info = [str(info)]
+    prefer = data.get("prefer_doc_classes") or []
+    if not isinstance(prefer, list):
+        prefer = []
+    boost = data.get("boost_terms") or []
+    if not isinstance(boost, list):
+        boost = []
+    return RetrievalPlan(
+        intent=str(data.get("intent") or "general").strip() or "general",
+        subject_tokens=[str(t).strip() for t in subject if str(t).strip()],
+        search_keywords=str(data.get("search_keywords") or "").strip(),
+        semantic_query=str(data.get("semantic_query") or "").strip(),
+        prefer_doc_classes=[str(c).strip() for c in prefer if str(c).strip()],
+        boost_terms=[str(t).strip() for t in boost if str(t).strip()],
+        relevant_information=[str(x).strip() for x in info if str(x).strip()],
+        needs_clarification=bool(data.get("needs_clarification")),
+        clarify_question=str(data.get("clarify_question") or "").strip()[:400],
+        acknowledgment=str(data.get("acknowledgment") or "").strip()[:240],
+        rationale=str(data.get("rationale") or "").strip()[:320],
+        source=str(data.get("source") or "llm").strip() or "llm",
+    )
 
 
 def collapse_spelled_letters(text: str) -> str:
@@ -248,9 +281,23 @@ def plan_ask_retrieval_fallback(
         relevant_information=[],
         needs_clarification=False,
         clarify_question="",
+        acknowledgment="",
         rationale="Fallback: model plan unavailable; search subject tokens only.",
         source="fallback",
     )
+
+
+def spoken_acknowledgment(question: str, plan: RetrievalPlan | None = None) -> str:
+    """Short spoken/text ack that restates the request without answering it."""
+    if plan is not None and plan.needs_clarification:
+        return (plan.clarify_question or "").strip()
+    ack = ((plan.acknowledgment if plan is not None else "") or "").strip()
+    if ack:
+        return ack[:240]
+    cleaned = re.sub(r"\s+", " ", (question or "").strip()).rstrip(".?!")
+    if not cleaned:
+        return "What should I look up?"
+    return f"I'll look through your files for {cleaned}."
 
 
 plan_ask_retrieval_heuristic = plan_ask_retrieval_fallback
@@ -410,6 +457,7 @@ def _parse_llm_plan(raw: str, fallback: RetrievalPlan) -> RetrievalPlan | None:
             relevant_information=info,
             needs_clarification=True,
             clarify_question=clarify[:400],
+            acknowledgment="",
             rationale=str(
                 data.get("rationale") or "Need a clearer target before searching."
             ).strip()[:320],
@@ -446,6 +494,7 @@ def _parse_llm_plan(raw: str, fallback: RetrievalPlan) -> RetrievalPlan | None:
         relevant_information=info,
         needs_clarification=False,
         clarify_question="",
+        acknowledgment=str(data.get("acknowledgment") or data.get("ack") or "").strip()[:240],
         rationale=rationale[:320],
         source="llm",
     )
@@ -468,7 +517,7 @@ def plan_ask_retrieval(
         raw = llm_generate(
             model,
             rendered,
-            options={"temperature": 0.0, "num_predict": 260},
+            options={"temperature": 0.0, "num_predict": 340},
             isolate=True,
             role="text",
             priority="high",
