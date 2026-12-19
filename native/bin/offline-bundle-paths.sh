@@ -24,9 +24,13 @@
 #   /var/cache/marvinos/nvidia/debs/
 #
 # Minimum useful nvidia/debs set for offline open-driver install:
-#   - nvidia-open_*.deb (or nvidia-open-*.deb meta) plus its dependency .debs
-#     (libnvidia-*, nvidia-kernel-*, nvidia-driver / firmware as pulled by apt)
-#   - cuda-keyring_*.deb optional when installing via `apt-get install -y ./*.deb`
+#   - nvidia-open_*.deb
+#   - nvidia-kernel-open-dkms_*.deb
+#   - firmware-nvidia-gsp_*.deb or nvidia-firmware_*.deb
+#   - nvidia-installer-cleanup_*.deb or nvidia-kernel-support_*.deb
+#   - libcuda1_*.deb or libnvidia-compute-*.deb
+#   - libxnvctrl0_*.deb
+#   - cuda-keyring_*.deb optional when installing via local debs
 
 marvinos_offline_roots() {
   local data_root="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
@@ -100,21 +104,26 @@ marvinos_offline_nvidia_debs_dir() {
   return 1
 }
 
-# True if dir looks usable for offline nvidia-open (has nvidia-open*.deb or
-# enough nvidia*.deb packages to attempt a local apt install).
+# True if dir has the offline nvidia-open closure needed for a no-network install.
 marvinos_offline_nvidia_debs_usable() {
   local d="${1:-}"
   [ -n "${d}" ] && [ -d "${d}" ] || return 1
-  compgen -G "${d}/*.deb" >/dev/null 2>&1 || return 1
-  if compgen -G "${d}/nvidia-open*.deb" >/dev/null 2>&1; then
-    return 0
+  compgen -G "${d}/nvidia-open_*.deb" >/dev/null 2>&1 || return 1
+  compgen -G "${d}/nvidia-kernel-open-dkms_*.deb" >/dev/null 2>&1 || return 1
+  if ! compgen -G "${d}/firmware-nvidia-gsp_*.deb" >/dev/null 2>&1 \
+    && ! compgen -G "${d}/nvidia-firmware_*.deb" >/dev/null 2>&1; then
+    return 1
   fi
-  # Broader plant: any nvidia-*.deb set (ISO may stage the full dependency closure).
-  if compgen -G "${d}/nvidia-*.deb" >/dev/null 2>&1 \
-    || compgen -G "${d}/libnvidia-*.deb" >/dev/null 2>&1; then
-    return 0
+  if ! compgen -G "${d}/nvidia-installer-cleanup_*.deb" >/dev/null 2>&1 \
+    && ! compgen -G "${d}/nvidia-kernel-support_*.deb" >/dev/null 2>&1; then
+    return 1
   fi
-  return 1
+  if ! compgen -G "${d}/libcuda1_*.deb" >/dev/null 2>&1 \
+    && ! compgen -G "${d}/libnvidia-compute-*.deb" >/dev/null 2>&1; then
+    return 1
+  fi
+  compgen -G "${d}/libxnvctrl0_*.deb" >/dev/null 2>&1 || return 1
+  return 0
 }
 
 # apt-get update that must not abort offline/first-boot setup when optional

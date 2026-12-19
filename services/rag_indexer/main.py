@@ -509,6 +509,7 @@ class RagIndexer:
         self._vector_lock = threading.Lock()
         self._delete_lock = threading.Lock()
         self._qdrant_down_log_at = 0.0
+        self._thin_ollama_wait_log_at = 0.0
         self._activity = WorkerActivityStore(
             self.settings.config_dir / "worker_activity.json"
         )
@@ -527,6 +528,20 @@ class RagIndexer:
 
     def stop(self, *_args) -> None:
         self._stop = True
+
+    def _thin_local_ollama_unpaired(self, base_url: str) -> bool:
+        """Thin hosts have no local Ollama until a provider is paired."""
+        if not self.settings.is_thin_mode():
+            return False
+        url = (base_url or "").lower()
+        if "127.0.0.1" not in url and "localhost" not in url:
+            return False
+        try:
+            with httpx.Client(timeout=1.5) as client:
+                resp = client.get(f"{base_url.rstrip('/')}/api/tags")
+                return resp.status_code >= 500
+        except Exception:
+            return True
 
     def _bind_ollama_workers(self) -> None:
         from marvinos_common.fleet import rag_concurrency_for_endpoint
@@ -1279,6 +1294,17 @@ class RagIndexer:
                     continue
                 if self.repo.indexing_held():
                     time.sleep(1.0)
+                    continue
+                if self._thin_local_ollama_unpaired(ollama.base_url):
+                    now = time.monotonic()
+                    if worker_id == 0 and now - self._thin_ollama_wait_log_at >= 30.0:
+                        self._thin_ollama_wait_log_at = now
+                        self.log.info(
+                            "thin client waiting for paired provider Ollama "
+                            "(local %s is not running)",
+                            ollama.base_url,
+                        )
+                    time.sleep(5.0)
                     continue
 
                 qdrant_ok = self.qdrant.healthy()

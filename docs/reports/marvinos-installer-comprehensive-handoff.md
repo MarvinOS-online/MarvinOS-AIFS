@@ -62,7 +62,7 @@ Mirror: `MarvinOS/docs/reports/marvinos-installer-comprehensive-handoff.md`
 
 # Part B — Product overview (what MarvinOS is)
 
-Self-hosted, GPU-capable AI for home/lab: local LLMs (Ollama), file indexing + RAG (SQLite FTS + Qdrant), vision, Whisper ASR, Piper/espeak TTS, GNOME **Chat** + **Files** clients, and a **Web Console** on `:8443` (PAM).
+Self-hosted, GPU-capable AI for home/lab: local LLMs (Ollama), file indexing + RAG (SQLite FTS + Qdrant), vision, Whisper ASR, Piper/espeak TTS, GNOME **Chat** + **Files** clients, a **Web Console** on `:8444` (PAM), and a peer gateway on `:8443`.
 
 - **Not** hardened for public internet exposure.  
 - **Primary runtime:** native **systemd** (`marvinos.target`), **not** Docker on the main host.  
@@ -99,7 +99,8 @@ Also: Whisper `small`; Piper `en_US-libritts-high` (CC BY 4.0) via `MARVINOS_PIP
 | TTS | `http://127.0.0.1:8000` |
 | Ollama | `http://127.0.0.1:11434` (HTTPS gateway often `:11443` on providers) |
 | Desktop agent | `http://127.0.0.1:8765` |
-| Web Console / peer gateway | typically `https://<host>:8443/` |
+| Web Console | `https://<host>:8444/` |
+| Peer gateway | `https://<host>:8443/` |
 
 ---
 
@@ -116,8 +117,8 @@ fitlab-core-main/
     common/marvinos_common/   # shared library
     file_api/             # main API (UDS) — search, ops, peers, indexing control
     indexer/, rag_indexer/, vision_indexer/, ranker/, context_builder/
-    peer_gateway/         # :8443 TLS peer + web front
-    web_ui/               # Web Console static + server (parity with desktop)
+    peer_gateway/         # :8443 TLS peer gateway
+    web_ui/               # Web Console on :8444 (parity with desktop)
     fleet_sync/           # fleet sync worker
     file_ui/              # legacy/aux UI bits if present
   native/

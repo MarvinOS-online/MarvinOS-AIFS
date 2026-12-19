@@ -51,6 +51,7 @@ from marvinos_common.peercred import (
 )
 from marvinos_common.peer_trust import PeerTrustError, pin_provider_ca, trust_env_lines
 from marvinos_common.ollama_client import OllamaClient
+from marvinos_common.fs_health_scan import current_scan_state, start_scan
 from marvinos_common.util import setup_logging
 
 settings = get_settings()
@@ -6038,6 +6039,18 @@ def rebuild(req: RebuildRequest) -> dict[str, Any]:
             )
         repo.set_state("last_rebuild_rag", utc_now())
     return {"status": "queued", "mode": req.mode}
+
+
+@app.get("/ops/fs-health-scan")
+def fs_health_scan_status() -> dict[str, Any]:
+    """Return the current or last filesystem-health / RAG catch-up scan."""
+    return current_scan_state()
+
+
+@app.post("/ops/fs-health-scan")
+def fs_health_scan_start() -> dict[str, Any]:
+    """Check ext4+ filesystems and requeue /home files missing from RAG."""
+    return start_scan(settings, repo)
 
 
 @app.get("/ops/vision-queue-dirs")

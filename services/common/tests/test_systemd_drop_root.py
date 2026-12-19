@@ -40,3 +40,5 @@ def test_file_api_stays_root_for_dac():
     assert "RuntimeDirectory=marvinos" in text
     assert "MARVINOS_FILE_API_SOCK=/run/marvinos/file-api.sock" in text
     assert "run-file-api.sh" in text
+    assert "CAP_SYS_ADMIN" in text
+    assert "CAP_SYS_MODULE" in text

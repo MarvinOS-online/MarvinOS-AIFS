@@ -32,6 +32,7 @@ from markdown import to_pango
 from net import Client
 from exclude_prefs import append_exclude_path_prefs, save_exclude_path_prefs
 from drive_health_dialog import show_drive_health_dialog
+from fs_health_dialog import show_fs_health_dialog
 from failed_queue_dialog import show_failed_queue_dialog
 from ollama_prefs import (
     append_ollama_server_prefs,
@@ -539,6 +540,12 @@ class FilesWindow(Adw.ApplicationWindow):
         )
         self.drives_btn.connect("clicked", lambda *_: self.show_drive_health())
         header.pack_end(self.drives_btn)
+        self.fs_health_btn = Gtk.Button(label="Check file system health")
+        self.fs_health_btn.set_tooltip_text(
+            "Check ext4 and newer filesystems, then requeue /home files missing from RAG"
+        )
+        self.fs_health_btn.connect("clicked", lambda *_: self.show_fs_health())
+        header.pack_end(self.fs_health_btn)
         self._drive_health_assessment = "passed"
         self._apply_drive_health_button("passed")
         self.failed_queue_btn = Gtk.Button(label="Failed queue")
@@ -552,6 +559,7 @@ class FilesWindow(Adw.ApplicationWindow):
         menu.append("Failed queue…", "win.failed_queue")
         menu.append("Ops insights…", "win.ops_insights")
         menu.append("Drive health…", "win.drive_health")
+        menu.append("Check file system health…", "win.fs_health")
         menu.append("Rebuild filesystem index", "win.rebuild::fsi")
         menu.append("Rebuild RAG embeddings", "win.rebuild::rag")
         menu.append("Rebuild both", "win.rebuild::both")
@@ -684,6 +692,7 @@ class FilesWindow(Adw.ApplicationWindow):
             "ops_insights",
             "failed_queue",
             "drive_health",
+            "fs_health",
         ):
             action = Gio.SimpleAction.new(
                 name, GLib.VariantType.new("s") if name == "rebuild" else None
@@ -700,6 +709,8 @@ class FilesWindow(Adw.ApplicationWindow):
                 action.connect("activate", lambda *_: self.show_failed_queue())
             elif name == "drive_health":
                 action.connect("activate", lambda *_: self.show_drive_health())
+            elif name == "fs_health":
+                action.connect("activate", lambda *_: self.show_fs_health())
             elif name == "voice":
                 action.connect("activate", lambda *_: self.show_voice_prefs())
             else:
@@ -2249,6 +2260,30 @@ class FilesWindow(Adw.ApplicationWindow):
 
         run_bg(work, done)
         return True
+
+    def show_fs_health(self) -> None:
+        def poll(done) -> None:
+            def work():
+                return self.client.request(
+                    "GET", "/file-api/ops/fs-health-scan", timeout=30
+                )
+
+            run_bg(work, lambda data, err: done(data, err) or False)
+
+        def start() -> None:
+            def work():
+                return self.client.request(
+                    "POST", "/file-api/ops/fs-health-scan", timeout=30
+                )
+
+            def started(data, err) -> bool:
+                if err:
+                    self.notify(f"Could not start file system health scan: {err}")
+                return False
+
+            run_bg(work, started)
+
+        show_fs_health_dialog(self, on_start=start, poll=poll)
 
     def show_drive_health(self) -> None:
         def silence_warning(drive: dict, problem: dict) -> None:

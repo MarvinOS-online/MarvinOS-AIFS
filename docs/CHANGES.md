@@ -1,5 +1,19 @@
 # MarvinOS stack notes
 
+## Filesystem health and first-boot home scan
+
+- Files has **Check file system health**. The scan checks ext4, btrfs, xfs,
+  f2fs, and bcachefs, then requeues `/home` files missing from RAG, including
+  files that previously failed and were ignored. The dialog shows the finished
+  report.
+- On the first indexer start, MarvinOS scans `/home` once so planted help files
+  enter RAG. Later boots use inotify, including files that appear in a new
+  directory before its watch is registered.
+- A GPU host no longer finishes setup as a thin client when the NVIDIA driver
+  is missing, unless `MARVINOS_MODE=thin` or `MARVINOS_FORCE_DEVICE=cpu` is set.
+- Driver replacement restarts MarvinOS services except
+  `marvinos-setup-firstboot`, so first-boot setup can finish the reboot path.
+
 Local Docker Compose bring-up has been removed. The host runs a **native
 systemd** stack via `marvinos-setup` / `native/bin/setup-native.sh`.
 

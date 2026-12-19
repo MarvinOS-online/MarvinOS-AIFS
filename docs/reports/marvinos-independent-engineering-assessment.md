@@ -108,7 +108,7 @@ flowchart TB
 
   subgraph edge [LAN edge]
     GW[peer-gateway :8443]
-    Web[web console :8443 path]
+    Web[web console :8444]
   end
 
   Files --> FileAPI

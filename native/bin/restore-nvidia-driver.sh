@@ -53,8 +53,27 @@ HAVE_APT=0
 command -v apt-get >/dev/null 2>&1 && HAVE_APT=1
 
 stop_gpu_services() {
-  local units
-  units="$(systemctl list-units --all --plain --no-legend 'marvinos-*' 'ollama*' 'nvidia-persistenced*' 'nvidia-powerd*' 2>/dev/null | awk '{print $1}' | grep -E '\.service$' || true)"
+  local units unit
+  local -a marvinos_units=()
+  # Discover MarvinOS services at runtime so new units are included automatically.
+  # Never restart marvinos-setup-firstboot: that unit may be running setup.
+  while IFS= read -r unit; do
+    [ -n "${unit}" ] || continue
+    case "${unit}" in
+      marvinos-setup-firstboot.service) continue ;;
+    esac
+    marvinos_units+=("${unit}")
+  done < <(
+    systemctl list-units --all --type=service --plain --no-legend --no-pager 2>/dev/null \
+      | awk '{print $1}' \
+      | grep -E '^marvinos-.*\.service$' \
+      || true
+  )
+  if [ "${#marvinos_units[@]}" -gt 0 ]; then
+    say "restarting MarvinOS services except marvinos-setup-firstboot"
+    systemctl restart "${marvinos_units[@]}" 2>/dev/null || true
+  fi
+  units="$(systemctl list-units --all --plain --no-legend 'ollama*' 'nvidia-persistenced*' 'nvidia-powerd*' 2>/dev/null | awk '{print $1}' | grep -E '\.service$' || true)"
   if [ -n "${units}" ]; then
     say "stopping GPU consumers"
     # shellcheck disable=SC2086

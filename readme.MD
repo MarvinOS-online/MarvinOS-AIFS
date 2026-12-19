@@ -33,6 +33,7 @@ mode automatically when CUDA/VRAM are insufficient; override with
 - Local LLM inference (Ollama; no cloud required)
 - GPU acceleration when NVIDIA is available
 - GNOME Chat + Files desktop clients + Web Console
+- Files **Check file system health**: ext4 and newer filesystem checks, plus a `/home` RAG catch-up
 - Whisper ASR and Piper / espeak-ng TTS
 - RAG over indexed files (Qdrant + FTS)
 - Optional remote Ollama workers (`Docker Extras/LLMWorker`) for extra GPUs
@@ -75,7 +76,7 @@ Later: `sudo apt update && sudo apt upgrade` (or unattended-upgrades with origin
 # Pick the .deb asset from:
 #   https://github.com/MarvinOS-online/MarvinOS-AIFS/releases
 curl -fsSL -o marvinos-desktop.deb \
-  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.18.1510/marvinos-desktop_2026.12.18.1510_amd64.deb'
+  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.19.1142/marvinos-desktop_2026.12.19.1142_amd64.deb'
 sudo apt install ./marvinos-desktop.deb
 sudo marvinos-setup
 ```
@@ -148,7 +149,7 @@ sudo MARVINOS_MODE=thin marvinos-setup
 After setup:
 
 - Desktop: **MarvinOS Chat** / **MarvinOS Files** (or `marvinos-chat` / `marvinos-files`)
-- Web Console: typically `https://<this-host>:8443/` (PAM login)
+- Web Console: `https://<this-host>:8444/` (PAM login). Port `8443` is the peer gateway.
 - Stack units: `systemctl status marvinos.target`
 
 ### What setup does

@@ -2799,6 +2799,53 @@ class FSIRepository:
                 )
         return out
 
+    def index_rows_for_catchup(self) -> dict[str, dict[str, Any]]:
+        """Active root-file rows used by the home RAG catch-up scan."""
+        out: dict[str, dict[str, Any]] = {}
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT path, deleted, processing_status, processing_error,
+                       processing_failures, processing_permanent, rag_status,
+                       content_type
+                FROM files
+                WHERE parent_id IS NULL
+                """
+            ).fetchall()
+            for r in rows:
+                out[str(r["path"])] = {
+                    "deleted": int(r["deleted"] or 0),
+                    "processing_status": str(r["processing_status"] or ""),
+                    "processing_error": r["processing_error"],
+                    "processing_failures": int(r["processing_failures"] or 0),
+                    "processing_permanent": int(r["processing_permanent"] or 0),
+                    "rag_status": str(r["rag_status"] or ""),
+                    "content_type": str(r["content_type"] or ""),
+                }
+        return out
+
+    def reset_file_for_reingest(self, path: str) -> None:
+        """Clear ignore/failure blocks so a catch-up scan can retry the file."""
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE files
+                SET deleted = 0,
+                    processing_status = 'discovered',
+                    processing_error = NULL,
+                    processing_failures = 0,
+                    processing_permanent = 0,
+                    rag_status = CASE
+                        WHEN rag_status IN ('indexed', 'skipped') THEN rag_status
+                        ELSE 'pending'
+                    END,
+                    updated_at = ?
+                WHERE path = ? AND parent_id IS NULL
+                """,
+                (now, path),
+            )
+
     def blocked_error_signatures(self) -> dict[str, tuple[int | None, str | None]]:
         """Files in error that scans must not requeue unless size/mtime changed.
 

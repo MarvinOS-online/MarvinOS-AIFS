@@ -1,9 +1,9 @@
 # Local File API integration
 
 How a **local application on the same MarvinOS host** can do what the MarvinOS
-Files app does: search, Ask, file detail, drive health, pause indexing, ops
-insights, failed queue, rebuilds, duplicates, directory setup, and Connection /
-GPU / peers.
+Files app does: search, Ask, file detail, drive health, filesystem health,
+pause indexing, ops insights, failed queue, rebuilds, duplicates, directory
+setup, and Connection / GPU / peers.
 
 Files (`desktop/gnome/files_app.py`) and the Web Console are clients of the
 File API (`services/file_api/main.py`). Apps should call that API. Do not scrape
@@ -258,6 +258,8 @@ duplicate groups from the database without the per-path filter used by search.
 | Failed queue ack | `POST /ops/failed-queue/acknowledge` | Admin |
 | Failed queue unack | `POST /ops/failed-queue/unacknowledge` | Admin |
 | Drive health | `GET /system/drive-health` | Admin |
+| Filesystem health scan status | `GET /ops/fs-health-scan` | Admin |
+| Start filesystem health scan | `POST /ops/fs-health-scan` | Admin |
 | Silence one warning | `POST /system/drive-health/silence` | Admin |
 | Silence all warnings | `POST /system/drive-health/silence-all` | Admin |
 | Ops insights | `GET /system/ops-insights` | Admin |
@@ -530,6 +532,30 @@ curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
 Ack-all writes a watermark so counts stay correct even when the list is
 larger than one page. Restore with `POST /ops/failed-queue/unacknowledge`
 using the same `{all, items}` body. Reprocess clears acks for matched items.
+
+### Filesystem health and `/home` RAG catch-up
+
+`GET /ops/fs-health-scan` returns the current or last scan. `POST` starts a
+background scan if one is not already running. The scan checks mounted
+filesystems of type ext4, btrfs, xfs, f2fs, or bcachefs, then walks `/home`
+for indexable files that are missing from RAG or previously failed and were
+ignored. Those files are requeued even after the normal failure limit.
+
+Response fields: `status` (`idle` \| `running` \| `done`), `phase`,
+`progress`, `summary`, `output`, `filesystems[]`, and `catchup`. The last
+finished report is also stored at
+`/var/lib/marvinos/indexer/fs-health-scan.json`.
+
+```bash
+curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
+  -X POST 'http://localhost/ops/fs-health-scan'
+curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
+  'http://localhost/ops/fs-health-scan'
+```
+
+On first indexer start, MarvinOS also scans `/home` once so newly planted
+help files enter RAG. Later boots rely on inotify. The marker is
+`/var/lib/marvinos/home-initial-scan.done`.
 
 ### Drive health
 

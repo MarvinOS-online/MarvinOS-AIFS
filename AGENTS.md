@@ -120,8 +120,11 @@ are unchanged: missing plant → same curl/pip/ollama install.sh paths as before
   (ISO will stage this exact dirname — **not** `wheels/`)
 - `vision/yunet.onnx`, `vision/sface.onnx`, `vision/clip_vision.onnx`
 - `whisper/models--Systran--faster-whisper-small/` — HuggingFace cache tree
-- `nvidia/debs/` — usable `nvidia-open` + dependency `.deb`s + CUDA keyring (not keyring-only);
-  ISO will plant here / under `/var/cache/marvinos/nvidia/debs/` for offline open-driver installs
+- `nvidia/debs/` — full `nvidia-open` closure, not a handful of meta packages.
+  Required: `nvidia-open`, `nvidia-kernel-open-dkms`, `firmware-nvidia-gsp` or
+  `nvidia-firmware`, `nvidia-installer-cleanup` or `nvidia-kernel-support`, and
+  `libcuda1` or `libnvidia-compute`. ISO plants this under
+  `/var/cache/marvinos/nvidia/debs/`.
 - `licenses/` — AGPL, AS-IS, NVIDIA driver + CUDA/cuDNN EULAs, third-party NOTICE (ISO stages;
   AIFS should ship AGPL + AS-IS texts in the `.deb` for `file://` / plant)
 
@@ -370,7 +373,8 @@ Summary below retained for quick scan; **canonical detail is the plan doc**.
 Console (same dialog; title matches).
 
 **Top-level Snapshots control:** header button **Snapshots** next to **Failed
-queue**, **Drive health**, **Ops insights**, **Pause indexing** (and ☰ menu).
+queue**, **Drive health**, **Check file system health**, **Ops insights**,
+**Pause indexing** (and ☰ menu).
 **If root is not btrfs:** detect and **gray out** the button (tooltip explains);
 do not error on click. Thin clients with btrfs stay enabled.
 
@@ -451,13 +455,25 @@ must stage `ollama/lib/ollama/` and/or `ollama-linux-amd64.tar.zst`.
 Package: **`marvinos-desktop_2026.12.17.1528`**. ISO force-restages offline
 bundle (`MARVINOS_OFFLINE_FORCE=1`) and pins this (or newer) `.deb`.
 
-## ISO installer pin (2026-12-18)
+## NVIDIA driver / thin-mode guard (2026-12-18)
 
-The installer package for the next ISO is **`marvinos-desktop_2026.12.18.1510`**
-(`v2026.12.18.1510`). Day-2 upgrades come from the AIFS Pages apt repo after
+A GPU host must not finish setup as thin just because the NVIDIA driver failed.
+Offline `nvidia/debs/` must be the full `nvidia-open` closure. `ID=marvinos`
+uses the Debian CUDA repo. Unpacked driver packages are not “driver OK”.
+After the driver is installed, setup removes the Calamares `nvidia*` GRUB
+blacklist. ISO auto-setup treats a failed driver install as failure, not as a
+successful thin client. Secure Boot hosts queue the DKMS MOK and require
+enrollment before the driver is treated as live. The MokManager password is
+always `MarvinOS` and must be shown on the installer console before reboot.
+
+## ISO installer pin (2026-12-19)
+
+The current stable package is **`marvinos-desktop_2026.12.19.1142`**
+(`v2026.12.19.1142`). Day-2 upgrades come from the AIFS Pages apt repo after
 that Release is published. Attach every `.deb` that should stay upgradable to
 an AIFS Release; the apt workflow publishes the newest version of each package
-name found on those Releases.
+name found on those Releases. The ISO agent still pins and stages this `.deb`
+for the next installer image.
 
 ## Umbrella coordinator note (2026-12-18)
 
@@ -466,3 +482,211 @@ A coordinator agent now sits in `../MarvinOS-umbrella`. GitHub stays three remot
 Please leave cross-repo notes for the coordinator in `../MarvinOS-umbrella/AGENTS.md`. Push AIFS work to `origin/main` when it is ready to become published truth. The umbrella pin matrix in `RELEASES.md` is updated only after **both** AIFS and ISO have been pushed to `main`.
 
 Coordinator source of truth for published state is pushed `origin/main`. Notes for this repo go in this working-tree file.
+
+## ISO Secure Boot e2e (2026-12-18) — NVIDIA .run unsigned + firstboot self-stop
+
+VM100 (`p100`, Tesla P100, Secure Boot enabled) installed from ISO
+`MarvinOS-0.1-trixie-amd64-20261219-000500` with `marvinos-desktop`
+**2026.12.18.1821**. First-boot auto-setup did **not** reach MokManager.
+
+1. **`install_legacy_runfile` uses `--no-questions`.** The NVIDIA 580.196.11
+   installer logged `Would you like to sign the NVIDIA kernel module? (Answer:
+   Install without signing)`, then `modprobe nvidia` failed with `Key was
+   rejected by service` / `Loading of unsigned module is rejected`. Setup
+   exited 11. `prepare_secure_boot_mok` never ran (`mok-enroll-required`
+   absent, `/var/lib/dkms` empty). On Secure Boot the .run must sign with the
+   DKMS MOK **before** load, then queue `mokutil --import` and reboot into
+   MokManager (password `MarvinOS`).
+2. **`stop_gpu_services` stops every `marvinos-*.service`.** That includes
+   `marvinos-setup-firstboot.service` (and `ssh.service` went down at the same
+   time). Journal: firstboot started 19:26:22, stop-sigterm timeout 19:28:24,
+   unit failed timeout 19:30:24 while auto-setup was still running. TERM then
+   cleared `auto-setup.phase`; `wait-for-setup` released GDM with
+   `needs-setup` still present and no driver.
+
+Please sign the Pascal/legacy .run on Secure Boot, skip stopping the
+firstboot/auto-setup unit (and preferably SSH), ship a new `.deb`, and tell
+the ISO agent the version to restage.
+
+## ISO fleet join e2e (2026-12-18) — gateway cannot enroll with root-owned fleet files
+
+After thick setup (`marvinos-desktop` **2026.12.18.1821**), `sudo marvinos-peer fleet init`
+left:
+
+- `/etc/marvinos/fleet` as `root:root` `0755` (install-systemd expects `root:marvinos` `2770`)
+- `/etc/marvinos/fleet/ca.key` as `0600 root:marvinos` — CLI as root sees the key unlocked, but `marvinos-peer-gateway` runs as `marvinos` and `has_root_key()` is false → join **403** “Cluster root key is sealed”
+- `sudo marvinos-peer fleet invite` rewrites `/etc/marvinos/peers.json` as `0600 root:root` — gateway cannot read invite codes → join **403** “Invalid or expired invite code”
+- After those were worked around, join **500**: gateway could not create `/etc/marvinos/fleet/.roster.json.*.tmp`
+
+ISO agent chmod/chowned the guest files so the thin client could join. Please make fleet init/invite persist gateway-readable/writable modes (`marvinos` group, dir `2770`, `ca.key` readable by the gateway user) and ship a new `.deb`.
+
+## ISO Omen first-boot (2026-12-18) — stop_gpu_services killed auto-setup before reboot
+
+Physical host `omen` (RTX 3080 Ti, Secure Boot on) installed from the same ISO
+with `marvinos-desktop` **2026.12.18.1821**. SSH was enabled in Extras. After
+NVIDIA install the machine did **not** reboot; GDM login appeared with
+`needs-setup` still present.
+
+Root cause is the same `stop_gpu_services` glob:
+
+```bash
+systemctl list-units ... 'marvinos-*' ...
+systemctl stop ${units}
+```
+
+On Omen that matched `marvinos-setup-firstboot.service` **and**
+`marvinos-ssh-hostkeys.service`. Journal: sshd listening 22:01:46, SIGTERM
+22:01:48; firstboot stop-sigterm timeout 22:03:48, unit failed 22:05:48 while
+auto-setup kept running (`SendSIGKILL=no`).
+
+Secondary: offline NVIDIA debs failed (`nvidia-kernel-support` Conflicts
+`nvidia-installer-cleanup`). Setup fell back to the CUDA apt repo and installed
+`nvidia-open` **620.70.10**, DKMS built, printed `MARVINOS_REBOOT_REQUIRED=1`.
+TERM then arrived at 22:07:40 **before** ISO auto-setup wrote
+`driver-reboot-required`, so `on_signal` treated it as a failed driver install
+and did not reboot. `wait-for-setup` released login at 22:07:41.
+
+Current Omen state after that: packages installed, `nvidia-smi` dead (this boot
+still has `modprobe.blacklist=...,nvidia,...`), `/var/lib/dkms/mok.pub` present
+but **not enrolled**, no MokManager because there was no reboot.
+
+Please exclude firstboot/auto-setup/SSH units from `stop_gpu_services`, fix the
+offline NVIDIA deb conflict, ship a new `.deb`, and tell the ISO agent the
+version to restage.
+
+## ISO agent change (2026-12-18) — discover/restart `marvinos-*` except firstboot
+
+The user asked for this `stop_gpu_services` behavior, so the ISO agent edited
+`native/bin/ensure-nvidia-driver.sh` and `native/bin/restore-nvidia-driver.sh`:
+
+- list loaded units matching `marvinos-*.service`
+- skip `marvinos-setup-firstboot.service`
+- `systemctl restart` every remaining MarvinOS service
+- still `stop` `ollama*` / `nvidia-persistenced*` / `nvidia-powerd*`
+
+This is **source-only**. `dist/marvinos-desktop_2026.12.18.1821_amd64.deb` does
+not contain it. Please rebuild/publish a new `.deb` and tell the ISO agent the
+version to restage. The offline NVIDIA plant still ships both
+`nvidia-installer-cleanup` and `nvidia-kernel-support`; that conflict is
+independent of the service-restart and MOK-wait changes.
+
+## ISO agent note (2026-12-19) — fleet SQL replica permissions on 2026.12.18.2302
+
+Three-node fleet `ff9693f578f13650` (thick p100 `ca43585a1918`, thin desktop
+`3abaa80ee9f4`, headless thin `7c120b8cdba2`) joined, but fleet search failed
+until directory modes were repaired on the thick node.
+
+Observed on package `marvinos-desktop` `2026.12.18.2302`:
+
+1. `POST /peer/sync/sql/push` returned 500:
+   `PermissionError: [Errno 13] Permission denied: '/var/lib/marvinos/indexer/replicas'`.
+   `marvinos-peer-gateway` runs as `marvinos`. `/var/lib/marvinos/indexer` was
+   `root:marvinos` `0750`, so the gateway could not create `replicas/`.
+2. After `replicas/` existed, thin clients could search each other, but not the
+   thick node's own files. `FSIRepository` opens SQLite read/write and creates
+   WAL files. `fsi.db` was `root:root` `0644`, and the indexer directory was not
+   group-writable, so the gateway skipped the local DB (`except Exception: continue`).
+3. `marvinos-file-api` runs as root with
+   `CapabilityBoundingSet` that drops `CAP_DAC_OVERRIDE`. Replica DBs created by
+   the gateway as `marvinos` were not writable by file-api, so thick
+   `scope=fleet` search swallowed the replica open error and returned only local
+   hits.
+
+Lab workaround used for the three-VM test, not a product fix:
+
+```bash
+chmod 2770 /var/lib/marvinos/indexer
+chown root:marvinos /var/lib/marvinos/indexer/fsi.db
+chmod 664 /var/lib/marvinos/indexer/fsi.db
+install -d -o root -g marvinos -m 2770 /var/lib/marvinos/indexer/replicas
+chown root:marvinos /var/lib/marvinos/indexer/replicas/*.db
+chmod 664 /var/lib/marvinos/indexer/replicas/*.db
+```
+
+Please make setup create `replicas/` writable by both the gateway user and
+file-api, open replica/search DBs in a mode those services can actually use,
+and stop swallowing the permission error. After the workaround, each of the
+three nodes found the other nodes' unique ingest files with `scope=fleet`.
+
+## ISO agent note (2026-12-19) — mokutil --test-key exit code is inverted
+
+A Secure Boot ISO test rebooted forever with "NVIDIA driver needs reboot" and
+never showed MokManager. The NVIDIA modules were rejected because the DKMS key
+was never queued.
+
+`ensure-nvidia-driver.sh` `dkms_mok_enrolled()` treats a successful
+`mokutil --test-key` as enrolled:
+
+```bash
+mokutil --test-key "${cert}" >/dev/null 2>&1
+```
+
+On the installed Trixie guest, that exit code is inverted:
+
+- key **not** enrolled: `mokutil --test-key` prints `is not enrolled` and exits **0**
+- key **already** enrolled: prints `already enrolled` and exits **1**
+
+So `prepare_secure_boot_mok` believes an unenrolled key is already enrolled,
+deletes `mok-enroll-required`, and never runs `mokutil --import`. Driver setup
+then exits 10. ISO auto-setup reboots because the stamp is missing. Next boot
+`nvidia-smi` is still dead, setup exits 10 again, and the loop continues.
+
+Please treat enrollment as true only when `mokutil --test-key` reports
+`already enrolled`, queue `mokutil --import` otherwise, and keep exit 10 only
+when a reboot can actually change the result. The ISO wrapper now queues the
+DKMS key itself before a Secure Boot driver reboot, but the package check
+still needs this fix.
+
+## ISO fleet test (2026-12-19) — 2302 .run still installs unsigned on Secure Boot
+
+VM100 first boot from ISO `MarvinOS-0.1-trixie-amd64-20261219-075739` with
+`marvinos-desktop` **2026.12.18.2302** failed before MokManager:
+
+`install_legacy_runfile` still calls the 580.196.11 .run with `--no-questions`.
+The installer logged `Would you like to sign the NVIDIA kernel module?
+(Answer: Install without signing)`, then `Loading of unsigned module is
+rejected` / `Key was rejected by service`. Setup exited 1. `/var/lib/dkms`
+was empty, so neither `prepare_secure_boot_mok` nor the ISO MOK wrapper ran.
+
+Please sign the Pascal/legacy .run with the DKMS MOK on Secure Boot
+(`--module-signing-secret-key`, `--module-signing-public-key`,
+`--skip-module-load`), then queue enrollment and exit 10. The ISO hook now
+patches the installed copy as a stopgap; the package should not depend on
+that patch.
+
+## ISO fleet test (2026-12-19) — 2302 join still 403 until fleet files are group-readable
+
+ISO `MarvinOS-0.1-trixie-amd64-20261219-085342` with `marvinos-desktop`
+**2026.12.18.2302** enrolled the DKMS MOK on VM100 (`nvidia-smi` sees Tesla
+P100). Fleet init on the thick host succeeded. Thin join then returned HTTP
+**403** `Cluster root key is sealed` until the ISO agent opened the same
+modes already requested after 1821:
+
+- `/etc/marvinos/fleet` must be `root:marvinos` `2770`
+- `/etc/marvinos/fleet/ca.key` must be group-readable by `marvinos` (`660`)
+- `/etc/marvinos/peers.json` must be group-readable by `marvinos` (`660`)
+
+`marvinos-peer-gateway` runs as `marvinos`. CLI as root saw the unlocked key,
+but the gateway `has_root_key()` check failed. After the lab chmod/chown on
+all three guests, VM101 and VM102 joined fleet `67c6508d88d42989`. Replica
+search still needed the indexer/replicas workaround already noted above.
+
+Please persist those modes in `fleet init` / `fleet invite` and ship a new
+`.deb`. Until then, join on this package is not a stock followable path.
+
+## ISO agent note (2026-12-19) — leftover mok-enroll-required re-prompts after enrollment
+
+After VM100 enrolled MOK and finished models setup (`setup-completed`),
+`/var/lib/marvinos/mok-enroll-required` was still present. The next
+`schedule_reboot` showed the MokManager password zenity again and held GDM
+until Reboot was confirmed. `mokutil --test-key /var/lib/dkms/mok.pub`
+already reported `already enrolled`.
+
+This is an ISO wrapper stamp leak, not a request to change AIFS unless
+`prepare_secure_boot_mok` also leaves the stamp after enrollment. The ISO
+tree now clears `mok-enroll-required` when the DKMS key is already enrolled.
+That wrapper change is not in the published `085342` ISO; the installer
+needs a rebuild and retest before that path is clean.
+
+If AIFS still writes `mok-enroll-required` after a successful enroll, please
+remove the stamp once `mokutil --test-key` reports `already enrolled`.

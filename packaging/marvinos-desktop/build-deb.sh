@@ -43,6 +43,7 @@ install -m 0644 \
   "${APP_SRC}/ops_dialog.py" \
   "${APP_SRC}/failed_queue_dialog.py" \
   "${APP_SRC}/drive_health_dialog.py" \
+  "${APP_SRC}/fs_health_dialog.py" \
   "${APP_SRC}/peer_prefs.py" \
   "${APP_SRC}/ollama_prefs.py" \
   "${APP_SRC}/exclude_prefs.py" \
@@ -131,6 +132,9 @@ if [ -d "${ROOT}/Docker Extras/LLMWorker" ]; then
 fi
 # Local indexer / embedding sidecars must never ship (after all copy_tree calls).
 find "${OPT_DIR}" -name '*.marvinos.json' -delete 2>/dev/null || true
+# Do not ship developer bytecode from this build host.
+find "${OPT_DIR}" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+find "${OPT_DIR}" -type f -name '*.pyc' -delete 2>/dev/null || true
 
 install -m 0644 "${ROOT}/readme.MD" "${OPT_DIR}/"
 
@@ -352,7 +356,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: MarvinOS Lab <marvinos@localhost>
 Installed-Size: ${INSTALLED_SIZE}
-Depends: acl, python3, python3-gi, python3-numpy, python3-venv, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, wireplumber, pulseaudio-utils, mpv, ffmpeg, espeak-ng, imagemagick, rsync, curl, ca-certificates, openssl, zstd, sudo, pciutils, iproute2, psmisc, kmod, libpam0g, procps, smartmontools, antiword, libimage-exiftool-perl
+Depends: acl, python3, python3-gi, python3-numpy, python3-venv, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, wireplumber, pulseaudio-utils, mpv, ffmpeg, espeak-ng, imagemagick, rsync, curl, ca-certificates, openssl, zstd, sudo, pciutils, iproute2, psmisc, kmod, libpam0g, procps, smartmontools, antiword, libimage-exiftool-perl, mokutil
 Recommends: gnome-shell, dkms, build-essential
 Suggests: nvidia-driver, ollama
 Description: MarvinOS Chat/Files clients and native stack

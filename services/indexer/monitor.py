@@ -96,6 +96,27 @@ class FilesystemMonitor:
             self._watched.add(key)
             return True
 
+    def _emit_existing_files(self, root: Path) -> None:
+        """Queue files that landed in a new directory before its watch existed."""
+        stack: list[Path] = [root]
+        while stack and not self._stop.is_set():
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                child = Path(entry.path)
+                                if not self._is_excluded_dir(child):
+                                    stack.append(child)
+                                continue
+                            if entry.is_file(follow_symlinks=False):
+                                self.callback("create", entry.path, None)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
     def _watch_tree(self, root: Path) -> bool:
         """Walk ``root`` skipping excluded/hidden dirs and register non-recursive watches."""
         stack: list[Path] = [root]
@@ -154,6 +175,9 @@ class FilesystemMonitor:
                         if not self._is_excluded_dir(p):
                             try:
                                 self._watch_tree(p)
+                                # mkdir + immediate file copy can beat the new
+                                # directory watch; index files already present.
+                                self._emit_existing_files(p)
                             except OSError:
                                 pass
                     continue

@@ -134,8 +134,8 @@ enumerate_gpus() {
     && nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader >/tmp/.marvinos-gpus.$$ 2>/dev/null \
     && [ -s /tmp/.marvinos-gpus.$$ ]; then
     while IFS= read -r line; do
-      name="$(echo "${line%,*}" | xargs)"
-      cc="$(echo "${line##*,}" | xargs)"
+      name="$(echo "${line%,*}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      cc="$(echo "${line##*,}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
       arch="$(classify_cc "${cc}")"
       [ "${arch}" = "unknown" ] && arch="$(classify_codename "${name}")"
       echo "${name}|${arch}"
@@ -165,7 +165,7 @@ installed_driver_version() {
     return
   fi
   if command -v nvidia-smi >/dev/null 2>&1; then
-    v="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | xargs || true)"
+    v="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
   fi
   if ! [[ "${v}" =~ ^[0-9]+\.[0-9]+ ]] && [ -r /proc/driver/nvidia/version ]; then
     v="$(sed -n 's/.*Kernel Module[[:space:]]*\([0-9][0-9.]*\).*/\1/p' /proc/driver/nvidia/version | head -1)"
@@ -173,11 +173,108 @@ installed_driver_version() {
   if ! [[ "${v}" =~ ^[0-9]+\.[0-9]+ ]]; then
     v="$(modinfo -F version nvidia 2>/dev/null | head -1 || true)"
   fi
+  # Unpacked (iU) packages are not a driver. Only configured kernel packages count.
   if ! [[ "${v}" =~ ^[0-9]+\.[0-9]+ ]]; then
-    v="$(dpkg-query -W -f='${Version}' nvidia-kernel-dkms nvidia-kernel-open-dkms 2>/dev/null | head -c 40 | sed -E 's/^[0-9]+://; s/-.*//' || true)"
+    local pkg status
+    for pkg in nvidia-kernel-open-dkms nvidia-kernel-dkms; do
+      status="$(dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null || true)"
+      if [ "${status}" = "install ok installed" ]; then
+        v="$(dpkg-query -W -f='${Version}' "${pkg}" 2>/dev/null | sed -E 's/^[0-9]+://; s/-.*//' || true)"
+        break
+      fi
+    done
   fi
   [[ "${v}" =~ ^[0-9]+\.[0-9]+ ]] && echo "${v}"
   return 0
+}
+
+nvidia_smi_ok() {
+  command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1
+}
+
+secure_boot_enabled() {
+  command -v mokutil >/dev/null 2>&1 || return 1
+  mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'
+}
+
+dkms_mok_enrolled() {
+  local cert="${1:-/var/lib/dkms/mok.pub}"
+  [ -f "${cert}" ] || return 1
+  command -v mokutil >/dev/null 2>&1 || return 1
+  mokutil --test-key "${cert}" >/dev/null 2>&1
+}
+
+# Queue the DKMS signing key for MokManager. The enroll password is always
+# MarvinOS and must stay visible on the installer console before reboot.
+prepare_secure_boot_mok() {
+  local cert=/var/lib/dkms/mok.pub pass="MarvinOS" stamp=/var/lib/marvinos/mok-enroll-required
+  secure_boot_enabled || return 0
+  if ! command -v mokutil >/dev/null 2>&1; then
+    warn "Secure Boot is enabled but mokutil is missing"
+    return 1
+  fi
+  if [ ! -f "${cert}" ] && command -v dkms >/dev/null 2>&1; then
+    dkms generate_mok >/dev/null 2>&1 || true
+  fi
+  if [ ! -f "${cert}" ]; then
+    warn "Secure Boot is enabled but ${cert} is missing"
+    return 1
+  fi
+  if dkms_mok_enrolled "${cert}"; then
+    rm -f "${stamp}" /var/lib/marvinos/mok-enroll.pass
+    return 0
+  fi
+  mkdir -p /var/lib/marvinos
+  printf '%s\n' "${pass}" >/var/lib/marvinos/mok-enroll.pass
+  chmod 644 /var/lib/marvinos/mok-enroll.pass
+  if printf '%s\n%s\n' "${pass}" "${pass}" | mokutil --import "${cert}" >/dev/null 2>&1; then
+    printf '%s\n' "${pass}" >"${stamp}"
+    chmod 644 "${stamp}"
+    say "Secure Boot: enroll the DKMS key on the next reboot"
+    say "MokManager password: ${pass}"
+    say "On the blue MokManager screen choose Enroll MOK, then Continue, Yes, and enter that password"
+    return 0
+  fi
+  warn "could not queue the DKMS key for Secure Boot enrollment"
+  return 1
+}
+
+# Live ISO / first-boot may ship marvinos-blacklist-nouveau.conf that also
+# blacklists nvidia* (and `install nvidia /bin/true`) so nothing binds the GPU
+# before setup. After we install the real driver those stubs must go or
+# nvidia-smi stays dead forever and setup falls through to thin/CPU mode.
+allow_nvidia_modules() {
+  local f="${NOUVEAU_FILE}"
+  if [ -f "${f}" ] && grep -qsE '^(blacklist|install) nvidia' "${f}"; then
+    cat >"${f}" <<'EOF'
+# Nouveau only — proprietary/open NVIDIA modules must load after install.
+blacklist nouveau
+options nouveau modeset=0
+install nouveau /bin/true
+EOF
+    say "removed pre-setup nvidia* blacklist stubs from ${f}"
+  fi
+  # Drop any other MarvinOS-era nvidia install-stubs if present.
+  for stub in /etc/modprobe.d/*marvinos*.conf; do
+    [ -f "${stub}" ] || continue
+    [ "${stub}" = "${f}" ] && continue
+    if grep -qsE '^(blacklist|install) nvidia' "${stub}"; then
+      sed -i -E '/^(blacklist|install) nvidia/d' "${stub}" || true
+      say "cleared nvidia stubs from ${stub}"
+    fi
+  done
+}
+
+clear_grub_nvidia_blacklist() {
+  local grub=/etc/default/grub
+  [ -f "${grub}" ] || return 0
+  if grep -q 'modprobe.blacklist=.*nvidia' "${grub}"; then
+    sed -i -E 's/modprobe\.blacklist=[^[:space:]'\''"]+/modprobe.blacklist=nouveau/' "${grub}"
+    if command -v update-grub >/dev/null 2>&1; then
+      update-grub >/dev/null 2>&1 || true
+    fi
+    say "removed nvidia modules from GRUB modprobe.blacklist"
+  fi
 }
 
 # Avoid piping dkms into `grep -q`: under `set -o pipefail`, grep closing the
@@ -286,6 +383,30 @@ if [ "${ACTION}" = "none" ]; then
     printf 'Package: nvidia-* libnvidia-* cuda-drivers* xserver-xorg-video-nvidia*\nPin: origin developer.download.nvidia.com\nPin-Priority: -1\n' >"${PIN_FILE}"
     say "pinned the NVIDIA CUDA apt repo away from driver packages (they would pull R590+, which cannot drive these GPUs)"
   fi
+  if [ "${CHECK_ONLY}" = 0 ] && [ "$(id -u)" -eq 0 ]; then
+    allow_nvidia_modules
+    clear_grub_nvidia_blacklist
+    if ! nvidia_smi_ok; then
+      modprobe nvidia >/dev/null 2>&1 || true
+      modprobe nvidia_uvm >/dev/null 2>&1 || true
+    fi
+    if ! nvidia_smi_ok; then
+      if grep -qs 'modprobe.blacklist=.*nvidia' /proc/cmdline 2>/dev/null \
+        || grep -qs 'modprobe.blacklist=.*nvidia' /etc/default/grub 2>/dev/null; then
+        say "NVIDIA driver packages are present, but the kernel cmdline still blacklists nvidia modules"
+        say "REBOOT REQUIRED, then re-run: sudo marvinos-setup"
+        exit 10
+      fi
+      if secure_boot_enabled; then
+        if prepare_secure_boot_mok; then
+          say "REBOOT REQUIRED, then re-run: sudo marvinos-setup"
+          exit 10
+        fi
+        die "Secure Boot is enabled and the NVIDIA driver is not active. Enroll the DKMS signing key, reboot, then re-run marvinos-setup"
+      fi
+      die "NVIDIA driver ${INSTALLED} is installed but nvidia-smi cannot talk to the GPU"
+    fi
+  fi
   exit 0
 fi
 
@@ -353,8 +474,28 @@ HAVE_APT=0
 command -v apt-get >/dev/null 2>&1 && HAVE_APT=1
 
 stop_gpu_services() {
-  local units
-  units="$(systemctl list-units --all --plain --no-legend 'marvinos-*' 'ollama*' 'nvidia-persistenced*' 'nvidia-powerd*' 2>/dev/null | awk '{print $1}' | grep -E '\.service$' || true)"
+  local units unit
+  local -a marvinos_units=()
+  # Discover MarvinOS services at runtime so new units are included automatically.
+  # Never restart marvinos-setup-firstboot: that unit is the installer currently
+  # running this driver change, and bouncing it aborts auto-setup before reboot.
+  while IFS= read -r unit; do
+    [ -n "${unit}" ] || continue
+    case "${unit}" in
+      marvinos-setup-firstboot.service) continue ;;
+    esac
+    marvinos_units+=("${unit}")
+  done < <(
+    systemctl list-units --all --type=service --plain --no-legend --no-pager 2>/dev/null \
+      | awk '{print $1}' \
+      | grep -E '^marvinos-.*\.service$' \
+      || true
+  )
+  if [ "${#marvinos_units[@]}" -gt 0 ]; then
+    say "restarting MarvinOS services except marvinos-setup-firstboot while the driver is replaced"
+    systemctl restart "${marvinos_units[@]}" 2>/dev/null || true
+  fi
+  units="$(systemctl list-units --all --plain --no-legend 'ollama*' 'nvidia-persistenced*' 'nvidia-powerd*' 2>/dev/null | awk '{print $1}' | grep -E '\.service$' || true)"
   if [ -n "${units}" ]; then
     say "stopping GPU consumers while the driver is replaced"
     # shellcheck disable=SC2086
@@ -423,32 +564,6 @@ blacklist_nouveau() {
     NOUVEAU_BLACKLIST_CREATED=1
     say "blacklisted nouveau"
   fi
-}
-
-# Live ISO / first-boot may ship marvinos-blacklist-nouveau.conf that also
-# blacklists nvidia* (and `install nvidia /bin/true`) so nothing binds the GPU
-# before setup. After we install the real driver those stubs must go or
-# nvidia-smi stays dead forever and setup falls through to thin/CPU mode.
-allow_nvidia_modules() {
-  local f="${NOUVEAU_FILE}"
-  if [ -f "${f}" ] && grep -qsE '^(blacklist|install) nvidia' "${f}"; then
-    cat >"${f}" <<'EOF'
-# Nouveau only — proprietary/open NVIDIA modules must load after install.
-blacklist nouveau
-options nouveau modeset=0
-install nouveau /bin/true
-EOF
-    say "removed pre-setup nvidia* blacklist stubs from ${f}"
-  fi
-  # Drop any other MarvinOS-era nvidia install-stubs if present.
-  for stub in /etc/modprobe.d/*marvinos*.conf; do
-    [ -f "${stub}" ] || continue
-    [ "${stub}" = "${f}" ] && continue
-    if grep -qsE '^(blacklist|install) nvidia' "${stub}"; then
-      sed -i -E '/^(blacklist|install) nvidia/d' "${stub}" || true
-      say "cleared nvidia stubs from ${stub}"
-    fi
-  done
 }
 
 # Snapshot the current driver so package uninstall / marvinos-restore-nvidia-driver
@@ -576,21 +691,70 @@ install_legacy_runfile() {
 }
 
 cuda_repo_distro() {
-  local id ver
+  local id ver like codename
   # shellcheck disable=SC1091
   . /etc/os-release
   id="${ID:-}"
   ver="${VERSION_ID:-}"
+  like="${ID_LIKE:-}"
+  codename="${VERSION_CODENAME:-}"
   case "${id}" in
     debian) echo "debian${ver%%.*}" ;;
     ubuntu) echo "ubuntu${ver//./}" ;;
-    *) echo "" ;;
+    marvinos)
+      # MarvinOS os-release uses ID=marvinos VERSION_ID=0.1; CUDA repos are Debian.
+      case "${codename}" in
+        bookworm) echo "debian12" ;;
+        trixie|"") echo "debian13" ;;
+        *)
+          if [[ "${like}" == *debian* ]]; then
+            echo "debian13"
+          else
+            echo ""
+          fi
+          ;;
+      esac
+      ;;
+    *)
+      if [[ "${like}" == *debian* ]]; then
+        echo "debian13"
+      else
+        echo ""
+      fi
+      ;;
   esac
 }
 
-# Install nvidia-open (and deps) from a planted directory of .deb files only.
+write_local_deb_packages() {
+  local dir="$1" deb pkg ver arch
+  : >"${dir}/Packages"
+  shopt -s nullglob
+  for deb in "${dir}"/*.deb; do
+    pkg="$(dpkg-deb -f "${deb}" Package)"
+    ver="$(dpkg-deb -f "${deb}" Version)"
+    arch="$(dpkg-deb -f "${deb}" Architecture)"
+    {
+      echo "Package: ${pkg}"
+      echo "Version: ${ver}"
+      echo "Architecture: ${arch}"
+      dpkg-deb -f "${deb}" Depends Pre-Depends Conflicts Breaks Replaces Provides \
+        | sed '/^$/d'
+      echo "Filename: ./$(basename "${deb}")"
+      echo "Size: $(stat -c%s "${deb}")"
+      echo "SHA256: $(sha256sum "${deb}" | awk '{print $1}')"
+      echo
+    } >>"${dir}/Packages"
+  done
+  shopt -u nullglob
+  gzip -kf "${dir}/Packages"
+}
+
+# Install nvidia-open from a planted directory of .deb files only.
+# Do not dpkg -i every file: the plant can contain conflicting alternatives
+# such as nvidia-kernel-support and nvidia-installer-cleanup.
 install_open_driver_from_debs() {
   local dir="$1"
+  local repo list parts
   local -a debs=()
   local f
   shopt -s nullglob
@@ -600,16 +764,69 @@ install_open_driver_from_debs() {
   shopt -u nullglob
   [ "${#debs[@]}" -gt 0 ] || return 1
   say "installing nvidia-open from offline debs (${dir}, ${#debs[@]} package(s))"
-  # Prefer apt so dependencies among the local set resolve; fall back to dpkg.
-  if apt-get install -y "${debs[@]}" >/dev/null 2>&1; then
-    return 0
+  repo="$(mktemp -d /tmp/marvinos-nvdebs-XXXXXX)"
+  cp -a "${dir}/." "${repo}/"
+  if command -v apt-ftparchive >/dev/null 2>&1; then
+    ( cd "${repo}" && apt-ftparchive packages . >Packages && gzip -kf Packages )
+  else
+    write_local_deb_packages "${repo}"
   fi
-  if dpkg -i "${debs[@]}" >/dev/null 2>&1; then
-    apt-get -f install -y >/dev/null 2>&1 || true
-    return 0
+  list="/etc/apt/sources.list.d/marvinos-nvidia-offline.list"
+  pin="/etc/apt/preferences.d/marvinos-nvidia-offline.pref"
+  local cuda_off=""
+  printf 'deb [trusted=yes] file:%s ./\n' "${repo}" >"${list}"
+  printf 'Package: *\nPin: origin ""\nPin-Priority: 1001\n' >"${pin}"
+  # Hide the CUDA repo so apt cannot choose an HTTP URI that --no-download
+  # refuses even when the same .deb is in the local plant.
+  shopt -s nullglob
+  for cuda_list in /etc/apt/sources.list.d/cuda*.list /etc/apt/sources.list.d/cuda*.sources; do
+    mv -f "${cuda_list}" "${cuda_list}.marvinos-offline-off"
+    cuda_off=1
+  done
+  shopt -u nullglob
+  restore_cuda_lists() {
+    local f
+    shopt -s nullglob
+    for f in /etc/apt/sources.list.d/cuda*.marvinos-offline-off; do
+      mv -f "${f}" "${f%.marvinos-offline-off}"
+    done
+    shopt -u nullglob
+  }
+  # Keep the host Debian sources so already-installed base packages satisfy
+  # Depends. --no-download refuses a missing plant or uncached Debian dep.
+  # Pages/CUDA update failures must not abort an otherwise local install.
+  if declare -F marvinos_apt_update_soft >/dev/null 2>&1; then
+    marvinos_apt_update_soft
+  else
+    apt-get update -qq || true
   fi
+  if apt-get install -y --no-download --no-install-recommends nvidia-open; then
+    restore_cuda_lists
+    rm -f "${list}" "${pin}"
+    rm -rf "${repo}"
+    if declare -F marvinos_apt_update_soft >/dev/null 2>&1; then
+      marvinos_apt_update_soft
+    fi
+    if nvidia_open_packages_configured; then
+      return 0
+    fi
+    warn "offline nvidia debs installed but nvidia-kernel-open-dkms is not configured"
+    return 1
+  fi
+  restore_cuda_lists
+  rm -f "${list}" "${pin}"
+  rm -rf "${repo}"
   warn "offline nvidia deb install failed in ${dir}"
   return 1
+}
+
+nvidia_open_packages_configured() {
+  local status
+  status="$(dpkg-query -W -f='${Status}' nvidia-kernel-open-dkms 2>/dev/null || true)"
+  [ "${status}" = "install ok installed" ] || return 1
+  status="$(dpkg-query -W -f='${Status}' nvidia-open 2>/dev/null || true)"
+  [ "${status}" = "install ok installed" ] || return 1
+  return 0
 }
 
 install_open_driver() {
@@ -631,6 +848,8 @@ install_open_driver() {
         return 0
       fi
       warn "offline nvidia debs present but install failed; trying network CUDA repo"
+    else
+      warn "offline nvidia debs in ${debs_dir} are incomplete; need the full nvidia-open closure"
     fi
   elif [ -n "${debs_dir}" ] && compgen -G "${debs_dir}/*.deb" >/dev/null 2>&1; then
     if install_open_driver_from_debs "${debs_dir}"; then
@@ -690,7 +909,14 @@ else
 fi
 finalize_snapshot_flags
 allow_nvidia_modules
+clear_grub_nvidia_blacklist
 command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u >/dev/null 2>&1 || true
+if [ "${FLAVOR}" = "open" ] && ! nvidia_open_packages_configured; then
+  die "nvidia-open install finished without a configured nvidia-kernel-open-dkms package"
+fi
+if secure_boot_enabled; then
+  prepare_secure_boot_mok || warn "Secure Boot is enabled; enroll the DKMS signing key before nvidia-smi can work"
+fi
 
 say "NVIDIA driver ${ACTION} complete - REBOOT REQUIRED, then re-run: sudo marvinos-setup"
 say "to put the previous driver back later: sudo marvinos-restore-nvidia-driver (also runs on apt purge)"

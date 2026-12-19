@@ -278,6 +278,27 @@ class IndexerService:
             f"skipped_blocked={blocked_skipped}"
         )
 
+    def _first_boot_home_scan(self) -> None:
+        """One-time /home scan after first boot so planted docs enter RAG.
+
+        Later boots rely on inotify. The marker is written only after the
+        extra scan finishes, so a crash retries on the next start.
+        """
+        marker = Path("/var/lib/marvinos/home-initial-scan.done")
+        if marker.exists():
+            return
+        self.log.info("first-boot home scan starting")
+        # Give plant-user-help a moment if it is still writing /home docs.
+        time.sleep(2.0)
+        self.initial_scan()
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(utc_now() + "\n", encoding="utf-8")
+        except OSError as exc:
+            self.log.info(f"first-boot home scan marker not written err={exc}")
+            return
+        self.log.info("first-boot home scan complete")
+
     def queue_worker(self, worker_id: int = 0, gen: int = 0) -> None:
         from marvinos_common.fleet import endpoint_can_accept_batch
         from marvinos_common.ollama_client import PeerRateLimited
@@ -679,6 +700,7 @@ class IndexerService:
         self.log.info("indexer running (monitor=%s)", self.monitor.mode)
         with self._scan_lock:
             self.initial_scan()
+            self._first_boot_home_scan()
         last_stale_reclaim = time.monotonic()
         while not self._stop.is_set():
             self._maybe_reload_ollama_workers()

@@ -138,6 +138,7 @@ ensure_runtime_prereqs() {
   need_cmd openssl openssl
   need_cmd zstd zstd
   need_cmd lspci pciutils
+  need_cmd mokutil mokutil
   need_cmd ip iproute2
   need_cmd ss iproute2
   need_cmd sudo sudo
@@ -238,6 +239,7 @@ fi
 #   Full/Provider requires NVIDIA CUDA and >= 12 GB of TOTAL VRAM summed across all
 #   GPUs (12000 MiB), so e.g. an 8 GiB + 4 GiB pair qualifies.
 #   Override with MARVINOS_MODE=full or MARVINOS_MODE=thin.
+MODE_OVERRIDE="${MARVINOS_MODE:-}"
 case "${MARVINOS_MODE:-}" in
   full|FULL) INSTALL_MODE=full ;;
   thin|THIN) INSTALL_MODE=thin ;;
@@ -251,6 +253,26 @@ case "${MARVINOS_MODE:-}" in
 esac
 export MARVINOS_MODE="${INSTALL_MODE}"
 export MARVINOS_WHISPER_DEVICE="${WHISPER_DEVICE}"
+
+# A machine with an NVIDIA GPU must not silently become a thin client just
+# because the driver is missing. Explicit MARVINOS_MODE=thin or
+# MARVINOS_FORCE_DEVICE=cpu still allows that choice.
+if has_nvidia_pci && ! detect_host_gpu; then
+  case "${MARVINOS_FORCE_DEVICE:-}" in
+    cpu|CPU) ;;
+    *)
+      case "${MODE_OVERRIDE}" in
+        thin|THIN) ;;
+        *)
+          echo "NVIDIA GPU is present but the CUDA driver is not active." >&2
+          echo "Refusing to continue as a thin/CPU host. Fix the driver, reboot if setup asked for one, then re-run marvinos-setup." >&2
+          echo "CPU-only alternative: sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
+fi
 
 echo "=== MarvinOS native setup ==="
 echo "Stack:  ${ROOT}"
