@@ -33,13 +33,16 @@ htmlcov/
 # Local-only desktop launchers (absolute paths); packaging generates real ones
 desktop/gnome/com.marvinos.*.desktop
 
-# Lab-only helper (host MAC / LAN broadcast)
+# Lab-only helper and local eval
 scripts/wake-minibox.sh
+scripts/ask_mode_eval.py
 
-# Local eval dumps (can contain private filenames / paths)
+# Local eval dumps and lab reports (private filenames, hosts, and paths)
 docs/ask-mode-eval-raw.json
 docs/ask-mode-eval-scores.json
 docs/ask-mode-eval-metrics.json
+docs/ask-mode-eval-report.md
+docs/reports/
 
 # MarvinOS sidecar / local index noise
 **/.*.marvinos.json

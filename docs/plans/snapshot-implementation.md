@@ -8,7 +8,7 @@
 
 1. Get the **installer** up to speed (offline plant, licenses, first-boot).
 2. Bring up a **remote MarvinOS peer** with the correct configuration (LUKS + btrfs root, plain ext4 `/boot`, ESP).
-3. Likely **reinstall this host** (e.g. Blackbox) via that installer so local layout matches.
+3. Reinstall any development host that does not already use the installer disk layout.
 
 Only after peers exist with the right disk layout should this plan be scheduled for implementation.
 

@@ -9,8 +9,9 @@ Files (`desktop/gnome/files_app.py`) and the Web Console are clients of the
 File API (`services/file_api/main.py`). Apps should call that API. Do not scrape
 GTK widgets or talk to indexer SQLite directly.
 
-This guide is for **this host only**. It describes the existing Unix-socket
-API. It does not add a new protocol, SDK, or remote-app login.
+This guide is for a **local process on the same MarvinOS machine**. It describes
+the existing Unix-socket API. It does not add a new protocol, SDK, or
+remote-app login.
 
 ## Connect securely
 
@@ -419,7 +420,7 @@ curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
 # open with the desktop handler
 curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"path":"/home/john/Documents/example.pdf"}' \
+  -d '{"path":"/home/<user>/Documents/example.pdf"}' \
   'http://localhost/open'
 ```
 
@@ -442,7 +443,7 @@ Admin reprocess of one path:
 ```bash
 curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"path":"/home/john/Documents/example.pdf"}' \
+  -d '{"path":"/home/<user>/Documents/example.pdf"}' \
   'http://localhost/ops/reprocess'
 ```
 
@@ -511,7 +512,7 @@ Retry selected items or everything:
 ```bash
 curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"all":false,"items":[{"source":"job","job_id":42,"path":"/home/john/a.txt"}]}' \
+  -d '{"all":false,"items":[{"source":"job","job_id":42,"path":"/home/<user>/a.txt"}]}' \
   'http://localhost/ops/failed-queue/reprocess'
 
 curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
@@ -640,7 +641,7 @@ curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
 
 curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"paths":["/home/john/Archive"],"restart_indexers":true}' \
+  -d '{"paths":["/home/<user>/Archive"],"restart_indexers":true}' \
   'http://localhost/ops/exclusions'
 
 curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
