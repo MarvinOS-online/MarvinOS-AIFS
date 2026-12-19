@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -91,7 +92,10 @@ def main() -> int:
     ap.add_argument("--minutes", type=float, default=60.0, help="run time (default 60)")
     ap.add_argument("--chunk", type=float, default=6.0, help="seconds per chunk (default 6)")
     ap.add_argument("--whisper", default="http://127.0.0.1:9000")
-    ap.add_argument("--keyword", default="Blackbox")
+    ap.add_argument(
+        "--keyword",
+        default=(socket.gethostname() or "marvin").split(".")[0],
+    )
     ap.add_argument("--skip-playing", action="store_true",
                     help="skip chunks while audio is playing (default: log them too, since the canceller handles echo)")
     args = ap.parse_args()

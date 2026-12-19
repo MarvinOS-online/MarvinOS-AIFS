@@ -112,8 +112,12 @@ copy_tree() {
 copy_tree "${ROOT}/services" "${OPT_DIR}/services"
 copy_tree "${ROOT}/desktop_agent" "${OPT_DIR}/desktop_agent"
 copy_tree "${ROOT}/scripts" "${OPT_DIR}/scripts"
+rm -f "${OPT_DIR}/scripts/wake-minibox.sh" "${OPT_DIR}/scripts/ask_mode_eval.py" || true
 copy_tree "${ROOT}/prompts" "${OPT_DIR}/prompts"
 copy_tree "${ROOT}/docs" "${OPT_DIR}/docs"
+# Lab eval dumps and reports are local-only; never ship them in the package.
+rm -rf "${OPT_DIR}/docs/reports" || true
+rm -f "${OPT_DIR}/docs/ask-mode-eval-"* || true
 copy_tree "${ROOT}/native" "${OPT_DIR}/native"
 # Drop local venv / logs / build artifacts from the package copy if present.
 rm -rf "${OPT_DIR}/native/.venv" "${OPT_DIR}/native/logs" || true

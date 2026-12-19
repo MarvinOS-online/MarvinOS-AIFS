@@ -56,7 +56,7 @@ def append_peer_sharing_prefs(
     fg_inv_row = Gtk.Box(spacing=6)
     fg_inv_row.set_visible(False)
     fg_inv_name = Gtk.Entry()
-    fg_inv_name.set_placeholder_text("Joining host name (e.g. omen)")
+    fg_inv_name.set_placeholder_text("Joining host name")
     fg_inv_name.set_hexpand(True)
     fg_inv_role = Gtk.DropDown.new_from_strings(["Thin client", "Thick provider"])
     fg_inv_role.set_selected(0)
