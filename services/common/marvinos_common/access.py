@@ -6,6 +6,8 @@ import grp
 import os
 import pwd
 import stat
+import threading
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,10 +68,7 @@ class AccessPrincipal:
         resolved_gids: set[int] = set(gids or [])
         try:
             pw = pwd.getpwuid(resolved_uid)
-            resolved_gids.add(pw.pw_gid)
-            for group in grp.getgrall():
-                if resolved_name in group.gr_mem or group.gr_gid == pw.pw_gid:
-                    resolved_gids.add(group.gr_gid)
+            resolved_gids.update(nss_group_ids(resolved_name or pw.pw_name, pw.pw_gid))
         except KeyError:
             pass
         return cls(
@@ -115,6 +114,85 @@ def _principal_class(principal: AccessPrincipal, st: os.stat_result) -> tuple[bo
     return False, False, True
 
 
+def nss_group_ids(username: str, primary_gid: int) -> set[int]:
+    """Return POSIX group ids for ``username`` via NSS.
+
+    ``os.getgrouplist`` asks NSS for the user's groups. ``grp.getgrall`` misses
+    directory groups when enumeration is disabled, which is the SSSD default.
+    """
+    gids = {int(primary_gid)}
+    name = (username or "").strip()
+    if not name:
+        return gids
+    try:
+        gids.update(int(gid) for gid in os.getgrouplist(name, int(primary_gid)))
+        return gids
+    except (AttributeError, KeyError, OSError):
+        pass
+    try:
+        for group in grp.getgrall():
+            if name in group.gr_mem or group.gr_gid == int(primary_gid):
+                gids.add(int(group.gr_gid))
+    except OSError:
+        pass
+    return gids
+
+
+def home_dir_for_username(username: str) -> str:
+    """Return the NSS home directory, or ``/home/<username>`` if NSS has no entry."""
+    user = (username or "").strip()
+    if not user:
+        return ""
+    try:
+        home = str(pwd.getpwnam(user).pw_dir or "").strip()
+    except KeyError:
+        home = ""
+    if home:
+        return home.rstrip("/") or home
+    return f"/home/{user}"
+
+
+def home_prefix_for_username(username: str) -> str:
+    """Home directory prefix with a trailing slash, for path comparisons."""
+    home = home_dir_for_username(username)
+    if not home:
+        return ""
+    return home.rstrip("/") + "/"
+
+
+def path_is_foreign_home(path: str, username: str) -> bool:
+    """True when ``path`` is under ``/home`` and outside this user's home.
+
+    Search uses this to hide other people's homes. Paths outside ``/home`` stay
+    visible to later POSIX checks. The trailing slash keeps ``/home/ann`` from
+    matching ``/home/anna``.
+    """
+    user = (username or "").strip()
+    if not user:
+        return False
+    target = str(path or "")
+    if not target.startswith("/home/"):
+        return False
+    prefix = home_prefix_for_username(user)
+    if not prefix:
+        return False
+    home = prefix.rstrip("/")
+    return target != home and not target.startswith(prefix)
+
+
+def acl_user_needles(username: str, uid: int | None = None) -> tuple[str, ...]:
+    """``getfacl -cp`` prefixes for a named user and, when known, the numeric uid."""
+    needles: list[str] = []
+    name = (username or "").strip()
+    if name:
+        needles.append(f"user:{name}:")
+    if uid is not None:
+        uid_needle = f"user:{int(uid)}:"
+        if uid_needle not in needles:
+            needles.append(uid_needle)
+    return tuple(needles)
+
+
 _ADMIN_GROUP_NAMES = ("sudo", "marvinos-admin", "wheel", "admin")
 
 
@@ -138,16 +216,25 @@ def principal_is_admin(principal: AccessPrincipal | None) -> bool:
     return False
 
 
-def _acl_allows(
-    path: Path,
-    principal: AccessPrincipal,
-    *,
-    need_read: bool,
-    need_exec: bool,
-) -> bool | None:
-    """Return True/False from POSIX ACL when present; None if ACL unavailable."""
+_GETFACL_CACHE: dict[tuple[str, int], tuple[float, str | None]] = {}
+_GETFACL_LOCK = threading.Lock()
+_GETFACL_TTL = 30.0
+
+
+def _getfacl_text(path: Path) -> str | None:
+    """Return getfacl text, cached briefly so gallery walks do not restat every photo."""
     import subprocess
 
+    try:
+        stamp = os.stat(path, follow_symlinks=True).st_ctime_ns
+    except OSError:
+        return None
+    key = (str(path), int(stamp))
+    now = time.monotonic()
+    with _GETFACL_LOCK:
+        hit = _GETFACL_CACHE.get(key)
+        if hit and now - hit[0] < _GETFACL_TTL:
+            return hit[1]
     try:
         out = subprocess.run(
             ["getfacl", "-cp", str(path)],
@@ -157,11 +244,32 @@ def _acl_allows(
             timeout=2.0,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    if out.returncode != 0 or not out.stdout.strip():
+        text = None
+    else:
+        text = out.stdout if out.returncode == 0 and out.stdout.strip() else None
+    with _GETFACL_LOCK:
+        _GETFACL_CACHE[key] = (now, text)
+        if len(_GETFACL_CACHE) > 4096:
+            cutoff = now - _GETFACL_TTL
+            stale = [item for item, (ts, _) in _GETFACL_CACHE.items() if ts < cutoff]
+            for item in stale:
+                _GETFACL_CACHE.pop(item, None)
+    return text
+
+
+def _acl_allows(
+    path: Path,
+    principal: AccessPrincipal,
+    *,
+    need_read: bool,
+    need_exec: bool,
+) -> bool | None:
+    """Return True/False from POSIX ACL when present; None if ACL unavailable."""
+    raw = _getfacl_text(path)
+    if not raw:
         return None
     # No ACL mask line → classical mode bits only (caller decides).
-    lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     if not any(ln.startswith("mask::") or ln.startswith("user:") for ln in lines):
         return None
 
@@ -174,11 +282,11 @@ def _acl_allows(
             return False
         return True
 
-    # Named user entry wins when present.
-    needle = f"user:{principal.username}:"
-    for ln in lines:
-        if ln.startswith(needle):
-            return _perms_ok(ln[len(needle) :])
+    # Named user entry wins when present. Match the NSS name and the numeric uid.
+    for needle in acl_user_needles(principal.username, principal.uid):
+        for ln in lines:
+            if ln.startswith(needle):
+                return _perms_ok(ln[len(needle) :])
     # Owning-user ACL entry (user::) when the principal owns the inode.
     try:
         st = os.stat(path, follow_symlinks=True)

@@ -39,9 +39,16 @@ if _COMMON_ROOT.is_dir():
 
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository, utc_now
+from marvinos_common.vision_names import apply_stored_names_to_file
 from marvinos_common.ollama_config_watch import OllamaConfigWatcher
 from marvinos_common.image_meta_write import write_image_description_keywords
-from marvinos_common.sidecar import read_vision_sidecar, sidecar_path_for, write_vision_sidecar
+from marvinos_common.sidecar import (
+    drop_sidecar,
+    path_is_index_supported,
+    read_vision_sidecar,
+    sidecar_path_for,
+    write_vision_sidecar,
+)
 from marvinos_common.prompts import PromptLoader
 from marvinos_common.util import sha256_file, setup_logging
 from marvinos_common.worker_activity import EndpointExclusiveLock, WorkerActivityStore
@@ -376,6 +383,9 @@ class VisionIndexerService:
     def _startup_hash_backfill(self) -> None:
         self.log.info("vision hash backfill starting")
         try:
+            requeued = self.repo.requeue_stub_vision()
+            if requeued:
+                self.log.info("vision requeued %s stub-indexed image(s)", requeued)
             stats = self.repo.backfill_vision_from_hash_duplicates()
             self.log.info(
                 "vision hash backfill digests=%s files=%s",
@@ -416,6 +426,9 @@ class VisionIndexerService:
         )[:2000]
         rec.indexed_at = utc_now()
         rec.updated_at = utc_now()
+        if not path.is_file():
+            self.repo.mark_deleted(rec.path)
+            return False
         file_id = self.repo.upsert_file(rec)
 
         entities = self.repo.list_visual_entities_for_file(int(donor.id))
@@ -432,6 +445,7 @@ class VisionIndexerService:
             if e.get("entity_id") and e.get("kind")
         ]
         self.repo.replace_visual_entities(file_id, copied)
+        apply_stored_names_to_file(self.repo, file_id)
         # Fill every other same-hash twin and dequeue them from vision.
         try:
             propagated = self.repo.propagate_vision_to_sha256_siblings(
@@ -484,6 +498,14 @@ class VisionIndexerService:
         digest = (rec.sha256 or "").strip()
         if not digest or not path.is_file():
             return
+        if path_is_index_supported(
+            path,
+            self.settings.resolved_scan_roots(),
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+        ):
+            return
         try:
             target = sidecar_path_for(path)
             self.repo.mark_self_write(str(target), ttl_seconds=60.0)
@@ -506,13 +528,34 @@ class VisionIndexerService:
         except Exception as exc:
             self.log.info("vision sidecar export failed path=%s err=%s", path, exc)
 
+    def _drop_indexed_sidecar(self, rec) -> None:
+        path = Path(rec.path)
+        if not path_is_index_supported(
+            path,
+            self.settings.resolved_scan_roots(),
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+        ):
+            return
+        fresh = self.repo.get_by_path(rec.path) if hasattr(self.repo, "get_by_path") else rec
+        rag_status = str(getattr(fresh or rec, "rag_status", "") or "")
+        if rag_status not in {"indexed", "skipped", ""}:
+            return
+        if drop_sidecar(path):
+            self.log.info("vision dropped indexed sidecar path=%s", path)
+
     def try_import_vision_from_sidecar(self, rec) -> bool:
         """Import vision metadata from a matching `.<filename>.marvinos.json` sidecar (no GPU)."""
         path = Path(rec.path)
         digest = (rec.sha256 or "").strip()
         if not digest or not path.is_file():
             return False
-        vision = read_vision_sidecar(path, expected_sha256=digest)
+        vision = read_vision_sidecar(
+            path,
+            expected_sha256=digest,
+            expected_model=self.settings.vision_model,
+        )
         if not vision:
             return False
         rec.image_description = str(vision.get("image_description") or "")
@@ -525,6 +568,9 @@ class VisionIndexerService:
         rec.processing_status = "indexed"
         rec.indexed_at = utc_now()
         rec.updated_at = utc_now()
+        if not path.is_file():
+            self.repo.mark_deleted(rec.path)
+            return False
         file_id = self.repo.upsert_file(rec)
         self.log.info(
             "vision imported from sidecar sha256=%s path=%s (no gpu)",
@@ -532,6 +578,7 @@ class VisionIndexerService:
             path,
         )
         self._propagate_siblings_after_vision(file_id, digest)
+        self._drop_indexed_sidecar(rec)
         return True
 
     def try_import_vision_from_peer_hash(self, rec) -> bool:
@@ -553,7 +600,11 @@ class VisionIndexerService:
         except Exception:
             return False
         vision = (hit or {}).get("vision") if isinstance(hit, dict) else None
-        if not isinstance(vision, dict) or not vision.get("image_description"):
+        from marvinos_common.vision_text import is_real_vision_description
+
+        if not isinstance(vision, dict) or not is_real_vision_description(
+            str(vision.get("image_description") or "")
+        ):
             return False
         rec.image_description = str(vision.get("image_description") or "")
         rec.summary = str(vision.get("summary") or rec.image_description)
@@ -565,8 +616,12 @@ class VisionIndexerService:
         rec.processing_status = "indexed"
         rec.indexed_at = utc_now()
         rec.updated_at = utc_now()
+        if not path.is_file():
+            self.repo.mark_deleted(rec.path)
+            return False
         file_id = self.repo.upsert_file(rec)
         self._export_vision_sidecar(rec)
+        self._drop_indexed_sidecar(rec)
         self.log.info(
             "vision imported from peer hash sha256=%s path=%s peer=%s (no gpu)",
             digest[:12],
@@ -580,9 +635,10 @@ class VisionIndexerService:
         ollama = ollama or self._ollama_clients[0]
         path = Path(rec.path)
         if not path.is_file():
-            rec.processing_status = "error"
-            rec.processing_error = "vision: file missing"
-            self.repo.upsert_file(rec)
+            self.repo.mark_deleted(rec.path)
+            if self.settings.rag_enabled:
+                self.repo.enqueue_job("rag_delete", rec.path, {"reason": "missing"})
+            self.log.info("vision dropped missing path=%s", path)
             return
         size = path.stat().st_size
         if size > self.settings.vision_max_image_bytes:
@@ -810,12 +866,21 @@ class VisionIndexerService:
                 "metadata write failed path=%s err=%s", path, meta.error
             )
 
+        if not path.is_file():
+            self.repo.mark_deleted(rec.path)
+            if self.settings.rag_enabled:
+                self.repo.enqueue_job("rag_delete", rec.path, {"reason": "missing"})
+            self.log.info("vision dropped missing path=%s", path)
+            return
         rec.processing_status = "indexed"
         rec.indexed_at = utc_now()
         rec.updated_at = utc_now()
         file_id = self.repo.upsert_file(rec)
         self.repo.replace_visual_entities(file_id, resolved)
+        apply_stored_names_to_file(self.repo, file_id)
+        rec = self.repo.get_by_id(file_id) or rec
         self._export_vision_sidecar(rec)
+        self._drop_indexed_sidecar(rec)
         self.log.info(
             "vision indexed path=%s faces=%s objects=%s tags=%s meta_written=%s",
             path,

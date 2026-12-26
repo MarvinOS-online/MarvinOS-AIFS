@@ -23,7 +23,7 @@ def _utc_now() -> str:
 
 
 def indexer_data_dir() -> Path:
-    # Databases live under /var/lib (root:marvinos, 0750), never inside a user's home.
+    # Databases live under /var/lib (root:marvinos, 0750, marvinos write ACL), never inside a user's home.
     return Path(os.environ.get("INDEXER_DATA_DIR", "/var/lib/marvinos/indexer"))
 
 

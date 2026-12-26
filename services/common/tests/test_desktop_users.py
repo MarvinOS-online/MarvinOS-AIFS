@@ -35,6 +35,11 @@ class ValidateDesktopUsernameTests(unittest.TestCase):
             self.skipTest("current uid < 1000")
         self.assertEqual(validate_desktop_username(me.pw_name), me.pw_name)
 
+    def test_accepts_directory_style_name(self) -> None:
+        fake = mock.Mock(pw_name="alice@ad.test", pw_uid=200001)
+        with mock.patch("marvinos_common.desktop_users.pwd.getpwnam", return_value=fake):
+            self.assertEqual(validate_desktop_username("alice@ad.test"), "alice@ad.test")
+
 
 class ParseEnvTests(unittest.TestCase):
     def test_parse_comma_list(self) -> None:
@@ -78,6 +83,31 @@ class ListDesktopUsersTests(unittest.TestCase):
                 return_value=mock.Mock(returncode=0, stdout=fake, stderr=""),
             ):
                 self.assertIn(me, list_desktop_users())
+
+    def test_reads_numeric_acl_uid(self) -> None:
+        me = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "local-api.token"
+            path.write_text("tok\n", encoding="utf-8")
+            fake = (
+                f"# file: {path}\n"
+                "user::rw-\n"
+                f"user:{me.pw_uid}:r--\n"
+                "group::r--\n"
+                "mask::r--\n"
+                "other::---\n"
+            )
+            with mock.patch(
+                "marvinos_common.desktop_users.resolve_token_file",
+                return_value=path,
+            ), mock.patch(
+                "marvinos_common.desktop_users._have_setfacl",
+                return_value=True,
+            ), mock.patch(
+                "subprocess.run",
+                return_value=mock.Mock(returncode=0, stdout=fake, stderr=""),
+            ):
+                self.assertIn(me.pw_name, list_desktop_users())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@
 #   <root>/qdrant/qdrant-*.tar.gz
 #   <root>/pip-wheels/*.whl               # exact dirname (not wheels/)
 #   <root>/vision/{yunet,sface,clip_vision}.onnx
+#   <root>/speaker/wespeaker-resnet34-LM.onnx
 #   <root>/whisper/models--Systran--faster-whisper-small/   # HF cache tree
 #   <root>/nvidia/debs/*.deb              # nvidia-open + deps (+ optional cuda-keyring)
 #   <root>/licenses/…                     # AGPL, AS-IS, NVIDIA EULAs, NOTICE

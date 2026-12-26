@@ -1,6 +1,6 @@
 # Snapshot implementation plan
 
-**Status:** Saved for later — **do not execute now.**  
+**Status:** Local v1 landed in AIFS (create / delete / restore / schedule). AIFS rescue command `marvinos-snapshot-rescue` landed for live-media restore. Fleet peer send/receive is implemented for LUKS receivers over the ML-KEM peer channel. ISO still needs a live GRUB/desktop launcher.  
 **Saved:** 2026-12-12  
 **Owners:** AIFS (Files / Web UI / snapshot engine); ISO agent (rescue docs/helpers, layout unchanged until asked)
 
@@ -81,18 +81,18 @@ Thin clients included when installed with this layout.
 
 Do not scatter restore/send/manage into other top-level buttons.
 
-## ISO / rescue (later, with AIFS feature)
+## ISO / rescue
 
-From MarvinOS install/live media:
+AIFS ships `marvinos-snapshot-rescue` for live media:
 
-1. Unlock LUKS root.
-2. Mount btrfs; identify default/`@` and snapshots.
-3. Restore chosen snapshot as bootable root.
-4. Mount ext4 `/boot`; extract matching `/boot` archive.
-5. Mount ESP; extract matching ESP archive onto `/boot/efi`.
-6. Refresh GRUB/EFI only if procedure says so; reboot (LUKS / Clevis/Tang).
+1. Unlock LUKS root (passphrase; Clevis/Tang optional).
+2. Mount installed btrfs top-level; identify `@`, `@home`, and `@marvinos-snapshots`.
+3. Restore the chosen snapshot as bootable `@` / `@home`.
+4. Mount installed ext4 `/boot`; extract matching `boot.tar.zst`.
+5. Mount installed ESP; extract matching `esp.tar.zst`.
+6. Run `grub-install` only if restored bootloader files are missing; reboot is manual.
 
-Full scripts when AIFS ships the feature; ISO keeps partition defaults until asked.
+ISO keeps partition defaults and still owns the live GRUB/desktop launcher that starts this command.
 
 ## Confidence (as of save)
 

@@ -1,7 +1,12 @@
-"""Grant / revoke local desktop users access to the MarvinOS local API token.
+"""Grant / revoke desktop users access to the MarvinOS local API token.
 
 ACL on token files + config dir, and membership in the ``marvinos`` group so
 the user can connect to the File API Unix socket.
+
+Users are resolved through NSS, so local accounts and directory accounts
+published by a Debian identity stack both work. Setup still enrolls local
+``/etc/passwd`` users. Directory users are granted on first interactive login
+or with ``marvinos-peer allow-desktop-user``.
 
 Enrollment paths:
   - ``marvinos-setup`` / ``install-systemd.sh`` (SUDO_USER, env list, or
@@ -98,15 +103,54 @@ def validate_desktop_username(name: str) -> str:
     try:
         pw = pwd.getpwnam(user)
     except KeyError as exc:
-        raise ValueError(f"no such local user: {user}") from exc
-    # Debian regular users are typically uid >= 1000.
+        raise ValueError(f"no such user: {user}") from exc
+    canonical = str(pw.pw_name or user).strip() or user
+    if canonical in _SYSTEM_NAMES or canonical.startswith("_"):
+        raise ValueError(f"refusing desktop grant for system/invalid user: {canonical!r}")
+    # Debian regular users are typically uid >= 1000. Directory-mapped uids are higher.
     if pw.pw_uid < 1000:
-        raise ValueError(f"refusing desktop grant for system uid {pw.pw_uid}: {user}")
-    return user
+        raise ValueError(f"refusing desktop grant for system uid {pw.pw_uid}: {canonical}")
+    return canonical
 
 
 def _run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=10.0)
+
+
+def _acl_subjects(username: str) -> list[str]:
+    """ACL subject specs for a user: numeric uid first, then the NSS name."""
+    subjects: list[str] = []
+    try:
+        uid = int(pwd.getpwnam(username).pw_uid)
+        subjects.append(f"u:{uid}")
+    except KeyError:
+        uid = None
+    name = (username or "").strip()
+    if name and (uid is None or name != str(uid)):
+        subjects.append(f"u:{name}")
+    return subjects
+
+
+def _set_user_acl(path: Path, username: str, perms: str, *, recursive: bool = False, default: bool = False) -> None:
+    for subject in _acl_subjects(username):
+        cmd = ["setfacl"]
+        if recursive:
+            cmd.append("-R")
+        if default:
+            cmd.append("-d")
+        cmd.extend(["-m", f"{subject}:{perms}", str(path)])
+        _run(cmd)
+
+
+def _clear_user_acl(path: Path, username: str, *, recursive: bool = False, default: bool = False) -> None:
+    for subject in _acl_subjects(username):
+        cmd = ["setfacl"]
+        if recursive:
+            cmd.append("-R")
+        if default:
+            cmd.append("-d")
+        cmd.extend(["-x", subject, str(path)])
+        _run(cmd)
 
 
 def _ensure_group_member(username: str, group: str = DEFAULT_SERVICE_USER) -> None:
@@ -114,6 +158,14 @@ def _ensure_group_member(username: str, group: str = DEFAULT_SERVICE_USER) -> No
         grp.getgrnam(group)
     except KeyError:
         _run(["groupadd", "--system", group])
+    try:
+        members = set(grp.getgrnam(group).gr_mem)
+        if username in members:
+            return
+    except KeyError:
+        pass
+    # gpasswd can add NSS users to a local group. usermod often cannot.
+    _run(["gpasswd", "-a", username, group])
     try:
         members = set(grp.getgrnam(group).gr_mem)
         if username in members:
@@ -138,21 +190,21 @@ def grant_desktop_user(username: str) -> str:
 
     cfg = config_dir_for_acl()
     cfg.mkdir(parents=True, exist_ok=True)
-    _run(["setfacl", "-R", "-m", f"u:{user}:rwX", str(cfg)])
-    _run(["setfacl", "-R", "-d", "-m", f"u:{user}:rwX", str(cfg)])
+    _set_user_acl(cfg, user, "rwX", recursive=True)
+    _set_user_acl(cfg, user, "rwX", recursive=True, default=True)
     logs = logs_dir_for_acl()
     if logs.is_dir():
-        _run(["setfacl", "-R", "-m", f"u:{user}:rX", str(logs)])
+        _set_user_acl(logs, user, "rX", recursive=True)
 
     for path in token_paths_for_acl():
         if path.is_file():
-            _run(["setfacl", "-m", f"u:{user}:r", str(path)])
+            _set_user_acl(path, user, "r")
 
     _ensure_group_member(user)
     sock = file_api_sock_path()
     if os.path.exists(sock):
-        _run(["setfacl", "-m", f"u:{user}:rw", sock])
-        _run(["setfacl", "-m", f"u:{user}:rwX", str(Path(sock).parent)])
+        _set_user_acl(Path(sock), user, "rw")
+        _set_user_acl(Path(sock).parent, user, "rwX")
     return user
 
 
@@ -164,9 +216,10 @@ def revoke_desktop_user(username: str, *, force: bool = False) -> str:
     if not user:
         raise ValueError("username required")
     try:
-        pwd.getpwnam(user)
+        pw = pwd.getpwnam(user)
     except KeyError as exc:
-        raise ValueError(f"no such local user: {user}") from exc
+        raise ValueError(f"no such user: {user}") from exc
+    user = str(pw.pw_name or user).strip() or user
 
     setup_user = (os.environ.get("MARVINOS_SETUP_USER") or "").strip()
     if not force and setup_user and user == setup_user:
@@ -178,17 +231,17 @@ def revoke_desktop_user(username: str, *, force: bool = False) -> str:
     if _have_setfacl():
         cfg = config_dir_for_acl()
         if cfg.exists():
-            _run(["setfacl", "-R", "-x", f"u:{user}", str(cfg)])
-            _run(["setfacl", "-R", "-d", "-x", f"u:{user}", str(cfg)])
+            _clear_user_acl(cfg, user, recursive=True)
+            _clear_user_acl(cfg, user, recursive=True, default=True)
         logs = logs_dir_for_acl()
         if logs.is_dir():
-            _run(["setfacl", "-R", "-x", f"u:{user}", str(logs)])
+            _clear_user_acl(logs, user, recursive=True)
         for path in token_paths_for_acl():
             if path.is_file():
-                _run(["setfacl", "-x", f"u:{user}", str(path)])
+                _clear_user_acl(path, user)
         sock = file_api_sock_path()
         if os.path.exists(sock):
-            _run(["setfacl", "-x", f"u:{user}", sock])
+            _clear_user_acl(Path(sock), user)
 
     _remove_group_member(user)
     return user
@@ -224,6 +277,13 @@ def list_desktop_users() -> list[str]:
             continue
         name = parts[1].strip()
         perms = parts[2].split("\t", 1)[0].strip()
+        if not name or name in _SYSTEM_NAMES:
+            continue
+        if name.isdigit():
+            try:
+                name = pwd.getpwuid(int(name)).pw_name
+            except (KeyError, ValueError):
+                continue
         if not name or name in _SYSTEM_NAMES:
             continue
         if perms[:1] == "r" or "r" in perms[:3]:

@@ -31,10 +31,68 @@ def sidecar_path_for(file_path: Path) -> Path:
     return file_path.parent / f".{file_path.name}{SIDECAR_SUFFIX}"
 
 
+def companion_path_for_sidecar(sidecar_path: Path) -> Path | None:
+    """Return the content file that a `.<name>.marvinos.json` sidecar belongs to."""
+    name = sidecar_path.name
+    if not name.startswith(".") or not name.endswith(SIDECAR_SUFFIX):
+        return None
+    content_name = name[1 : -len(SIDECAR_SUFFIX)]
+    if not content_name:
+        return None
+    return sidecar_path.parent / content_name
+
+
+def path_is_index_supported(
+    path: Path,
+    scan_roots: list[Path],
+    *,
+    exclusions: set[str],
+    exclude_hidden: bool = True,
+    path_prefixes: list[str] | None = None,
+) -> bool:
+    """True when `path` lives in a directory MarvinOS indexes."""
+    from marvinos_common.util import should_exclude
+
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    under_root = False
+    for root in scan_roots:
+        try:
+            base = root.resolve() if root.exists() else root
+            resolved.relative_to(base)
+            under_root = True
+            break
+        except (OSError, ValueError):
+            continue
+    if not under_root:
+        return False
+    return not should_exclude(
+        path,
+        exclusions,
+        exclude_hidden=exclude_hidden,
+        path_prefixes=path_prefixes,
+    )
+
+
+def drop_sidecar(file_path: Path) -> bool:
+    """Remove the hidden sidecar next to `file_path`, if present."""
+    target = sidecar_path_for(file_path)
+    try:
+        target.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
 def read_sidecar(
     sidecar_path: Path,
     *,
     expected_sha256: str | None = None,
+    expected_model: str | None = None,
 ) -> dict[str, Any] | None:
     """Load and validate a JSON embedding sidecar, returning None if invalid."""
     if not sidecar_path.is_file():
@@ -49,6 +107,8 @@ def read_sidecar(
     if not digest:
         return None
     if expected_sha256 and digest != expected_sha256.strip().lower():
+        return None
+    if expected_model and str(data.get("model") or "").strip() != expected_model.strip():
         return None
     chunks = data.get("chunks")
     if not isinstance(chunks, list) or not chunks:
@@ -117,6 +177,7 @@ def read_vision_sidecar(
     file_path: Path,
     *,
     expected_sha256: str | None = None,
+    expected_model: str | None = None,
 ) -> dict[str, Any] | None:
     """Load and validate vision metadata from `.<filename>.marvinos.json`."""
     sidecar_path = sidecar_path_for(file_path)
@@ -131,7 +192,13 @@ def read_vision_sidecar(
     if expected_sha256 and str(data.get("sha256") or "") != expected_sha256:
         return None
     vision = data.get("vision")
-    if not isinstance(vision, dict) or not vision.get("image_description"):
+    if not isinstance(vision, dict):
+        return None
+    if expected_model and str(vision.get("model") or "").strip() != expected_model.strip():
+        return None
+    from marvinos_common.vision_text import is_real_vision_description
+
+    if not is_real_vision_description(str(vision.get("image_description") or "")):
         return None
     return vision
 
@@ -157,6 +224,10 @@ def write_vision_sidecar(
                 payload = existing
         except (OSError, ValueError):
             payload = {}
+    from marvinos_common.vision_text import is_real_vision_description
+
+    if not is_real_vision_description(image_description):
+        raise ValueError("vision sidecar requires a real image description")
     payload.setdefault("schema_version", SIDECAR_SCHEMA_VERSION)
     payload["sha256"] = sha256
     payload["filename"] = file_path.name
@@ -201,6 +272,7 @@ def find_matching_sidecar(
     *,
     known_sidecar_paths: list[str] | None = None,
     sibling_file_paths: list[str] | None = None,
+    expected_model: str | None = None,
 ) -> tuple[Path, dict[str, Any]] | None:
     """Locate a valid JSON sidecar whose sha256 matches `sha256`."""
     candidates: list[Path] = [sidecar_path_for(file_path)]
@@ -217,7 +289,7 @@ def find_matching_sidecar(
         if key in seen:
             continue
         seen.add(key)
-        data = read_sidecar(cand, expected_sha256=sha256)
+        data = read_sidecar(cand, expected_sha256=sha256, expected_model=expected_model)
         if data is not None:
             return cand, data
     return None

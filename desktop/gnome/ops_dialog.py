@@ -112,6 +112,7 @@ def show_ops_dialog(
     fetch_insights,
     fetch_log,
     notify=None,
+    ask_chat=None,
 ) -> Adw.Window:
     """Open the Ops Insights window.
 
@@ -133,6 +134,13 @@ def show_ops_dialog(
     header.pack_start(clear_health_btn)
     copy_btn = Gtk.Button(label="Copy report")
     header.pack_start(copy_btn)
+    ask_btn = Gtk.Button(label="Ask Chat about this failure")
+    ask_btn.set_tooltip_text("Open Chat in host-diagnosis mode with a redacted service bundle")
+    header.pack_start(ask_btn)
+    if ask_chat:
+        ask_btn.connect("clicked", lambda *_: ask_chat(""))
+    else:
+        ask_btn.set_sensitive(False)
     close_btn = Gtk.Button(label="Close")
     close_btn.connect("clicked", lambda *_: win.close())
     header.pack_end(close_btn)

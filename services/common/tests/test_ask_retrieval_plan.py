@@ -3,13 +3,18 @@ from __future__ import annotations
 import unittest
 
 from marvinos_common.ask_retrieval_plan import (
+    WEB_RAG_CLARIFY,
     collapse_spelled_letters,
     flatten_subject_tokens,
+    heuristic_search_target,
+    is_search_choice_clarify,
+    parse_search_choice,
     plan_ask_retrieval,
     plan_ask_retrieval_fallback,
     question_entity_tokens,
     plan_from_mapping,
     spoken_acknowledgment,
+    web_research_query,
 )
 
 
@@ -154,6 +159,56 @@ class AskRetrievalPlanTests(unittest.TestCase):
             spoken_acknowledgment("grocery spending last month", plan),
             "I'll look through your files for grocery spending last month.",
         )
+
+    def test_public_linux_questions_are_web(self) -> None:
+        self.assertEqual(
+            heuristic_search_target("How has the adoption of Linux been?"),
+            ("web", False),
+        )
+        self.assertEqual(
+            heuristic_search_target("tell me the history of Linux"),
+            ("web", False),
+        )
+        self.assertEqual(
+            heuristic_search_target("Where is my Acme invoice?"),
+            ("rag", False),
+        )
+        self.assertEqual(
+            heuristic_search_target("Where has John Vincent worked?"),
+            ("rag", True),
+        )
+
+    def test_web_query_keeps_the_asked_adoption_facet(self) -> None:
+        query = web_research_query(
+            "How has the adoption of Linux been?",
+            subject_tokens=["linux", "adoption"],
+            semantic_query="linux adoption Linux adoption history",
+        )
+        self.assertEqual(query, "How has the adoption of Linux been?")
+        self.assertNotIn("history", query.lower())
+
+    def test_thin_web_follow_up_keeps_the_prior_subject(self) -> None:
+        query = web_research_query(
+            "tell me more",
+            subject_tokens=["linux"],
+            semantic_query="linux adoption",
+        )
+        self.assertIn("linux", query.lower())
+
+    def test_search_choice_question_names_local_files_and_the_internet(self) -> None:
+        self.assertEqual(
+            WEB_RAG_CLARIFY,
+            "Do you wish me to search local files, the internet, or both?",
+        )
+        self.assertTrue(is_search_choice_clarify(WEB_RAG_CLARIFY))
+        self.assertTrue(
+            is_search_choice_clarify(
+                "Do you want me to do a web search, a RAG search, or both?"
+            )
+        )
+        self.assertEqual(parse_search_choice("local files"), "rag")
+        self.assertEqual(parse_search_choice("the internet"), "web")
+        self.assertEqual(parse_search_choice("both"), "both")
 
 
 if __name__ == "__main__":

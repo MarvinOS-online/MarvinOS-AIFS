@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -19,7 +20,7 @@ except ImportError:  # pragma: no cover - optional speedup
 
 SEGMENT_PATH_MARKER = "::marvinos/part/"
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 11
 FACT_CARD_FUZZY_THRESHOLD = 0.9
 # After this many failed processing attempts a file is no longer requeued on scan.
 PROCESSING_FAILURE_LIMIT = 9
@@ -213,16 +214,33 @@ class _VisualEntityBucket:
             self.vectors.append(unit_vec)
             self.count += 1
 
-    def best_match(self, unit_query: Any) -> tuple[str, float] | None:
+    def best_match(
+        self,
+        unit_query: Any,
+        exclude_ids: set[str] | None = None,
+    ) -> tuple[str, float] | None:
         if self.count <= 0:
             return None
+        skip = exclude_ids or set()
         if _np is not None and self.matrix is not None:
             scores = self.matrix[: self.count] @ unit_query
-            idx = int(_np.argmax(scores))
-            return self.entity_ids[idx], float(scores[idx])
-        best_id: str | None = None
+            best_id: str | None = None
+            best_score = -1.0
+            for idx, eid in enumerate(self.entity_ids):
+                if eid in skip:
+                    continue
+                score = float(scores[idx])
+                if score > best_score:
+                    best_score = score
+                    best_id = eid
+            if best_id is None:
+                return None
+            return best_id, best_score
+        best_id = None
         best_score = -1.0
         for eid, vec in zip(self.entity_ids, self.vectors):
+            if eid in skip:
+                continue
             score = sum(a * b for a, b in zip(unit_query, vec))
             if score > best_score:
                 best_score = score
@@ -364,6 +382,28 @@ CREATE TABLE IF NOT EXISTS visual_entities (
 CREATE INDEX IF NOT EXISTS idx_visual_entities_file ON visual_entities(file_id);
 CREATE INDEX IF NOT EXISTS idx_visual_entities_entity ON visual_entities(entity_id);
 CREATE INDEX IF NOT EXISTS idx_visual_entities_kind ON visual_entities(kind);
+
+CREATE TABLE IF NOT EXISTS visual_entity_names (
+    entity_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS visual_entity_aliases (
+    entity_id TEXT PRIMARY KEY,
+    canonical_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS visual_entity_rejects (
+    file_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    bbox TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    new_entity_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (file_id, kind, bbox, entity_id)
+);
 
 CREATE TABLE IF NOT EXISTS self_writes (
     path TEXT PRIMARY KEY,
@@ -787,6 +827,12 @@ class FSIRepository:
                 self._migrate_to_v7(conn)
             if current < 8:
                 self._migrate_to_v8(conn)
+            if current < 9:
+                self._migrate_to_v9(conn)
+            if current < 10:
+                self._migrate_to_v10(conn)
+            if current < 11:
+                self._migrate_to_v11(conn)
             if current < SCHEMA_VERSION:
                 conn.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'",
@@ -796,6 +842,9 @@ class FSIRepository:
                 # Keep FTS shape correct even if schema_version was already bumped.
                 self._ensure_yaml_fts(conn)
                 self._ensure_visual_entities(conn)
+                self._ensure_visual_entity_names(conn)
+                self._ensure_visual_entity_aliases(conn)
+                self._ensure_visual_entity_rejects(conn)
                 self._ensure_self_writes(conn)
                 self._ensure_sync_tracking(conn)
 
@@ -1101,6 +1150,61 @@ class FSIRepository:
             CREATE INDEX IF NOT EXISTS idx_visual_entities_kind ON visual_entities(kind);
             """
         )
+
+    def _ensure_visual_entity_names(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS visual_entity_names (
+                entity_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        self._ensure_visual_entity_aliases(conn)
+        self._ensure_visual_entity_rejects(conn)
+
+    def _migrate_to_v9(self, conn: sqlite3.Connection) -> None:
+        """User-assigned names for person and object clusters."""
+        self._ensure_visual_entity_names(conn)
+
+    def _ensure_visual_entity_aliases(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS visual_entity_aliases (
+                entity_id TEXT PRIMARY KEY,
+                canonical_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_visual_entity_aliases_canonical
+                ON visual_entity_aliases(canonical_id);
+            """
+        )
+
+    def _migrate_to_v10(self, conn: sqlite3.Connection) -> None:
+        """Merged person/object IDs keep pointing at the surviving cluster."""
+        self._ensure_visual_entity_aliases(conn)
+
+    def _ensure_visual_entity_rejects(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS visual_entity_rejects (
+                file_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                bbox TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                new_entity_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (file_id, kind, bbox, entity_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_visual_entity_rejects_file
+                ON visual_entity_rejects(file_id);
+            """
+        )
+
+    def _migrate_to_v11(self, conn: sqlite3.Connection) -> None:
+        """Photos marked as mismatches stay off the rejected cluster."""
+        self._ensure_visual_entity_rejects(conn)
 
     def _table_columns(self, conn: sqlite3.Connection, table: str) -> set[str]:
         rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
@@ -1494,7 +1598,7 @@ class FSIRepository:
             if exclude_id is not None:
                 exclude_sql = " AND id != ?"
                 params.append(int(exclude_id))
-            row = conn.execute(
+            rows = conn.execute(
                 f"""
                 SELECT * FROM files
                 WHERE deleted = 0
@@ -1511,11 +1615,17 @@ class FSIRepository:
                   COALESCE(hidden_duplicate, 0) ASC,
                   updated_at DESC,
                   id ASC
-                LIMIT 1
+                LIMIT 20
                 """,
                 params,
-            ).fetchone()
-            return self._row_to_file(row) if row else None  # type: ignore[arg-type]
+            ).fetchall()
+            from marvinos_common.vision_text import is_real_vision_description
+
+            for row in rows:
+                donor = self._row_to_file(row)
+                if donor and is_real_vision_description(donor.image_description):
+                    return donor
+            return None
 
     @staticmethod
     def _vision_incomplete_sql(*, alias: str = "s") -> str:
@@ -1627,10 +1737,9 @@ class FSIRepository:
         donor = self.get_by_id(int(donor_id))
         if not donor or not digest:
             return 0
-        if not (
-            (donor.image_description and str(donor.image_description).strip())
-            or (donor.fact_card and str(donor.fact_card).strip())
-        ):
+        from marvinos_common.vision_text import is_real_vision_description
+
+        if not is_real_vision_description(donor.image_description):
             return 0
         entities = self.list_visual_entities_for_file(int(donor_id))
         copied_entities = [
@@ -1968,11 +2077,16 @@ class FSIRepository:
                 ).fetchone()
             return self._row_to_file(row)
 
-    def get_by_id(self, file_id: int) -> FileRecord | None:
+    def get_by_id(self, file_id: int, include_deleted: bool = False) -> FileRecord | None:
         with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM files WHERE id = ? AND deleted = 0", (file_id,)
-            ).fetchone()
+            if include_deleted:
+                row = conn.execute(
+                    "SELECT * FROM files WHERE id = ?", (file_id,)
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM files WHERE id = ? AND deleted = 0", (file_id,)
+                ).fetchone()
             return self._row_to_file(row)
 
     def mark_deleted(self, path: str) -> None:
@@ -2030,18 +2144,22 @@ class FSIRepository:
                 (now, pref, f"{pref}/%"),
             )
             return int(cur.rowcount or 0)
-            # Orphan segment rows keyed by synthetic path prefix.
-            conn.execute(
+
+    def cancel_jobs_under_prefix(self, prefix: str) -> int:
+        """Drop queued work for a folder that left the indexed tree."""
+        pref = (prefix or "").rstrip("/")
+        if not pref:
+            return 0
+        with self.connect() as conn:
+            cur = conn.execute(
                 """
-                UPDATE files
-                SET deleted = 1,
-                    processing_status = 'deleted',
-                    rag_status = 'skipped',
-                    updated_at = ?
-                WHERE path LIKE ?
+                DELETE FROM jobs
+                WHERE status IN ('pending', 'processing')
+                  AND (path = ? OR path LIKE ?)
                 """,
-                (utc_now(), f"{path}{SEGMENT_PATH_MARKER}%"),
+                (pref, f"{pref}/%"),
             )
+            return int(cur.rowcount or 0)
 
     def list_segments(self, parent_id: int) -> list[FileRecord]:
         with self.connect() as conn:
@@ -2149,6 +2267,8 @@ class FSIRepository:
         filename_only: bool = True,
         fuzzy_subjects_keywords: bool = True,
         fuzzy_threshold: float = FACT_CARD_FUZZY_THRESHOLD,
+        path_prefix: str | None = None,
+        path_exact: str | None = None,
     ) -> list[tuple[FileRecord, float]]:
         tokens = _fts_tokens(query)
         if not tokens:
@@ -2171,6 +2291,9 @@ class FSIRepository:
                 placeholders = ",".join("?" for _ in allowed)
                 type_clause = f" AND files.content_type IN ({placeholders})"
                 type_params = allowed
+        path_clause, path_params = self._path_scope_sql(
+            "files.path", path_prefix=path_prefix, path_exact=path_exact
+        )
         with self.connect() as conn:
             try:
                 rows = conn.execute(
@@ -2182,10 +2305,11 @@ class FSIRepository:
                       AND COALESCE(files.hidden_duplicate, 0) = 0
                       AND files.parent_id IS NULL
                       {type_clause}
+                      {path_clause}
                     ORDER BY score
                     LIMIT ? OFFSET ?
                     """,
-                    (fts_query, *type_params, fetch_limit, offset),
+                    (fts_query, *type_params, *path_params, fetch_limit, offset),
                 ).fetchall()
             except sqlite3.OperationalError:
                 # Fall back to OR if MATCH syntax fails
@@ -2202,10 +2326,11 @@ class FSIRepository:
                       AND COALESCE(files.hidden_duplicate, 0) = 0
                       AND files.parent_id IS NULL
                       {type_clause}
+                      {path_clause}
                     ORDER BY score
                     LIMIT ? OFFSET ?
                     """,
-                    (fts_query, *type_params, fetch_limit, offset),
+                    (fts_query, *type_params, *path_params, fetch_limit, offset),
                 ).fetchall()
             results: list[tuple[FileRecord, float]] = []
             for row in rows:
@@ -2246,6 +2371,8 @@ class FSIRepository:
         query: str,
         limit: int = 50,
         content_types: set[str] | frozenset[str] | None = None,
+        path_prefix: str | None = None,
+        path_exact: str | None = None,
     ) -> list[FileRecord]:
         """Find files whose filename contains query tokens (for ranking boost).
 
@@ -2266,6 +2393,9 @@ class FSIRepository:
                 placeholders = ",".join("?" for _ in allowed)
                 type_clause = f" AND content_type IN ({placeholders})"
                 params.extend(allowed)
+        path_clause, path_params = self._path_scope_sql(
+            "path", path_prefix=path_prefix, path_exact=path_exact
+        )
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
@@ -2275,12 +2405,75 @@ class FSIRepository:
                   AND parent_id IS NULL
                   AND ({clauses})
                   {type_clause}
+                  {path_clause}
                 ORDER BY modified_time DESC
                 LIMIT ?
                 """,
-                [*params, limit],
+                [*params, *path_params, limit],
             ).fetchall()
             return [self._row_to_file(r) for r in rows if r]  # type: ignore
+
+    def _path_scope_sql(
+        self,
+        column: str,
+        *,
+        path_prefix: str | None = None,
+        path_exact: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        exact = (path_exact or "").strip()
+        if exact:
+            return f" AND {column} = ?", [exact]
+        prefix = (path_prefix or "").strip().rstrip("/")
+        if not prefix:
+            return "", []
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return (
+            f" AND ({column} = ? OR {column} LIKE ? ESCAPE '\\')",
+            [prefix, escaped + "/%"],
+        )
+
+    def path_has_indexed_children(self, path: str) -> bool:
+        prefix = (path or "").strip().rstrip("/")
+        if not prefix:
+            return False
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM files
+                WHERE deleted = 0 AND path LIKE ? ESCAPE '\\'
+                LIMIT 1
+                """,
+                (escaped + "/%",),
+            ).fetchone()
+            return row is not None
+
+    def list_file_ids_under_path(self, path: str, *, directory: bool) -> list[int]:
+        target = (path or "").strip()
+        if not target:
+            return []
+        with self.connect() as conn:
+            if directory:
+                prefix = target.rstrip("/")
+                escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                rows = conn.execute(
+                    """
+                    SELECT id FROM files
+                    WHERE deleted = 0
+                      AND parent_id IS NULL
+                      AND (path = ? OR path LIKE ? ESCAPE '\\')
+                    """,
+                    (prefix, escaped + "/%"),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id FROM files
+                    WHERE deleted = 0 AND parent_id IS NULL AND path = ?
+                    """,
+                    (target,),
+                ).fetchall()
+            return [int(row["id"]) for row in rows if row and row["id"] is not None]
 
     def list_pending_rag(self, limit: int = 50) -> list[FileRecord]:
         """Pending/stale immediately; errors only after a short backoff.
@@ -2411,6 +2604,56 @@ class FSIRepository:
             )
             return int(cur.rowcount or 0) > 0
 
+    def requeue_stub_vision(self, *, limit: int = 100000) -> int:
+        """Return indexed images that only have cheap media metadata to the vision queue."""
+        from marvinos_common.vision_text import is_real_vision_description
+
+        remaining = max(1, int(limit))
+        updated = 0
+        last_id = 0
+        note = "vision requeue: indexed row only had media metadata"
+        with self.connect() as conn:
+            while remaining > 0:
+                rows = conn.execute(
+                    """
+                    SELECT id, image_description FROM files
+                    WHERE deleted = 0
+                      AND parent_id IS NULL
+                      AND content_type = 'image'
+                      AND processing_status IN ('indexed', 'unchanged')
+                      AND id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (last_id, min(1000, remaining)),
+                ).fetchall()
+                if not rows:
+                    break
+                last_id = int(rows[-1]["id"])
+                remaining -= len(rows)
+                ids = [
+                    int(row["id"])
+                    for row in rows
+                    if row and row["id"] is not None
+                    and not is_real_vision_description(row["image_description"])
+                ]
+                if not ids:
+                    continue
+                now = utc_now()
+                placeholders = ",".join("?" for _ in ids)
+                cur = conn.execute(
+                    f"""
+                    UPDATE files
+                    SET processing_status = 'pending_vision',
+                        processing_error = ?,
+                        updated_at = ?
+                    WHERE id IN ({placeholders})
+                    """,
+                    [note, now, *ids],
+                )
+                updated += int(cur.rowcount or 0)
+            return updated
+
     def requeue_vision(self, file_id: int, *, note: str | None = None) -> bool:
         """Return a processing_vision claim to pending so another worker can take it."""
         with self.connect() as conn:
@@ -2502,6 +2745,17 @@ class FSIRepository:
         file_id: int,
         entities: list[dict[str, Any]],
     ) -> None:
+        resolved = []
+        for ent in entities:
+            item = dict(ent)
+            item["entity_id"] = self.apply_visual_entity_reject(
+                file_id,
+                str(ent.get("kind") or ""),
+                ent.get("bbox"),
+                self.resolve_visual_entity_id(str(ent.get("entity_id") or "")),
+            )
+            resolved.append(item)
+        entities = resolved
         now = utc_now()
         with self.connect() as conn:
             conn.execute("DELETE FROM visual_entities WHERE file_id = ?", (file_id,))
@@ -2624,6 +2878,7 @@ class FSIRepository:
         *,
         threshold: float,
         exclude_file_id: int | None = None,
+        exclude_entity_ids: set[str] | None = None,
     ) -> tuple[str, float] | None:
         """Return (entity_id, score) for best cosine match at/above threshold."""
         if not embedding:
@@ -2633,17 +2888,18 @@ class FSIRepository:
             return None
         dim = int(unit_q.shape[0]) if _np is not None else len(unit_q)
         buckets = self._ensure_ve_cache_loaded(kind)
+        skip = {self.resolve_visual_entity_id(eid) for eid in (exclude_entity_ids or set()) if eid}
         with self._ve_cache_lock:
             bucket = buckets.get(dim)
             if bucket is None or bucket.count <= 0:
                 return None
-            hit = bucket.best_match(unit_q)
+            hit = bucket.best_match(unit_q, skip)
         if hit is None:
             return None
         best_id, best_score = hit
         if best_score < threshold:
             return None
-        return best_id, best_score
+        return self.resolve_visual_entity_id(best_id), best_score
 
     def files_sharing_entity_ids(
         self,
@@ -2686,6 +2942,428 @@ class FSIRepository:
                 params,
             ).fetchall()
             return [self._row_to_file(r) for r in rows if r]  # type: ignore
+
+    def list_visual_detections(self, kind: str | None = None) -> list[dict[str, Any]]:
+        """Live person/object detections joined to readable file rows."""
+        params: list[Any] = []
+        kind_clause = ""
+        if kind:
+            kind_clause = " AND ve.kind = ?"
+            params.append(kind)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT ve.id, ve.file_id, ve.entity_id, ve.kind, ve.label, ve.bbox,
+                       ve.quality, f.path, f.filename
+                FROM visual_entities ve
+                JOIN files f ON f.id = ve.file_id
+                WHERE f.deleted = 0
+                  AND f.parent_id IS NULL
+                  AND COALESCE(f.hidden_duplicate, 0) = 0
+                  {kind_clause}
+                ORDER BY ve.quality DESC, ve.id ASC
+                """,
+                params,
+            ).fetchall()
+        aliases = self.visual_entity_alias_map()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            entity_id = str(item.get("entity_id") or "")
+            if entity_id in aliases:
+                item["entity_id"] = aliases[entity_id]
+            if item.get("bbox"):
+                try:
+                    item["bbox"] = json.loads(item["bbox"])
+                except (TypeError, json.JSONDecodeError):
+                    item["bbox"] = None
+            out.append(item)
+        return out
+
+    def list_visual_detection_embeddings(self, kind: str | None = None) -> dict[int, list[float]]:
+        """Live detection embeddings keyed by detection id, with merged IDs resolved."""
+        params: list[Any] = []
+        kind_clause = ""
+        if kind:
+            kind_clause = " AND ve.kind = ?"
+            params.append(kind)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT ve.id, ve.embedding
+                FROM visual_entities ve
+                JOIN files f ON f.id = ve.file_id
+                WHERE f.deleted = 0
+                  AND f.parent_id IS NULL
+                  AND COALESCE(f.hidden_duplicate, 0) = 0
+                  {kind_clause}
+                """,
+                params,
+            ).fetchall()
+        out: dict[int, list[float]] = {}
+        for row in rows:
+            vec = decode_embedding(row["embedding"])
+            if vec:
+                out[int(row["id"])] = vec
+        return out
+
+    def get_visual_detection(self, detection_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT ve.id, ve.file_id, ve.entity_id, ve.kind, ve.label, ve.bbox,
+                       ve.quality, f.path, f.filename, f.deleted
+                FROM visual_entities ve
+                JOIN files f ON f.id = ve.file_id
+                WHERE ve.id = ?
+                """,
+                (int(detection_id),),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        if item.get("bbox"):
+            try:
+                item["bbox"] = json.loads(item["bbox"])
+            except (TypeError, json.JSONDecodeError):
+                item["bbox"] = None
+        return item
+
+    def get_visual_entity_name(self, entity_id: str) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT name FROM visual_entity_names WHERE entity_id = ?",
+                (entity_id,),
+            ).fetchone()
+        if not row:
+            return None
+        name = str(row["name"] or "").strip()
+        return name or None
+
+    def list_visual_entity_names(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT entity_id, name FROM visual_entity_names"
+            ).fetchall()
+        return {
+            str(row["entity_id"]): str(row["name"]).strip()
+            for row in rows
+            if str(row["name"] or "").strip()
+        }
+
+    def set_visual_entity_name(self, entity_id: str, name: str) -> None:
+        cleaned = (name or "").strip()
+        if not entity_id or not cleaned:
+            raise ValueError("entity_id and name are required")
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO visual_entity_names(entity_id, name, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    name = excluded.name,
+                    updated_at = excluded.updated_at
+                """,
+                (entity_id, cleaned, utc_now()),
+            )
+
+    def clear_visual_entity_name(self, entity_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM visual_entity_names WHERE entity_id = ?",
+                (entity_id,),
+            )
+
+    def resolve_visual_entity_id(self, entity_id: str) -> str:
+        current = (entity_id or "").strip()
+        if not current:
+            return current
+        return self.visual_entity_alias_map().get(current, current)
+
+    def visual_entity_alias_map(self) -> dict[str, str]:
+        """Map every merged ID to the surviving cluster, following alias chains."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT entity_id, canonical_id FROM visual_entity_aliases"
+            ).fetchall()
+        raw = {
+            str(row["entity_id"] or "").strip(): str(row["canonical_id"] or "").strip()
+            for row in rows
+            if str(row["entity_id"] or "").strip()
+        }
+        resolved: dict[str, str] = {}
+        for start in raw:
+            current = start
+            seen: set[str] = set()
+            while current in raw and current not in seen:
+                seen.add(current)
+                nxt = raw[current]
+                if not nxt or nxt == current:
+                    break
+                current = nxt
+            resolved[start] = current
+        return resolved
+
+    def visual_entity_kind(self, entity_id: str) -> str | None:
+        canonical = self.resolve_visual_entity_id(entity_id)
+        if not canonical:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT kind FROM visual_entities WHERE entity_id = ? LIMIT 1",
+                (canonical,),
+            ).fetchone()
+        if not row:
+            return None
+        return str(row["kind"] or "") or None
+
+    def invalidate_visual_entity_cache(self) -> None:
+        with self._ve_cache_lock:
+            self._ve_cache.clear()
+
+    def merge_visual_entity_ids(self, entity_ids: list[str]) -> dict[str, Any]:
+        """Point every selected cluster at one surviving ID."""
+        ids = []
+        for raw in entity_ids:
+            eid = self.resolve_visual_entity_id(str(raw or "").strip())
+            if eid and eid not in ids:
+                ids.append(eid)
+        if len(ids) < 2:
+            raise ValueError("Select at least two different IDs")
+        with self.connect() as conn:
+            counts: dict[str, int] = {}
+            kinds: dict[str, str] = {}
+            for eid in ids:
+                row = conn.execute(
+                    """
+                    SELECT kind, COUNT(*) AS n
+                    FROM visual_entities
+                    WHERE entity_id = ?
+                    GROUP BY kind
+                    """,
+                    (eid,),
+                ).fetchone()
+                if not row:
+                    raise ValueError(f"Unknown cluster {eid}")
+                kinds[eid] = str(row["kind"])
+                counts[eid] = int(row["n"])
+            if len(set(kinds.values())) != 1:
+                raise ValueError("Only clusters of the same kind can be merged")
+            canonical = sorted(ids, key=lambda eid: (-counts[eid], eid))[0]
+            others = [eid for eid in ids if eid != canonical]
+            now = utc_now()
+            file_ids: set[int] = set()
+            for eid in ids:
+                for row in conn.execute(
+                    "SELECT DISTINCT file_id FROM visual_entities WHERE entity_id = ?",
+                    (eid,),
+                ):
+                    file_ids.add(int(row["file_id"]))
+            for eid in others:
+                conn.execute(
+                    "UPDATE visual_entities SET entity_id = ?, updated_at = ? WHERE entity_id = ?",
+                    (canonical, now, eid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO visual_entity_aliases(entity_id, canonical_id, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(entity_id) DO UPDATE SET
+                        canonical_id = excluded.canonical_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    (eid, canonical, now),
+                )
+                conn.execute(
+                    """
+                    UPDATE visual_entity_aliases
+                    SET canonical_id = ?, updated_at = ?
+                    WHERE canonical_id = ?
+                    """,
+                    (canonical, now, eid),
+                )
+            names = {
+                str(row["entity_id"]): str(row["name"]).strip()
+                for row in conn.execute(
+                    f"SELECT entity_id, name FROM visual_entity_names WHERE entity_id IN ({','.join('?' for _ in ids)})",
+                    ids,
+                )
+                if str(row["name"] or "").strip()
+            }
+        self.invalidate_visual_entity_cache()
+        kept_name = names.get(canonical) or next((names[eid] for eid in others if eid in names), "")
+        if kept_name:
+            self.set_visual_entity_name(canonical, kept_name)
+        for eid in others:
+            self.clear_visual_entity_name(eid)
+        return {
+            "canonical_id": canonical,
+            "merged_ids": others,
+            "kind": kinds[canonical],
+            "name": kept_name,
+            "file_ids": sorted(file_ids),
+        }
+
+    @staticmethod
+    def _bbox_tuple(raw: Any) -> tuple[float, float, float, float] | None:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError:
+                return None
+        if not isinstance(raw, (list, tuple)) or len(raw) < 4:
+            return None
+        try:
+            return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _bbox_iou(cls, left: Any, right: Any) -> float:
+        a = cls._bbox_tuple(left)
+        b = cls._bbox_tuple(right)
+        if a is None or b is None:
+            return 0.0
+        ax, ay, aw, ah = a
+        bx, by, bw, bh = b
+        if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+            return 0.0
+        ix1 = max(ax, bx)
+        iy1 = max(ay, by)
+        ix2 = min(ax + aw, bx + bw)
+        iy2 = min(ay + ah, by + bh)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        union = aw * ah + bw * bh - inter
+        return inter / union if union > 0 else 0.0
+
+    @staticmethod
+    def _bbox_key(raw: Any) -> str:
+        parsed = FSIRepository._bbox_tuple(raw)
+        if parsed is None:
+            return ""
+        return json.dumps([round(v, 5) for v in parsed])
+
+    def apply_visual_entity_reject(
+        self,
+        file_id: int,
+        kind: str,
+        bbox: Any,
+        entity_id: str,
+    ) -> str:
+        assigned = self.resolve_visual_entity_id(entity_id)
+        if not assigned or not kind:
+            return assigned
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT bbox, entity_id, new_entity_id
+                FROM visual_entity_rejects
+                WHERE file_id = ? AND kind = ?
+                """,
+                (int(file_id), kind),
+            ).fetchall()
+        best_iou = 0.0
+        replacement = ""
+        for row in rows:
+            rejected = self.resolve_visual_entity_id(str(row["entity_id"] or ""))
+            if rejected != assigned:
+                continue
+            iou = self._bbox_iou(bbox, row["bbox"])
+            if iou >= 0.5 and iou >= best_iou:
+                best_iou = iou
+                replacement = self.resolve_visual_entity_id(str(row["new_entity_id"] or ""))
+        return replacement or assigned
+
+    def split_visual_detections(
+        self,
+        entity_id: str,
+        detection_ids: list[int],
+        *,
+        threshold: float,
+    ) -> dict[str, Any]:
+        """Move checked detections off this cluster and remember the rejection."""
+        canonical = self.resolve_visual_entity_id(entity_id)
+        wanted = []
+        for raw in detection_ids:
+            try:
+                det_id = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if det_id not in wanted:
+                wanted.append(det_id)
+        if not wanted:
+            raise ValueError("Check at least one mismatch")
+        moved: list[dict[str, Any]] = []
+        file_ids: set[int] = set()
+        now = utc_now()
+        for det_id in wanted:
+            det = self.get_visual_detection(det_id)
+            if not det or int(det.get("deleted") or 0):
+                raise ValueError(f"Unknown detection {det_id}")
+            current = self.resolve_visual_entity_id(str(det.get("entity_id") or ""))
+            if current != canonical:
+                raise ValueError("Every checked photo must belong to this ID")
+            kind = str(det.get("kind") or "")
+            with self.connect() as conn:
+                row = conn.execute(
+                    "SELECT embedding FROM visual_entities WHERE id = ?",
+                    (det_id,),
+                ).fetchone()
+            embedding = decode_embedding(row["embedding"]) if row else []
+            matched = self.match_visual_entity(
+                kind,
+                list(embedding or []),
+                threshold=threshold,
+                exclude_entity_ids={canonical},
+            )
+            if matched:
+                new_id = matched[0]
+            else:
+                digest = hashlib.sha1(
+                    f"split:{det_id}:{canonical}".encode()
+                ).hexdigest()[:10]
+                prefix = "person_" if kind == "person" else "object_"
+                new_id = f"{prefix}{digest}"
+            bbox_key = self._bbox_key(det.get("bbox"))
+            with self.connect() as conn:
+                conn.execute(
+                    "UPDATE visual_entities SET entity_id = ?, updated_at = ? WHERE id = ?",
+                    (new_id, now, det_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO visual_entity_rejects(
+                        file_id, kind, bbox, entity_id, new_entity_id, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_id, kind, bbox, entity_id) DO UPDATE SET
+                        new_entity_id = excluded.new_entity_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        int(det["file_id"]),
+                        kind,
+                        bbox_key,
+                        canonical,
+                        new_id,
+                        now,
+                    ),
+                )
+            self.invalidate_visual_entity_cache()
+            file_ids.add(int(det["file_id"]))
+            moved.append(
+                {
+                    "detection_id": det_id,
+                    "file_id": int(det["file_id"]),
+                    "from_id": canonical,
+                    "entity_id": new_id,
+                    "path": det.get("path"),
+                }
+            )
+        return {
+            "entity_id": canonical,
+            "moved": moved,
+            "file_ids": sorted(file_ids),
+        }
 
     def list_pending_rag_deletes(self, limit: int = 50) -> list[FileRecord]:
         with self.connect() as conn:
@@ -3683,6 +4361,23 @@ class FSIRepository:
                 WHERE status IN ('pending', 'processing')
                   AND path LIKE '%/.%'
                 """
+            )
+            return int(cur.rowcount or 0)
+
+    def drop_jobs_under_prefix(self, prefix: str) -> int:
+        """Drop pending index/vision/RAG jobs for an excluded file or directory."""
+        pref = (prefix or "").rstrip("/")
+        if not pref:
+            return 0
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM jobs
+                WHERE status = 'pending'
+                  AND job_type != 'rag_delete'
+                  AND (path = ? OR path LIKE ?)
+                """,
+                (pref, f"{pref}/%"),
             )
             return int(cur.rowcount or 0)
 

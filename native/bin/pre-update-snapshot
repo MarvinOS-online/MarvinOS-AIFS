@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Apt hook: snapshot before a system or MarvinOS update.
+set -euo pipefail
+export PYTHONPATH="/opt/marvinos/services/common${PYTHONPATH:+:${PYTHONPATH}}"
+PY="/opt/marvinos/native/.venv/bin/python"
+if [ ! -x "${PY}" ]; then
+  PY="$(command -v python3)"
+fi
+exec "${PY}" -m marvinos_common.pre_update "$@"

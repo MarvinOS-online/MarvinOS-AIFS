@@ -27,11 +27,14 @@ if _COMMON_ROOT.is_dir():
 from marvinos_common.access import (
     AccessPrincipal,
     get_current_principal,
+    home_dir_for_username,
+    path_is_foreign_home,
     principal_is_admin,
     reset_current_principal,
     set_current_principal,
     user_can_read_path,
 )
+from marvinos_common.dictation_flag import dictation_active
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository, utc_now
 from marvinos_common import peer_links
@@ -50,8 +53,27 @@ from marvinos_common.peercred import (
     peercred_from_request,
 )
 from marvinos_common.peer_trust import PeerTrustError, pin_provider_ca, trust_env_lines
-from marvinos_common.ollama_client import OllamaClient
+from marvinos_common.token_engine import ScheduledClient
 from marvinos_common.fs_health_scan import current_scan_state, start_scan
+from marvinos_common.snapshots import (
+    SnapshotError,
+    browse_snapshot,
+    delete_snapshot,
+    load_config as load_snapshot_config,
+    overview as snapshot_overview,
+    prune as prune_snapshots,
+    restore_snapshot_file,
+    save_config as save_snapshot_config,
+    start_create_async,
+    start_restore_async,
+)
+from marvinos_common.exclusion_store import (
+    exclusions_file,
+    load_exclusion_paths,
+    rag_membership,
+    save_exclusion_paths,
+    set_paths_excluded,
+)
 from marvinos_common.util import setup_logging
 
 settings = get_settings()
@@ -61,20 +83,9 @@ repo = FSIRepository(settings.db_path)
 # Native/CPU hosts often need long windows for RAG embed + rank + answer.
 # Prefer role-ranked endpoints (e.g. RTX 3090 for text) over the bare primary
 # URL, which may be a smaller RAG-only card on multi-GPU hosts.
-_text_urls = settings.resolved_ollama_urls(role="text")
-_rag_urls = settings.resolved_ollama_urls(role="rag")
-ollama = OllamaClient(
-    (_text_urls[0] if _text_urls else settings.ollama_base_url),
-    timeout=600.0,
-    role="text",
-    priority="interactive",
-)
-ollama_rag = OllamaClient(
-    (_rag_urls[0] if _rag_urls else settings.ollama_base_url),
-    timeout=600.0,
-    role="rag",
-    priority="interactive",
-)
+# Ask/search re-rank on every call through the engine-neutral scheduler.
+ollama = ScheduledClient(role="text")
+ollama_rag = ScheduledClient(role="rag")
 
 app = FastAPI(title="MarvinOS File API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
 # Loopback-only API: browsers reach it via the PAM-authenticated Web Console proxy,
@@ -91,6 +102,10 @@ app.add_middleware(
 def _fix_unix_socket_permissions() -> None:
     """Ensure /run/marvinos/file-api.sock is 0660 root:marvinos after bind."""
     install_sock_permissions(file_api_sock_path())
+    try:
+        peer_links.purge_pairwise_leftovers()
+    except Exception:
+        pass
 
 _PUBLIC_PATHS = {
     "/health",
@@ -187,6 +202,17 @@ def _path_requires_identity(path: str) -> bool:
     return True
 
 
+def _service_snapshot_receive_path(path: str) -> bool:
+    """Peer gateway may stage a fleet snapshot receive without a desktop login."""
+    return path in {
+        "/ops/snapshots/receive-capability",
+        "/ops/snapshots/receive-apply",
+        "/ops/models/receive-status",
+        "/ops/models/receive-pull",
+        "/ops/models/receive-apply",
+    }
+
+
 def _path_requires_admin(path: str) -> bool:
     """Host-management routes that must not be callable by arbitrary local users."""
     if path.startswith("/ops/"):
@@ -229,11 +255,17 @@ async def user_access_middleware(request: Request, call_next) -> Response:
     principal = _parse_principal(request) if settings.enforce_user_access else None
     token = set_current_principal(principal)
     try:
+        cred = peercred_from_request(request)
+        service_receive = (
+            is_service_proxy(cred)
+            and _service_snapshot_receive_path(request.url.path)
+        )
         if (
             settings.enforce_user_access
             and principal is None
             and request.method.upper() != "OPTIONS"
             and _path_requires_identity(request.url.path)
+            and not service_receive
         ):
             return JSONResponse(
                 {
@@ -248,6 +280,7 @@ async def user_access_middleware(request: Request, call_next) -> Response:
             settings.enforce_user_access
             and request.method.upper() != "OPTIONS"
             and _path_requires_admin(request.url.path)
+            and not service_receive
         ):
             if principal is None or not principal_is_admin(principal):
                 return JSONResponse(
@@ -306,6 +339,53 @@ def _filter_hits_for_user(hits: list[SearchHit]) -> list[SearchHit]:
     if not settings.enforce_user_access:
         return hits
     return [h for h in hits if _principal_may_read(h.path)]
+
+
+def _normalize_restrict_path(raw: str | None) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if not text.startswith("/"):
+        raise HTTPException(status_code=400, detail="restrict_path must be an absolute path")
+    path = os.path.normpath(text)
+    if path == "/":
+        raise HTTPException(status_code=400, detail="restrict_path cannot be the filesystem root")
+    _require_path_access(path)
+    return path
+
+
+def _restrict_is_directory(path: str) -> bool:
+    try:
+        if Path(to_host_path(path)).is_dir():
+            return True
+    except OSError:
+        pass
+    return repo.path_has_indexed_children(path)
+
+
+def _path_in_restrict_scope(path: str, restrict_path: str, *, directory: bool) -> bool:
+    candidate = os.path.normpath(path or "")
+    root = os.path.normpath(restrict_path)
+    if not directory:
+        return candidate == root
+    return candidate == root or candidate.startswith(root.rstrip("/") + "/")
+
+
+def _filter_hits_for_restrict_path(
+    hits: list[SearchHit], restrict_path: str | None
+) -> list[SearchHit]:
+    if not restrict_path:
+        return hits
+    directory = _restrict_is_directory(restrict_path)
+    return [
+        hit
+        for hit in hits
+        if _path_in_restrict_scope(hit.path, restrict_path, directory=directory)
+        or (
+            hit.host_path
+            and _path_in_restrict_scope(hit.host_path, restrict_path, directory=directory)
+        )
+    ]
 
 
 class SearchHit(BaseModel):
@@ -462,6 +542,10 @@ class SearchResponse(BaseModel):
     results: list[SearchHit]
     selected_paths: list[str] = Field(default_factory=list)
     context: str | None = None
+    candidate_count: int = 0
+    match_count: int = 0
+    needs_narrowing: bool = False
+    narrow_question: str = ""
 
 
 class RebuildRequest(BaseModel):
@@ -470,6 +554,27 @@ class RebuildRequest(BaseModel):
 
 class IndexingPauseRequest(BaseModel):
     paused: bool
+
+
+class SnapshotCreateRequest(BaseModel):
+    comment: str = ""
+
+
+class SnapshotConfigRequest(BaseModel):
+    schedule_enabled: bool | None = None
+    schedule: Literal["hourly", "daily", "weekly"] | None = None
+    hour: int | None = Field(default=None, ge=0, le=23)
+    keep: int | None = Field(default=None, ge=1, le=365)
+    keep_received: int | None = Field(default=None, ge=1, le=365)
+    space_cap_percent: int | None = Field(default=None, ge=1, le=90)
+    send_peer_id: str | None = None
+    send_mode: Literal["auto", "full", "incremental"] | None = None
+
+
+class SnapshotFileRestoreRequest(BaseModel):
+    path: str
+    dest: str | None = None
+    overwrite: bool = False
 
 
 class IndexerServicesRequest(BaseModel):
@@ -528,6 +633,13 @@ class PeerRevokeRequest(BaseModel):
 
 class ExclusionsUpdateRequest(BaseModel):
     paths: list[str] = Field(default_factory=list)
+    restart_indexers: bool = True
+
+
+class ExclusionPathRequest(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+    path: str = ""
+    excluded: bool = True
     restart_indexers: bool = True
 
 
@@ -2300,7 +2412,12 @@ def _both_mode_selected(
     )
 
 
-def _qdrant_search(query: str, limit: int) -> list[SearchHit]:
+def _qdrant_search(
+    query: str,
+    limit: int,
+    *,
+    restrict_path: str | None = None,
+) -> list[SearchHit]:
     if not settings.rag_enabled:
         return []
     try:
@@ -2315,6 +2432,17 @@ def _qdrant_search(query: str, limit: int) -> list[SearchHit]:
         fetch_limit = min(max(base * 8, base), _search_max)
     else:
         fetch_limit = base
+    restrict_ids: list[int] = []
+    restrict_directory = False
+    if restrict_path:
+        restrict_directory = _restrict_is_directory(restrict_path)
+        restrict_ids = repo.list_file_ids_under_path(
+            restrict_path, directory=restrict_directory
+        )
+        if not restrict_ids:
+            return []
+        # Search inside the selected path instead of filtering a global top-N.
+        fetch_limit = min(max(fetch_limit, min(limit, 200)), 2000)
     from marvinos_common import fleet_roster, fleet_router
 
     targets = fleet_router.rank_endpoints(
@@ -2336,11 +2464,32 @@ def _qdrant_search(query: str, limit: int) -> list[SearchHit]:
             with httpx.Client(timeout=30.0, verify=ep.verify_tls) as client:
                 r = None
                 for col_name in col_candidates:
+                    body: dict[str, Any] = {
+                        "vector": vector,
+                        "limit": fetch_limit,
+                        "with_payload": True,
+                    }
+                    if restrict_ids and len(restrict_ids) <= 8000:
+                        body["filter"] = {
+                            "must": [{"key": "file_id", "match": {"any": restrict_ids}}]
+                        }
                     r = client.post(
                         f"{ep.url}/collections/{col_name}/points/search",
                         headers=hdrs,
-                        json={"vector": vector, "limit": fetch_limit, "with_payload": True},
+                        json=body,
                     )
+                    if (
+                        restrict_ids
+                        and r is not None
+                        and r.status_code >= 400
+                        and "filter" in body
+                    ):
+                        body.pop("filter", None)
+                        r = client.post(
+                            f"{ep.url}/collections/{col_name}/points/search",
+                            headers=hdrs,
+                            json=body,
+                        )
                     if r.status_code == 200:
                         break
                     if r.status_code != 404:
@@ -2378,10 +2527,18 @@ def _qdrant_search(query: str, limit: int) -> list[SearchHit]:
                 rec = None
                 if digest:
                     # Resolve shared Qdrant doc to the canonical readable active copy.
+                    scoped = None
                     for cand in repo.list_active_by_sha256(digest):
-                        if _principal_may_read(cand.path):
-                            rec = cand
+                        if not _principal_may_read(cand.path):
+                            continue
+                        if restrict_path and _path_in_restrict_scope(
+                            cand.path, restrict_path, directory=restrict_directory
+                        ):
+                            scoped = cand
                             break
+                        if rec is None:
+                            rec = cand
+                    rec = scoped or rec
                     if rec is None:
                         continue
                     path = rec.path
@@ -2389,9 +2546,13 @@ def _qdrant_search(query: str, limit: int) -> list[SearchHit]:
                     if not raw_path or not _principal_may_read(raw_path):
                         continue
                     rec = repo.get_by_path(raw_path)
-                    if rec and getattr(rec, "hidden_duplicate", 0):
+                    if rec is None or getattr(rec, "hidden_duplicate", 0):
                         continue
                     path = raw_path
+                if restrict_path and not _path_in_restrict_scope(
+                    path, restrict_path, directory=restrict_directory
+                ):
+                    continue
 
                 if path in seen_paths:
                     continue
@@ -2473,7 +2634,13 @@ def _qdrant_recover_from_log() -> dict[str, Any] | None:
         Path("/var/lib/marvinos/qdrant/qdrant.log"),
         Path(settings.data_dir) / "qdrant" / "qdrant.log",
     ]
-    path = next((p for p in candidates if p.is_file()), None)
+    def _readable_file(path: Path) -> bool:
+        try:
+            return path.is_file()
+        except OSError:
+            return False
+
+    path = next((p for p in candidates if _readable_file(p)), None)
     if path is None:
         return None
     try:
@@ -2716,6 +2883,20 @@ def _desktop_agent_headers() -> dict[str, str]:
     if _LOCAL_API_TOKEN:
         headers["X-MarvinOS-Token"] = _LOCAL_API_TOKEN
     return headers
+
+
+@app.get("/system/dictation")
+def system_dictation() -> dict[str, Any]:
+    """Whether MarvinOS Voice is dictating for the signed-in desktop user."""
+    principal = get_current_principal()
+    if principal is None:
+        return {"active": False}
+    home = home_dir_for_username(principal.username)
+    return {
+        "active": bool(
+            dictation_active(home=home or None, uid=principal.uid)
+        )
+    }
 
 
 @app.get("/system/load")
@@ -3254,10 +3435,13 @@ def ops_log_health_clear() -> dict[str, Any]:
 
 # Attributes whose raw count means the disk is in trouble. Seagate packs some of
 # these (command timeout is "8 8 8"); the leading integer is the count that matters.
+# Runtime bad blocks stay a warning while the drive's own SMART assessment still
+# passes and the attribute has not crossed its threshold. A non-zero count is
+# worth watching, and it can be silenced until the counter rises.
 _SMART_PROBLEM_ATTRS = {
     5: ("reallocated sectors", "failing"),
     10: ("spin retries", "warning"),
-    183: ("runtime bad blocks", "failing"),
+    183: ("runtime bad blocks", "warning"),
     184: ("end-to-end errors", "failing"),
     187: ("reported uncorrectable", "failing"),
     188: ("command timeouts", "warning"),
@@ -4119,7 +4303,8 @@ _INTERACTIVE_DRAIN_SEC = 8.0
 def _indexer_gpu_busy() -> bool:
     """True when an indexer worker is in a real GPU job, not just waiting."""
     try:
-        snap = worker_activity()
+        # Ranking fleet URLs here made every interactive GPU hold wait on peer probes.
+        snap = _worker_activity_from_json([])
     except Exception:
         return False
     for endpoint in snap.get("endpoints") or []:
@@ -4158,6 +4343,26 @@ def _search_needs_gpu(mode: str) -> bool:
     return str(mode or "").strip().lower() in {"rag", "both"}
 
 
+@app.get("/files/by-path")
+def get_file_by_path(
+    path: str = Query(...),
+    include_deleted: bool = False,
+    include_text: bool = False,
+    max_chars: int = 20_000,
+) -> dict[str, Any]:
+    rec = repo.get_by_path(path, include_deleted=include_deleted)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Not found")
+    _require_path_access(rec.path)
+    data = _enrich_file_record(rec)
+    if include_text:
+        text = rec.extracted_text or ""
+        limit = max(0, int(max_chars))
+        data["extracted_text"] = text[:limit]
+        data["extracted_text_truncated"] = len(text) > limit
+    return data
+
+
 @app.get("/files/{file_id}")
 def get_file(file_id: int) -> dict[str, Any]:
     rec = repo.get_by_id(file_id)
@@ -4187,18 +4392,13 @@ def get_file_content(file_id: int) -> FileResponse:
     )
 
 
-@app.get("/files/by-path")
-def get_file_by_path(path: str = Query(...)) -> dict[str, Any]:
-    rec = repo.get_by_path(path)
-    if not rec:
-        raise HTTPException(status_code=404, detail="Not found")
-    _require_path_access(rec.path)
-    return _enrich_file_record(rec)
-
-
 @app.get("/files/{file_id}/text")
-def get_file_text(file_id: int, max_chars: int = 20_000) -> dict[str, Any]:
-    rec = repo.get_by_id(file_id)
+def get_file_text(
+    file_id: int,
+    max_chars: int = 20_000,
+    include_deleted: bool = False,
+) -> dict[str, Any]:
+    rec = repo.get_by_id(file_id, include_deleted=include_deleted)
     if not rec:
         raise HTTPException(status_code=404, detail="Not found")
     _require_path_access(rec.path)
@@ -4288,7 +4488,10 @@ def search(
     rank: bool = True,
     build_context: bool = False,
     scope: Literal["local", "fleet"] = "local",
+    restrict_path: str | None = None,
 ) -> SearchResponse:
+    scoped = _normalize_restrict_path(restrict_path)
+
     def _run() -> SearchResponse:
         return _run_search(
             q=q,
@@ -4298,6 +4501,7 @@ def search(
             build_context=build_context,
             force_rank=False,
             scope=scope,
+            restrict_path=scoped,
         )
 
     if _search_needs_gpu(mode):
@@ -4336,7 +4540,6 @@ def _search_fleet_replicas(
     lim = max(1, min(int(limit), 200))
     principal = get_current_principal()
     user_clean = str(getattr(principal, "username", "") or "").strip() if settings.enforce_user_access else ""
-    user_prefix = f"/home/{user_clean}/" if user_clean else ""
     me = fleet_roster.my_node_id()
     names_by_id = {
         str(m.get("node_id") or ""): str(m.get("name") or m.get("node_id") or "")
@@ -4353,7 +4556,7 @@ def _search_fleet_replicas(
             try:
                 r = FSIRepository(rpath)
                 for rec, score in r.search_fts(query, limit=lim, content_types=content_types):
-                    if user_prefix and rec.path.startswith("/home/") and not rec.path.startswith(user_prefix):
+                    if user_clean and path_is_foreign_home(rec.path, user_clean):
                         continue
                     hit = _hit_from_record(rec, sources=["fleet"], fts_score=score)
                     hit.host_id = nid
@@ -4424,6 +4627,7 @@ def _run_search(
     semantic_q: str | None = None,
     scope: Literal["local", "fleet"] = "local",
     prefer_doc_classes: list[str] | None = None,
+    restrict_path: str | None = None,
 ) -> SearchResponse:
     fsi_hits: list[SearchHit] = []
     rag_hits: list[SearchHit] = []
@@ -4435,11 +4639,25 @@ def _run_search(
     if media_types and not keyword_q.strip():
         keyword_q = q
 
+    path_exact = None
+    path_prefix = None
+    if restrict_path:
+        if _restrict_is_directory(restrict_path):
+            path_prefix = restrict_path
+        else:
+            path_exact = restrict_path
+        # A path scope is local to this machine.
+        scope = "local"
+
     if mode in ("filesystem", "both"):
         # Oversample FTS so ACL / fuzzy subject-keyword filtering still fills the page.
         fts_pool = _search_fetch_pool(limit, oversample=True)
         for rec, score in repo.search_fts(
-            keyword_q, limit=fts_pool, content_types=media_types
+            keyword_q,
+            limit=fts_pool,
+            content_types=media_types,
+            path_prefix=path_prefix,
+            path_exact=path_exact,
         ):
             fsi_hits.append(_hit_from_record(rec, sources=["fsi"], fts_score=score))
         # Filename matches only for explicit media queries (album/photo names).
@@ -4447,7 +4665,11 @@ def _run_search(
         if media_types:
             seen_paths = {h.path for h in fsi_hits}
             for rec in repo.search_filename_matches(
-                keyword_q, limit=max(limit, 25), content_types=media_types
+                keyword_q,
+                limit=max(limit, 25),
+                content_types=media_types,
+                path_prefix=path_prefix,
+                path_exact=path_exact,
             ):
                 if rec.path in seen_paths:
                     continue
@@ -4474,7 +4696,7 @@ def _run_search(
         embed_q = (
             _query_without_media_intent(rag_query) if media_types else rag_query
         ).strip() or rag_query
-        rag_hits = _qdrant_search(embed_q, limit=rag_limit)
+        rag_hits = _qdrant_search(embed_q, limit=rag_limit, restrict_path=restrict_path)
         if media_types:
             rag_hits = _filter_hits_by_media_types(rag_hits, media_types)
             # Qdrant only embeds text/docs; for rag-only, pull media via FTS
@@ -4483,7 +4705,11 @@ def _run_search(
                 seen_paths = {h.path for h in rag_hits}
                 fts_pool = _search_fetch_pool(limit, oversample=True)
                 for rec, score in repo.search_fts(
-                    keyword_q, limit=fts_pool, content_types=media_types
+                    keyword_q,
+                    limit=fts_pool,
+                    content_types=media_types,
+                    path_prefix=path_prefix,
+                    path_exact=path_exact,
                 ):
                     if rec.path in seen_paths:
                         continue
@@ -4492,13 +4718,18 @@ def _run_search(
                     )
                     seen_paths.add(rec.path)
                 for rec in repo.search_filename_matches(
-                    keyword_q, limit=max(limit, 25), content_types=media_types
+                    keyword_q,
+                    limit=max(limit, 25),
+                    content_types=media_types,
+                    path_prefix=path_prefix,
+                    path_exact=path_exact,
                 ):
                     if rec.path in seen_paths:
                         continue
                     rag_hits.append(_hit_from_record(rec, sources=["fsi", "rag"]))
                     seen_paths.add(rec.path)
                 rag_hits = _filter_hits_for_user(rag_hits)
+        rag_hits = _filter_hits_for_restrict_path(rag_hits, restrict_path)
 
     # Merge / dedupe by path
     merged: dict[str, SearchHit] = {}
@@ -4520,6 +4751,7 @@ def _run_search(
             merged[hit.path] = hit
 
     candidates = list(merged.values())
+    candidates = _filter_hits_for_restrict_path(candidates, restrict_path)
     candidates = _filter_hits_by_media_types(candidates, media_types)
     # Prefer content/fact-card matches before ranker / default FTS order.
     # (No resume filename injection — content beats basename.)
@@ -4690,6 +4922,8 @@ def _run_search(
         for c in candidates:
             c.selected = c.path in selected_set
 
+    candidate_count = len(candidates)
+    match_count = _search_match_count(mode, fsi_hits, rag_hits, candidate_count)
     candidates = candidates[:limit]
     candidates = [enrich_hit(c) for c in candidates]
     # Large "all results" payloads were ~20MB (fact cards/tags) and pinned the
@@ -4731,6 +4965,8 @@ def _run_search(
         results=candidates,
         selected_paths=selected_paths,
         context=context,
+        candidate_count=candidate_count,
+        match_count=match_count,
     )
 
 
@@ -4741,7 +4977,8 @@ class AskHistoryTurn(BaseModel):
 
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1)
-    mode: Literal["filesystem", "rag", "both"] = "both"
+    mode: Literal["filesystem", "rag", "both", "web", "rag-web", "auto", "host-diagnosis"] = "both"
+    diagnose_unit: str | None = None
     limit: int = Field(12, ge=1, le=40)
     reuse_paths: list[str] = Field(default_factory=list)
     reuse_context: str = ""
@@ -4749,7 +4986,11 @@ class AskRequest(BaseModel):
     search_again: bool = False
     # Desktop wake word / spoken name (e.g. hostname). Not a retrieval subject.
     assistant_name: str | None = None
+    # Recognized speaker for a voice ask. Used only as a form of address.
+    speaker_name: str | None = None
     scope: Literal["local", "fleet"] = "local"
+    # When set, Ask and RAG stay inside this file or folder.
+    restrict_path: str | None = None
     # Optional plan from POST /ask/prepare so Chat can acknowledge before RAG.
     retrieval_plan: dict[str, Any] | None = None
 
@@ -4822,6 +5063,72 @@ class AskResponse(BaseModel):
 
 AskStepCallback = Callable[[dict[str, Any]], None]
 
+from search_narrow import (
+    ENORMOUS_HIT_THRESHOLD as _ENORMOUS_HIT_THRESHOLD,
+    narrow_search_question as _narrow_search_question,
+    search_needs_narrowing as _search_needs_narrowing,
+)
+
+
+def _search_match_count(
+    mode: str,
+    fsi_hits: list[SearchHit],
+    rag_hits: list[SearchHit],
+    candidate_count: int,
+) -> int:
+    fts_count = len({hit.path for hit in fsi_hits if hit.path})
+    rag_close = 0
+    scores = [float(hit.rag_score) for hit in rag_hits if hit.rag_score is not None]
+    if scores:
+        best = max(scores)
+        if best > 0:
+            rag_close = sum(1 for score in scores if score >= best * 0.9)
+    if mode == "filesystem":
+        return max(fts_count, candidate_count)
+    if mode == "rag":
+        return rag_close
+    if fts_count:
+        return fts_count
+    return rag_close
+
+
+def _clarify_ask_response(
+    req: AskRequest,
+    *,
+    question_for_retrieval: str,
+    clarify: str,
+    retrieval_plan: Any = None,
+    fts_tokens: list[str] | None = None,
+    subject: list[str] | None = None,
+) -> AskResponse:
+    plan_status = None
+    if retrieval_plan is not None and hasattr(retrieval_plan, "as_status"):
+        plan_status = retrieval_plan.as_status()
+    elif isinstance(retrieval_plan, dict):
+        plan_status = retrieval_plan
+    return AskResponse(
+        question=req.question,
+        mode=req.mode,
+        answer=clarify,
+        selected_paths=[],
+        results=[],
+        context_chars=0,
+        assembled_context="",
+        reused_sources=False,
+        reused_context=False,
+        local_intent="clarify",
+        grounded=True,
+        retrieval_query=None,
+        question_for_retrieval=question_for_retrieval,
+        fts_tokens=list(fts_tokens or []),
+        subject_tokens=list(subject or []),
+        retrieval_plan=plan_status,
+        prefer_doc_classes=[],
+        search_again=bool(req.search_again),
+        scope=getattr(req, "scope", None) or "local",
+        answer_model=settings.ranking_model.strip() or settings.summary_model,
+    )
+
 
 _HEALTH_INTENT_RE = re.compile(
     r"(?:"
@@ -4884,6 +5191,71 @@ _CASUAL_CHAT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_INFO_REQUEST_RE = re.compile(
+    r"(?:"
+    r"\btell\s+me\b"
+    r"|\b(?:history|adoption|adopted|timeline|origins?)\b"
+    r"|\b(?:explain|describe|define|compare)\b"
+    r"|\b(?:who|what|where|when|why|how|about|summar(?:y|ize)|list)\b"
+    r")",
+    re.IGNORECASE,
+)
+_NAMED_TOPIC_SKIP = frozenset(
+    {
+        "tell",
+        "give",
+        "show",
+        "find",
+        "look",
+        "search",
+        "can",
+        "could",
+        "would",
+        "should",
+        "please",
+        "what",
+        "where",
+        "when",
+        "why",
+        "how",
+        "who",
+        "is",
+        "are",
+        "was",
+        "were",
+        "do",
+        "does",
+        "did",
+        "the",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "our",
+        "your",
+        "okay",
+        "ok",
+        "yes",
+        "no",
+        "thanks",
+        "thank",
+        "hello",
+        "hi",
+        "hey",
+        "sure",
+    }
+)
+
+
+def _has_named_topic(text: str) -> bool:
+    raw = text or ""
+    if re.search(r"\b[A-Z]{2,}[A-Za-z0-9]*\b|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", raw):
+        return True
+    for match in re.finditer(r"\b([A-Z][a-z]{2,})\b", raw):
+        if match.group(1).lower() not in _NAMED_TOPIC_SKIP:
+            return True
+    return False
 
 
 def _is_health_intent(question: str) -> bool:
@@ -4923,11 +5295,13 @@ def _is_casual_chat_intent(question: str) -> bool:
         return False
     if _is_health_intent(text) or _is_open_intent(text) or _is_fileish_intent(text):
         return False
-    # Proper nouns / org names (Tamman, Vincent) → file search, not chit-chat.
-    if re.search(r"\b[A-Z]{2,}[A-Za-z0-9]*\b|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", text):
-        return False
     if _CASUAL_CHAT_RE.search(text):
         return True
+    # Proper nouns / org names (Tamman, Vincent, Linux) → search, not chit-chat.
+    if _has_named_topic(text):
+        return False
+    if _INFO_REQUEST_RE.search(text):
+        return False
     # Short chit-chat without a content interrogative → converse, don't search files.
     words = text.split()
     if len(words) <= 8 and not re.search(
@@ -5222,6 +5596,7 @@ def _try_local_ask_intent(
         rank_query=search_q,
         semantic_q=search_q,
         scope=req.scope,
+        restrict_path=_normalize_restrict_path(req.restrict_path),
     )
     hit = _pick_open_hit(list(search_result.results or []), search_q)
     if hit is None:
@@ -5404,6 +5779,61 @@ def _build_ask_context(question: str, search_result: SearchResponse) -> str:
     return ""
 
 
+def _host_diagnosis_events(req: AskRequest) -> Iterator[dict[str, Any]]:
+    """Answer from a redacted host bundle. Does not retrieve indexed files."""
+    from marvinos_common.diagnose import bundle_as_context, gather_bundle
+    from marvinos_common.prompts import PromptLoader
+
+    yield {"type": "status", "step": "context", "label": "Collecting host context…"}
+    unit = (req.diagnose_unit or "").strip() or None
+    bundle = gather_bundle(unit=unit)
+    context = bundle_as_context(bundle)
+    prompts = PromptLoader(settings.prompts_dir)
+    try:
+        prompt, _version = prompts.render(
+            "diagnose.txt",
+            user_query=req.question,
+            assembled_context=context,
+            chat_history="",
+            assistant_identity="",
+        )
+    except FileNotFoundError:
+        prompt = (
+            "Explain this host failure from the context only.\n\n"
+            f"Question: {req.question}\n\nContext:\n{context}\n"
+        )
+    model = settings.answer_model.strip() or settings.summary_model
+    answer = ""
+    model_ok = False
+    try:
+        if ollama.healthy():
+            yield {"type": "status", "step": "answer", "label": "Generating diagnosis…"}
+            answer = ollama.generate(
+                model,
+                prompt,
+                options={"temperature": 0.2, "num_predict": 768},
+            ).strip()
+            model_ok = bool(answer)
+    except Exception as exc:  # noqa: BLE001
+        log.info(f"host diagnosis model unavailable err={exc}")
+    if not model_ok:
+        answer = (
+            "Chat cannot answer yet because the diagnosis model is unavailable. "
+            "Here is the gathered host context:\n\n" + context
+        )
+    result = AskResponse(
+        question=req.question,
+        mode="host-diagnosis",
+        answer=answer,
+        assembled_context=context,
+        context_chars=len(context),
+        local_intent="host-diagnosis",
+        grounded=True,
+        answer_model=model if model_ok else None,
+    )
+    yield {"type": "result", "data": result.model_dump()}
+
+
 def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
     """Yield NDJSON-ready Ask progress events, ending with result or error."""
     from marvinos_common.ask_retrieval_plan import plan_ask_retrieval, plan_from_mapping
@@ -5411,7 +5841,11 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
     from marvinos_common.prompts import PromptLoader
 
     prompts = PromptLoader(settings.prompts_dir)
+    req = _rewrite_search_choice(req)
     assistant_name = (req.assistant_name or "").strip() or None
+    if req.mode == "host-diagnosis":
+        yield from _host_diagnosis_events(req)
+        return
     name_tokens = _assistant_name_tokens(assistant_name)
     question_for_retrieval = _strip_assistant_name(req.question, assistant_name) or req.question
     # Spoken spelling like T-A-M-M-A-N → TAMMAN before token/plan extraction.
@@ -5476,6 +5910,14 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         )
     else:
         identity = ""
+    speaker_name = (req.speaker_name or "").strip() or None
+    if speaker_name:
+        identity += (
+            f'The person speaking is "{speaker_name}". '
+            "Use that name only when a greeting or a direct address would sound natural. "
+            "Do not begin every reply with their name. "
+            "Do not treat their name as a file-search topic unless they ask about a person with that name.\n"
+        )
 
     # Local intents: health/"how are you" and open/show/play file requests.
     local = _try_local_ask_intent(
@@ -5565,6 +6007,21 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
     }
 
     # Model could not tell what information to retrieve — ask instead of guessing.
+    if req.mode == "auto":
+        from marvinos_common.ask_retrieval_plan import WEB_RAG_CLARIFY
+
+        retrieval_plan = _plan_search_target(question_for_retrieval, retrieval_plan)
+        if retrieval_plan.search_target_unsure:
+            retrieval_plan.needs_clarification = True
+            retrieval_plan.clarify_question = WEB_RAG_CLARIFY
+    elif req.mode == "web":
+        retrieval_plan.search_target = "web"
+        retrieval_plan.search_target_unsure = False
+    elif req.mode == "rag-web":
+        retrieval_plan.search_target = "both"
+        retrieval_plan.search_target_unsure = False
+    req.mode = _resolve_auto_mode(req.mode, retrieval_plan)
+
     if retrieval_plan.needs_clarification and retrieval_plan.clarify_question.strip():
         clarify = retrieval_plan.clarify_question.strip()
         yield {
@@ -5598,7 +6055,17 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         return
 
     reuse_paths = [p for p in (req.reuse_paths or []) if p]
+    restrict_path = _normalize_restrict_path(req.restrict_path)
+    if restrict_path:
+        directory = _restrict_is_directory(restrict_path)
+        reuse_paths = [
+            path
+            for path in reuse_paths
+            if _path_in_restrict_scope(path, restrict_path, directory=directory)
+        ]
     sticky_context = (req.reuse_context or "").strip()
+    if restrict_path and sticky_context and not reuse_paths:
+        sticky_context = ""
     sticky_covers = (
         bool(sticky_context)
         and _context_covers_question(sticky_context, question_for_retrieval)
@@ -5636,8 +6103,37 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         reused = True
     if use_sticky_context:
         reused = True
+    if req.mode == "web":
+        reused = False
+        use_sticky_context = False
+        reuse_paths = []
 
     try:
+        web_hits: list[SearchHit] = []
+        web_context = ""
+        if _ask_needs_web(req.mode):
+            from marvinos_common.ask_retrieval_plan import web_research_query
+
+            web_query = web_research_query(
+                question_for_retrieval,
+                subject_tokens=list(getattr(retrieval_plan, "subject_tokens", None) or []),
+                semantic_query=semantic_query,
+            )
+            yield {
+                "type": "status",
+                "step": "search",
+                "label": "Searching the web…",
+                "mode": req.mode,
+                "retrieval_query": web_query,
+            }
+            try:
+                web_hits, web_context = _web_hits_and_context(web_query)
+            except HTTPException as exc:
+                if req.mode == "web":
+                    raise
+                log.info(f"web search skipped err={exc.detail}")
+                web_hits, web_context = [], ""
+
         if use_sticky_context:
             yield {
                 "type": "status",
@@ -5693,6 +6189,22 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 "hits": len(hits),
                 "reused_sources": True,
             }
+        elif req.mode == "web":
+            selected = [hit.path for hit in web_hits]
+            search_result = SearchResponse(
+                query=req.question,
+                mode=req.mode,
+                results=web_hits,
+                selected_paths=selected,
+                context=web_context,
+            )
+            yield {
+                "type": "status",
+                "step": "select",
+                "label": "Selecting web sources…",
+                "sources": len(selected),
+                "hits": len(web_hits),
+            }
         else:
             yield {
                 "type": "status",
@@ -5707,7 +6219,7 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
             }
             search_result = _run_search(
                 q=retrieval_query,
-                mode=req.mode,
+                mode=_file_search_mode(req.mode),
                 # Expansive FTS+RAG pool; pairwise bubble sort ranks the head.
                 limit=max(req.limit, 64),
                 rank=True,
@@ -5718,6 +6230,7 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 semantic_q=semantic_query,
                 scope=req.scope,
                 prefer_doc_classes=prefer_doc_classes,
+                restrict_path=_normalize_restrict_path(req.restrict_path),
             )
             selected = list(search_result.selected_paths or [])
             if not selected and search_result.results:
@@ -5732,6 +6245,28 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 "sources": len(selected),
                 "hits": len(search_result.results),
             }
+            if _search_needs_narrowing(search_result):
+                count = int(search_result.match_count or search_result.candidate_count or 0)
+                clarify = _narrow_search_question(
+                    question_for_retrieval,
+                    list(search_result.results or []),
+                    count,
+                )
+                yield {
+                    "type": "status",
+                    "step": "answer",
+                    "label": "Asking a follow-up…",
+                }
+                result = _clarify_ask_response(
+                    req,
+                    question_for_retrieval=question_for_retrieval,
+                    clarify=clarify,
+                    retrieval_plan=retrieval_plan,
+                    fts_tokens=list(fts_tokens),
+                    subject=list(subject),
+                )
+                yield {"type": "result", "data": result.model_dump()}
+                return
 
         if use_sticky_context:
             context = sticky_context[:24_000]
@@ -5761,13 +6296,20 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 )
                 selected = [h.path for h in ordered_hits] or selected
                 search_result.selected_paths = selected
+                file_paths = [
+                    path
+                    for path in selected
+                    if path and not str(path).startswith(("http://", "https://"))
+                ]
                 try:
+                    if not file_paths:
+                        raise RuntimeError("no local files to assemble")
                     with httpx.Client(timeout=120.0) as client:
                         resp = client.post(
                             f"{settings.context_builder_url.rstrip('/')}/build",
                             json={
                                 "user_query": req.question,
-                                "paths": selected,
+                                "paths": file_paths,
                                 "max_chars": 24_000,
                                 "include_excerpts": False,
                                 "select_yaml_parts": True,
@@ -5786,6 +6328,27 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                     log.info(f"ask context build failed err={exc}")
 
             context = _build_ask_context(req.question, search_result)
+            if req.mode == "web":
+                context = web_context or context
+            elif web_context:
+                file_budget = 12_000 if context else 0
+                web_budget = 24_000 - min(len(context), file_budget)
+                context = "\n\n".join(
+                    part
+                    for part in (
+                        context[:file_budget] if context else "",
+                        web_context[:web_budget],
+                    )
+                    if part
+                )
+                existing = {hit.path for hit in search_result.results}
+                for hit in web_hits:
+                    if hit.path not in existing:
+                        search_result.results.append(hit)
+                selected = list(search_result.selected_paths or selected) + [
+                    hit.path for hit in web_hits if hit.path not in set(selected)
+                ]
+                search_result.selected_paths = selected
             # Hard ceiling — answer model cannot use 100k+ char dumps.
             if len(context) > 24_000:
                 context = context[:24_000]
@@ -5816,6 +6379,12 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 f"Question: {req.question}\n\n"
                 f"Context:\n{context or '(none)'}\n"
             )
+        if _ask_needs_web(req.mode):
+            prompt = (
+                "The source context may include web pages as well as local files. "
+                "Ground every factual claim in that context. Cite web sources by title or URL.\n\n"
+                + prompt
+            )
 
         yield {
             "type": "status",
@@ -5835,7 +6404,11 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
             },
         ).strip()
         if not answer:
-            answer = "I could not generate an answer from the available files."
+            answer = (
+                "I could not generate an answer from the web results."
+                if req.mode == "web"
+                else "I could not generate an answer from the available files."
+            )
         from marvinos_common.ask_grounding import (
             ask_citations,
             collapse_repeated_answer,
@@ -5906,6 +6479,127 @@ def _run_ask(
     return result
 
 
+_FILE_SEARCH_MODES = {"filesystem", "rag", "both"}
+_WEB_ASK_MODES = {"web", "rag-web"}
+
+
+def _history_role_content(item: Any) -> tuple[str, str]:
+    if hasattr(item, "role"):
+        return str(item.role or ""), str(item.content or "")
+    if isinstance(item, dict):
+        return str(item.get("role") or ""), str(item.get("content") or "")
+    return "", ""
+
+
+def _rewrite_search_choice(req: AskRequest) -> AskRequest:
+    from marvinos_common.ask_retrieval_plan import is_search_choice_clarify, parse_search_choice
+
+    history = list(req.history or [])
+    if len(history) < 2:
+        return req
+    prev_role, prev_question = _history_role_content(history[-2])
+    last_role, last_answer = _history_role_content(history[-1])
+    if prev_role != "user" or last_role != "assistant":
+        return req
+    if not is_search_choice_clarify(last_answer):
+        return req
+    choice = parse_search_choice(req.question)
+    if not choice or not prev_question.strip():
+        return req
+    mode = {"web": "web", "rag": "both", "both": "rag-web"}[choice]
+    payload = req.model_dump()
+    payload["question"] = prev_question.strip()
+    payload["mode"] = mode
+    payload["history"] = [
+        item.model_dump() if hasattr(item, "model_dump") else item for item in history[:-2]
+    ]
+    payload["retrieval_plan"] = None
+    return AskRequest(**payload)
+
+
+def _file_search_mode(mode: str) -> str:
+    if mode in _FILE_SEARCH_MODES:
+        return mode
+    return "both"
+
+
+def _ask_needs_web(mode: str) -> bool:
+    return mode in _WEB_ASK_MODES
+
+
+def _ask_needs_files(mode: str) -> bool:
+    return mode != "web"
+
+
+def _resolve_auto_mode(mode: str, plan: Any) -> str:
+    if mode != "auto":
+        return mode
+    target = str(getattr(plan, "search_target", "") or "rag")
+    if target == "web":
+        return "web"
+    if target == "both":
+        return "rag-web"
+    return "both"
+
+
+def _plan_search_target(question: str, plan: Any) -> Any:
+    from marvinos_common.ask_retrieval_plan import heuristic_search_target
+
+    if plan is None:
+        return plan
+    target, unsure = heuristic_search_target(question)
+    planned = str(getattr(plan, "search_target", "") or "rag")
+    if getattr(plan, "source", "") == "fallback" or getattr(plan, "search_target_unsure", False):
+        plan.search_target = target
+        plan.search_target_unsure = unsure
+        return plan
+    # A confident public-web or file cue wins over a 1.5B plan that guessed the other source.
+    if not unsure and target != planned:
+        plan.search_target = target
+        plan.search_target_unsure = False
+        return plan
+    # A vague question that the model still sends to files should ask instead of guessing.
+    if unsure and planned == "rag":
+        plan.search_target_unsure = True
+    return plan
+
+
+def _web_hits_and_context(query: str) -> tuple[list[SearchHit], str]:
+    from web_research import web_page_text, web_research
+
+    data = web_research(query, 3)
+    pages = {
+        str(page.get("url") or ""): page
+        for page in (data.get("pages") or [])
+        if isinstance(page, dict)
+    }
+    hits: list[SearchHit] = []
+    bits: list[str] = []
+    for row in data.get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or "").strip()
+        if not url:
+            continue
+        page = pages.get(url) or {}
+        title = str(page.get("title") or row.get("title") or url).strip() or url
+        snippet = str(row.get("snippet") or "").strip()
+        body = web_page_text(page, snippet)
+        hits.append(
+            SearchHit(
+                path=url,
+                host_path=url,
+                filename=title[:180],
+                summary=snippet or None,
+                snippet=snippet or None,
+                sources=["web"],
+                selected=True,
+            )
+        )
+        bits.append(f"Web source: {title}\nURL: {url}\n{body[:3500]}".strip())
+    return hits, "\n\n".join(bits).strip()
+
+
 def _prepare_ask(req: AskRequest) -> AskPrepareResponse:
     """Understand the request and either acknowledge it or ask a clarifying question.
 
@@ -5919,12 +6613,20 @@ def _prepare_ask(req: AskRequest) -> AskPrepareResponse:
     )
     from marvinos_common.prompts import PromptLoader
 
+    req = _rewrite_search_choice(req)
     assistant_name = (req.assistant_name or "").strip() or None
     question_for_retrieval = _strip_assistant_name(req.question, assistant_name) or req.question
     try:
         question_for_retrieval = collapse_spelled_letters(question_for_retrieval)
     except Exception:
         pass
+
+    if req.mode == "host-diagnosis":
+        return AskPrepareResponse(
+            action="local",
+            question=req.question,
+            acknowledgment="I'll look at the host failure, not your files.",
+        )
 
     if _is_health_intent(question_for_retrieval) or _is_health_intent(req.question):
         return AskPrepareResponse(
@@ -5973,6 +6675,30 @@ def _prepare_ask(req: AskRequest) -> AskPrepareResponse:
             clarify_question=plan.clarify_question.strip(),
             retrieval_plan=plan.as_status(),
         )
+    if req.mode == "auto":
+        from marvinos_common.ask_retrieval_plan import WEB_RAG_CLARIFY
+
+        plan = _plan_search_target(question_for_retrieval, plan)
+        if plan.search_target_unsure:
+            plan.needs_clarification = True
+            plan.clarify_question = WEB_RAG_CLARIFY
+            return AskPrepareResponse(
+                action="clarify",
+                question=question_for_retrieval,
+                acknowledgment="",
+                clarify_question=WEB_RAG_CLARIFY,
+                retrieval_plan=plan.as_status(),
+            )
+        req.mode = _resolve_auto_mode(req.mode, plan)
+    elif req.mode == "web":
+        plan.search_target = "web"
+        plan.search_target_unsure = False
+    elif req.mode == "rag-web":
+        plan.search_target = "both"
+        plan.search_target_unsure = False
+    else:
+        plan.search_target = "rag"
+        plan.search_target_unsure = False
     return AskPrepareResponse(
         action="search",
         question=question_for_retrieval,
@@ -6051,6 +6777,167 @@ def fs_health_scan_status() -> dict[str, Any]:
 def fs_health_scan_start() -> dict[str, Any]:
     """Check ext4+ filesystems and requeue /home files missing from RAG."""
     return start_scan(settings, repo)
+
+
+def _snapshot_http_error(exc: SnapshotError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/ops/disk-space")
+def ops_disk_space(home: bool = Query(False)) -> dict[str, Any]:
+    from marvinos_common.disk_space import disk_space_summary
+
+    return disk_space_summary(repo, home_only=bool(home))
+
+
+@app.get("/ops/diagnose")
+def ops_diagnose(unit: str = Query("")) -> dict[str, Any]:
+    from marvinos_common.diagnose import failed_units, gather_bundle
+
+    chosen = unit.strip() or None
+    return {"bundle": gather_bundle(unit=chosen), "failed_units": failed_units()}
+
+
+@app.get("/ops/update/status")
+def ops_update_status() -> dict[str, Any]:
+    from marvinos_common.pre_update import last_pre_update
+    from marvinos_common.snapshots import capability
+
+    cap = capability()
+    last = last_pre_update()
+    return {
+        "snapshots_supported": bool(cap.get("supported")),
+        "reason": cap.get("reason") or "",
+        "last_pre_update": last,
+        "command": "sudo marvinos update",
+    }
+
+
+@app.post("/ops/snapshots/{snap_id}/unpin")
+def snapshots_unpin(snap_id: str) -> dict[str, Any]:
+    from marvinos_common.snapshots import unpin_snapshot
+
+    return unpin_snapshot(snap_id)
+
+
+@app.get("/ops/snapshots")
+def snapshots_status() -> dict[str, Any]:
+    """Return snapshot capability, schedule, space, and local generations."""
+    return snapshot_overview()
+
+
+@app.post("/ops/snapshots")
+def snapshots_create(req: SnapshotCreateRequest | None = None) -> dict[str, Any]:
+    """Start a paired @ + @home snapshot with /boot and ESP archives."""
+    comment = (req.comment if req else "") or ""
+    try:
+        return start_create_async(comment=comment, kind="manual")
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+
+
+@app.post("/ops/snapshots/prune")
+def snapshots_prune() -> dict[str, Any]:
+    try:
+        return prune_snapshots()
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+
+
+@app.get("/ops/snapshots/config")
+def snapshots_config_get() -> dict[str, Any]:
+    return load_snapshot_config()
+
+
+@app.post("/ops/snapshots/config")
+def snapshots_config_set(req: SnapshotConfigRequest) -> dict[str, Any]:
+    payload = {k: v for k, v in req.model_dump().items() if v is not None}
+    try:
+        return save_snapshot_config(payload)
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+
+
+@app.delete("/ops/snapshots/{snap_id}")
+def snapshots_delete(snap_id: str) -> dict[str, Any]:
+    try:
+        return delete_snapshot(snap_id)
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+
+
+@app.post("/ops/snapshots/{snap_id}/restore")
+def snapshots_restore(snap_id: str) -> dict[str, Any]:
+    try:
+        return start_restore_async(snap_id)
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+
+
+@app.get("/ops/snapshots/{snap_id}/browse")
+def snapshots_browse(snap_id: str, path: str = Query("/")) -> dict[str, Any]:
+    """List one directory inside a snapshot so a file or folder can be restored."""
+    try:
+        return browse_snapshot(snap_id, path)
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+
+
+class SnapshotSendRequest(BaseModel):
+    peer_id: str
+    incremental: bool = False
+
+
+class SnapshotReceiveApplyRequest(BaseModel):
+    path: str
+
+
+@app.get("/ops/snapshots/receive-capability")
+def snapshots_receive_capability() -> dict[str, Any]:
+    from marvinos_common.snapshot_transfer import receive_capability
+
+    return receive_capability()
+
+
+@app.post("/ops/snapshots/{snap_id}/send")
+def snapshots_send(snap_id: str, req: SnapshotSendRequest) -> dict[str, Any]:
+    from marvinos_common.snapshot_transfer import start_send_async
+
+    try:
+        return start_send_async(snap_id, req.peer_id, incremental=bool(req.incremental))
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+
+
+@app.post("/ops/snapshots/receive-apply")
+def snapshots_receive_apply(req: SnapshotReceiveApplyRequest) -> dict[str, Any]:
+    from marvinos_common.snapshot_transfer import INCOMING_DIR, apply_received_tar
+
+    path = Path(req.path).resolve()
+    incoming = INCOMING_DIR.resolve()
+    if incoming not in path.parents and path != incoming:
+        raise HTTPException(status_code=400, detail="Snapshot receive path is not allowed.")
+    try:
+        return apply_received_tar(path)
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
+    finally:
+        if path.is_file() and incoming in path.parents:
+            path.unlink(missing_ok=True)
+
+
+@app.post("/ops/snapshots/{snap_id}/restore-file")
+def snapshots_restore_file(snap_id: str, req: SnapshotFileRestoreRequest) -> dict[str, Any]:
+    """Restore a file, symlink, or folder from a snapshot onto the live system."""
+    try:
+        return restore_snapshot_file(
+            snap_id,
+            req.path,
+            dest=req.dest,
+            overwrite=bool(req.overwrite),
+        )
+    except SnapshotError as exc:
+        raise _snapshot_http_error(exc) from exc
 
 
 @app.get("/ops/vision-queue-dirs")
@@ -6835,14 +7722,10 @@ def _probe_link(link: dict[str, Any]) -> dict[str, Any]:
 
 
 def _peer_links_view() -> list[dict[str, Any]]:
-    """Outgoing links (hosts whose GPUs this host can use) with live reachability.
-
-    Disabled links (including fleet members the user Unlinked) are omitted so the
-    panel matches what sticky workers will actually use.
-    """
+    """Outgoing Fleet Group GPU links with live reachability."""
     from concurrent.futures import ThreadPoolExecutor
 
-    links = [x for x in peer_links.load_links() if x.get("enabled", True)]
+    links = list(peer_links.load_links())
     if not links:
         return []
     with ThreadPoolExecutor(max_workers=min(8, len(links))) as pool:
@@ -6893,23 +7776,6 @@ def ops_peer_status() -> dict[str, Any]:
     peer_env = Path(os.environ.get("MARVINOS_PEER_ENV", "/etc/marvinos/peer.env"))
     mode = _read_env_key(sys_env, "MARVINOS_MODE") or "full"
     gw_state = _unit_active("marvinos-peer-gateway.service")
-    state = _load_peers_state()
-    peers_out = []
-    for pid, rec in (state.get("peers") or {}).items():
-        if not isinstance(rec, dict):
-            continue
-        peers_out.append(
-            {
-                "peer_id": pid,
-                "name": str(rec.get("name") or pid),
-                "client_hostname": str(rec.get("client_hostname") or ""),
-                "collection": str(rec.get("collection") or ""),
-                "created_at": str(rec.get("created_at") or ""),
-                "last_seen": str(rec.get("last_seen") or ""),
-                "revoked": bool(rec.get("revoked")),
-            }
-        )
-    peers_out.sort(key=lambda x: (x["revoked"], x["name"].lower()))
     fair_share: dict[str, Any] | None = None
     if gw_state == "active":
         try:
@@ -6944,7 +7810,7 @@ def ops_peer_status() -> dict[str, Any]:
         "paired_provider": _read_env_key(peer_env, "MARVINOS_PEER_URL"),
         "paired_collection": _read_env_key(peer_env, "QDRANT_COLLECTION")
         or _read_env_key(peer_env, "MARVINOS_PEER_COLLECTION"),
-        "peers": peers_out,
+        "peers": [],
         "fair_share": fair_share,
         "fleet": _fleet_group_status(fair_share),
     }
@@ -7032,10 +7898,14 @@ class FleetInitOpsRequest(BaseModel):
 
 class FleetInviteOpsRequest(BaseModel):
     name: str = ""
-    role: Literal["thick", "thin"] = "thin"
+    role: str = ""
     host: str = ""
     port: int = 8443
     ttl: int = 600
+
+
+class FleetJoinPreviewRequest(BaseModel):
+    provider: str
 
 
 class FleetJoinOpsRequest(BaseModel):
@@ -7106,7 +7976,6 @@ def ops_fleet_invite(req: FleetInviteOpsRequest) -> dict[str, Any]:
     state.setdefault("pair_codes", {})[code] = {
         "name": (req.name or f"node-{peer_id[:6]}").strip(),
         "peer_id": peer_id,
-        "role": req.role,
         "fleet_invite": True,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "expires_ts": time.time() + ttl,
@@ -7125,22 +7994,68 @@ def ops_fleet_invite(req: FleetInviteOpsRequest) -> dict[str, Any]:
     except Exception:
         fp = ""
     fp_arg = f" --fingerprint {fp}" if fp else ""
-    if req.role == "thick":
-        cmd = (
-            f"sudo marvinos-peer fleet join {join_url} --code {code} "
-            f"--role thick --url https://<joining-host>:8443{fp_arg}"
-        )
-    else:
-        cmd = f"sudo marvinos-peer fleet join {join_url} --code {code} --role thin{fp_arg}"
+    cmd = f"sudo marvinos-peer fleet join {join_url} --code {code}{fp_arg}"
     return {
         "ok": True,
         "code": code,
-        "role": req.role,
         "provider": join_url,
         "command": cmd,
         "cert_sha256": fp,
         "ttl": ttl,
     }
+
+
+def _normalize_fleet_provider(raw: str) -> str:
+    from marvinos_common.peer_trust import PeerTrustError, assert_join_target_allowed
+
+    provider = (raw or "").strip().rstrip("/")
+    if not provider:
+        raise HTTPException(status_code=400, detail="Provider host or URL required")
+    if not provider.startswith("http://") and not provider.startswith("https://"):
+        provider = f"https://{provider}:8443"
+    try:
+        return assert_join_target_allowed(provider)
+    except PeerTrustError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _fleet_join_preview(provider: str) -> dict[str, Any]:
+    from marvinos_common.peer_trust import PeerTrustError, fetch_provider_pem, tofu_pq_ssl_context
+
+    try:
+        _pem, fp = fetch_provider_pem(provider)
+        tofu_ctx = tofu_pq_ssl_context(
+            provider,
+            expected_sha256=fp,
+            require_fingerprint=True,
+        )
+    except PeerTrustError as exc:
+        raise HTTPException(status_code=502, detail=f"Could not read {provider}: {exc}") from exc
+    try:
+        with httpx.Client(verify=tofu_ctx, timeout=10.0) as client:
+            resp = client.get(f"{provider}/peer/health")
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach {provider}: {exc}") from exc
+    if resp.status_code != 200:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+    data = resp.json() if resp.content else {}
+    if not isinstance(data, dict):
+        data = {}
+    hostname = str(data.get("hostname") or data.get("fqdn") or provider)
+    return {
+        "ok": True,
+        "provider": provider,
+        "hostname": hostname,
+        "fqdn": str(data.get("fqdn") or hostname),
+        "cert_sha256": str(data.get("cert_sha256") or fp),
+        "fleet_id": str(data.get("fleet_id") or ""),
+    }
+
+
+@app.post("/ops/fleet/join/preview")
+def ops_fleet_join_preview(req: FleetJoinPreviewRequest) -> dict[str, Any]:
+    provider = _normalize_fleet_provider(req.provider)
+    return _fleet_join_preview(provider)
 
 
 @app.post("/ops/fleet/join")
@@ -7149,26 +8064,17 @@ def ops_fleet_join(req: FleetJoinOpsRequest) -> dict[str, Any]:
     from marvinos_common import fleet_roster
     from marvinos_common.peer_trust import (
         PeerTrustError,
-        assert_join_target_allowed,
         tofu_pq_ssl_context,
         trust_env_lines,
     )
 
-    provider = req.provider.strip().rstrip("/")
-    if not provider:
-        raise HTTPException(status_code=400, detail="Provider host or URL required")
-    if not provider.startswith("http://") and not provider.startswith("https://"):
-        provider = f"https://{provider}:8443"
-    try:
-        provider = assert_join_target_allowed(provider)
-    except PeerTrustError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    provider = _normalize_fleet_provider(req.provider)
     code = req.code.strip().upper()
     if not code:
         raise HTTPException(status_code=400, detail="Invite code required")
 
     mode = (_read_env_key(Path("/etc/marvinos/system.env"), "MARVINOS_MODE") or "full").strip().lower()
-    role = (req.role or ("thin" if mode == "thin" else "thick")).strip().lower()
+    role = "thin" if mode == "thin" else "thick"
     my_url = req.url.strip()
     cert_pem = ""
     cert_fp = ""
@@ -7180,10 +8086,13 @@ def ops_fleet_join(req: FleetJoinOpsRequest) -> dict[str, Any]:
         tls_cert = Path(os.environ.get("MARVINOS_PEER_TLS_CERT", "/etc/marvinos/peer-tls/cert.pem"))
         cert_pem, cert_fp = fleet_roster.cert_pem_and_fingerprint(tls_cert)
 
+    fingerprint = (req.fingerprint or "").strip()
+    if not fingerprint and not req.trust_first_use:
+        fingerprint = str(_fleet_join_preview(provider).get("cert_sha256") or "")
     try:
         tofu_ctx = tofu_pq_ssl_context(
             provider,
-            expected_sha256=req.fingerprint,
+            expected_sha256=fingerprint,
             require_fingerprint=not bool(req.trust_first_use),
         )
     except PeerTrustError as exc:
@@ -7328,205 +8237,6 @@ def ops_fleet_sync() -> dict[str, Any]:
     }
 
 
-@app.post("/ops/peer/allow")
-def ops_peer_allow(req: PeerAllowRequest) -> dict[str, Any]:
-    import hashlib
-    import secrets
-    import socket
-    import ssl
-
-    state = _load_peers_state()
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    p1 = "".join(secrets.choice(alphabet) for _ in range(4))
-    p2 = "".join(secrets.choice(alphabet) for _ in range(4))
-    code = f"MVO-{p1}-{p2}"
-    peer_id = secrets.token_hex(6)
-    ttl = max(60, min(3600, int(req.ttl or 600)))
-    name = (req.name or "").strip() or f"peer-{peer_id[:6]}"
-    state.setdefault("pair_codes", {})[code] = {
-        "name": name,
-        "peer_id": peer_id,
-        "created_at": utc_now(),
-        "expires_ts": time.time() + ttl,
-    }
-    _save_peers_state(state)
-
-    host = (req.host or "").strip() or socket.getfqdn() or socket.gethostname()
-    port = max(1, min(65535, int(req.port or 8443)))
-    provider_url = f"https://{host}:{port}"
-    fp = ""
-    cert_path = Path(os.environ.get("MARVINOS_PEER_TLS_CERT", "/etc/marvinos/peer-tls/cert.pem"))
-    if cert_path.is_file():
-        try:
-            der = ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))
-            fp = hashlib.sha256(der).hexdigest()
-        except Exception:
-            pass
-    return {
-        "code": code,
-        "name": name,
-        "peer_id": peer_id,
-        "ttl": ttl,
-        "provider_url": provider_url,
-        "cert_sha256": fp,
-        "join_command": (
-            f"sudo marvinos-peer join {provider_url} --code {code}"
-            + (f" --fingerprint {fp}" if fp else "")
-        ),
-    }
-
-
-@app.post("/ops/peer/join")
-def ops_peer_join(req: PeerJoinRequest) -> dict[str, Any]:
-    import socket
-
-    from marvinos_common.peer_trust import (
-        PeerTrustError,
-        assert_join_target_allowed,
-        pin_provider_ca,
-        tofu_pq_ssl_context,
-        trust_env_lines,
-    )
-
-    provider = (req.provider or "").strip().rstrip("/")
-    code = (req.code or "").strip().upper()
-    if not provider or not code:
-        raise HTTPException(status_code=400, detail="Provider URL/host and pairing code required")
-    if not provider.startswith("http://") and not provider.startswith("https://"):
-        provider = f"https://{provider}:8443"
-    try:
-        provider = assert_join_target_allowed(provider)
-    except PeerTrustError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    try:
-        tofu_ctx = tofu_pq_ssl_context(
-            provider,
-            expected_sha256=req.fingerprint,
-            require_fingerprint=not bool(req.trust_first_use),
-        )
-    except PeerTrustError as exc:
-        raise HTTPException(status_code=502, detail=f"Pairing refused for {provider}: {exc}") from exc
-
-    try:
-        with httpx.Client(verify=tofu_ctx, timeout=20.0) as client:
-            resp = client.post(
-                f"{provider}/peer/pair",
-                json={"code": code, "client_hostname": socket.gethostname()},
-            )
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"Could not reach provider {provider}: {exc}") from exc
-    if resp.status_code != 200:
-        raise HTTPException(
-            status_code=resp.status_code,
-            detail=f"Pairing rejected ({resp.status_code}): {resp.text[:300]}",
-        )
-    data = resp.json()
-    token = str(data["token"])
-    collection = str(data["collection"])
-    peer_id = str(data["peer_id"])
-    prov_host = str(data.get("provider_hostname") or provider)
-
-    peer_env = Path(os.environ.get("MARVINOS_PEER_ENV", "/etc/marvinos/peer.env"))
-    peer_env.parent.mkdir(parents=True, exist_ok=True)
-    mode = (
-        _read_env_key(Path("/etc/marvinos/system.env"), "MARVINOS_MODE") or "full"
-    ).strip().lower()
-    thin = mode == "thin"
-    ollama_url = f"{provider}/peer/ollama"
-
-    # Every pairing is a link (own token) so this host can use any number of other
-    # hosts' GPUs. peer.env keeps only the primary provider: for a thin client the one
-    # serving Qdrant/Whisper/TTS; for a full host the first pairing (legacy compat).
-    primary = (thin and not req.gpu_only) or (not thin and not peer_env.is_file())
-    peer_links.upsert_link(
-        url=provider,
-        token=token,
-        peer_id=peer_id,
-        name=prov_host,
-        collection=collection,
-        cert_sha256=str(data.get("cert_sha256") or ""),
-        use_gpu=True,
-    )
-    if primary:
-        from marvinos_common import secrets_store
-
-        header = [
-            f"# Paired with {prov_host} ({provider}) at {utc_now()}",
-            f"MARVINOS_PEER_ID={peer_id}",
-            f"MARVINOS_PEER_URL={provider}",
-        ]
-        extra: list[str] = []
-        if thin:
-            extra.extend(
-                [
-                    f"OLLAMA_BASE_URL={ollama_url}",
-                    f"QDRANT_URI={provider}/peer/qdrant",
-                    f"QDRANT_COLLECTION={collection}",
-                    f"MARVINOS_WHISPER_URL={provider}/peer/whisper",
-                    f"MARVINOS_TTS_URL={provider}/peer/tts",
-                ]
-            )
-            # Provider uses a self-signed cert: pin it (fingerprint from the pairing response).
-            try:
-                ca_path, _fp = pin_provider_ca(provider, data.get("cert_sha256"))
-            except PeerTrustError as exc:
-                raise HTTPException(status_code=502, detail=f"Pairing aborted: {exc}") from exc
-            extra.extend(trust_env_lines(ca_path))
-        else:
-            extra.extend(
-                [
-                    f"# Full mode: local GPU kept; peer Ollama available at {ollama_url}",
-                    f"MARVINOS_PEER_OLLAMA_URL={ollama_url}",
-                    f"MARVINOS_PEER_COLLECTION={collection}",
-                ]
-            )
-        secrets_store.write_peer_env(
-            peer_env, header_lines=header, token=token, extra_lines=extra
-        )
-        try:
-            import grp
-
-            os.chown(peer_env, 0, grp.getgrnam("marvinos").gr_gid)
-        except Exception:
-            pass
-    # The peer's Ollama reaches services via peer-links.json; drop any older manual
-    # ollama_endpoints.json copy so "unlink" fully removes it.
-    try:
-        peer_links.purge_manual_endpoint(provider, settings.config_dir)
-    except Exception:
-        pass
-
-    # Restart background workers asynchronously so this HTTP response returns cleanly.
-    def _restart_later() -> None:
-        time.sleep(0.5)
-        subprocess.run(
-            [
-                "systemctl",
-                "restart",
-                "marvinos-ranker.service",
-                "marvinos-context-builder.service",
-                "marvinos-indexer.service",
-                "marvinos-rag-indexer.service",
-                "marvinos-vision-indexer.service",
-                "marvinos-file-api.service",
-            ],
-            check=False,
-        )
-
-    threading.Thread(target=_restart_later, daemon=True).start()
-    return {
-        "status": "paired",
-        "peer_id": peer_id,
-        "provider_hostname": prov_host,
-        "provider_url": provider,
-        "collection": collection,
-        "mode": mode,
-        "ollama_routing": "thin-via-provider" if (thin and primary) else "gpu-link",
-        "primary": primary,
-    }
-
-
 @app.post("/ops/peer/link/use")
 def ops_peer_link_use(req: PeerLinkUseRequest) -> dict[str, Any]:
     """Turn use of a linked host's GPUs on or off without forgetting the pairing."""
@@ -7570,80 +8280,100 @@ def ops_peer_unlink(req: PeerRevokeRequest) -> dict[str, Any]:
     return out
 
 
-@app.post("/ops/peer/revoke")
-def ops_peer_revoke(req: PeerRevokeRequest) -> dict[str, Any]:
-    target = (req.target or "").strip()
-    if not target:
-        raise HTTPException(status_code=400, detail="Peer name or peer_id required")
-    state = _load_peers_state()
-    peers = state.get("peers") or {}
-    matched = 0
-    for pid, rec in peers.items():
-        if isinstance(rec, dict) and (pid == target or rec.get("name") == target):
-            rec["revoked"] = True
-            matched += 1
-    if not matched:
-        raise HTTPException(status_code=404, detail=f"No peer matching '{target}'")
-    _save_peers_state(state)
-    return {"status": "revoked", "target": target, "count": matched}
+def _exclusion_request_paths(paths: list[str], path: str = "") -> list[str]:
+    collected = [str(item).strip() for item in paths if str(item).strip()]
+    single = (path or "").strip()
+    if single:
+        collected.append(single)
+    if not collected:
+        raise HTTPException(status_code=400, detail="At least one path is required")
+    return collected
+
+
+def _dequeue_excluded_paths(paths: list[str]) -> dict[str, int]:
+    dropped = 0
+    jobs = 0
+    for pref in paths:
+        dropped += repo.mark_deleted_under_prefix(pref)
+        jobs += repo.drop_jobs_under_prefix(pref)
+    return {"marked_deleted": dropped, "dropped_jobs": jobs}
+
+
+def _restart_indexers_unless_paused(restart: bool) -> tuple[dict[str, str], bool]:
+    """Reload indexers after an exclusion change without clearing a pause."""
+    if not restart:
+        return {}, False
+    if repo.indexing_paused():
+        return {unit: _unit_active(unit) for unit in _INDEXER_UNITS}, False
+    return _systemctl_indexer_units("restart"), True
 
 
 @app.get("/ops/exclusions")
-def ops_get_exclusions() -> dict[str, Any]:
-    """Read excluded directory paths (same file as desktop Directory setup)."""
-    ex_file = settings.config_dir / "exclusions.json"
-    paths: list[str] = []
-    if ex_file.is_file():
-        try:
-            data = json.loads(ex_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("paths"), list):
-                paths = [str(x).strip() for x in data["paths"] if str(x).strip()]
-        except Exception:
-            pass
-    return {"paths": paths, "config_file": str(ex_file)}
+def ops_get_exclusions(path: str | None = Query(default=None)) -> dict[str, Any]:
+    """Read excluded paths (same file as desktop Directory setup)."""
+    ex_file = exclusions_file(settings.config_dir)
+    paths = load_exclusion_paths(ex_file)
+    payload: dict[str, Any] = {"paths": paths, "config_file": str(ex_file)}
+    target = (path or "").strip()
+    if target:
+        membership = rag_membership(
+            target,
+            scan_roots=[str(root) for root in settings.resolved_scan_roots()],
+            name_exclusions=settings.resolved_exclusions(),
+            exclude_hidden=settings.exclude_hidden,
+            path_prefixes=paths,
+        )
+        payload["path"] = target
+        payload.update(membership)
+    return payload
 
 
 @app.post("/ops/exclusions")
 def ops_save_exclusions(req: ExclusionsUpdateRequest) -> dict[str, Any]:
     """Save excluded directory paths and optionally restart indexers."""
-    ex_file = settings.config_dir / "exclusions.json"
-    data: dict[str, Any] = {}
-    if ex_file.is_file():
-        try:
-            loaded = json.loads(ex_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-            elif isinstance(loaded, list):
-                data = {"exclude": loaded}
-        except Exception:
-            data = {}
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for raw in req.paths:
-        val = str(raw).strip()
-        if not val:
-            continue
-        if val != "/":
-            val = val.rstrip("/")
-        if val not in seen:
-            seen.add(val)
-            cleaned.append(val)
-    data["paths"] = cleaned
-    if "exclude" not in data or not isinstance(data.get("exclude"), list):
-        data["exclude"] = [
-            ".git", ".cache", "__pycache__", "node_modules", ".venv", "venv",
-            "target", ".local", ".npm", ".cargo", "MarvinOS_Data",
-        ]
-    ex_file.parent.mkdir(parents=True, exist_ok=True)
-    ex_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    ex_file = exclusions_file(settings.config_dir)
+    previous = set(load_exclusion_paths(ex_file))
+    cleaned = save_exclusion_paths(ex_file, list(req.paths))
+    added = [item for item in cleaned if item not in previous]
+    dequeued = _dequeue_excluded_paths(added) if added else {"marked_deleted": 0, "dropped_jobs": 0}
+    units, restarted = _restart_indexers_unless_paused(req.restart_indexers)
+    return {
+        "status": "saved",
+        "paths": cleaned,
+        "count": len(cleaned),
+        "units": units,
+        "restarted": restarted,
+        "indexing_paused": repo.indexing_paused(),
+        **dequeued,
+    }
+
+
+@app.post("/ops/exclusions/path")
+def ops_set_exclusion_path(req: ExclusionPathRequest) -> dict[str, Any]:
+    """Exclude or include one or more files/folders from indexing and RAG."""
+    ex_file = exclusions_file(settings.config_dir)
     try:
-        ex_file.chmod(0o660)
-    except OSError:
-        pass
-    units: dict[str, str] = {}
-    if req.restart_indexers:
-        units = _systemctl_indexer_units("restart")
-    return {"status": "saved", "paths": cleaned, "count": len(cleaned), "units": units}
+        targets = _exclusion_request_paths(req.paths, req.path)
+        result = set_paths_excluded(ex_file, targets, excluded=bool(req.excluded))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    dequeued = {"marked_deleted": 0, "dropped_jobs": 0}
+    if req.excluded and result["changed"]:
+        dequeued = _dequeue_excluded_paths(result["changed"])
+    units, restarted = _restart_indexers_unless_paused(
+        req.restart_indexers and bool(result["changed"])
+    )
+    return {
+        "status": "excluded" if req.excluded else "included",
+        "paths": result["paths"],
+        "changed": result["changed"],
+        "blocked": result["blocked"],
+        "excluded": bool(req.excluded),
+        "units": units,
+        "restarted": restarted,
+        "indexing_paused": repo.indexing_paused(),
+        **dequeued,
+    }
 
 
 @app.get("/ops/llmworker/deploy.zip")
@@ -7824,19 +8554,23 @@ def ops_save_ollama_endpoints(req: OllamaEndpointsUpdateRequest) -> dict[str, An
     return {"status": "saved", "endpoints": ep_payload, "applied": applied}
 
 
-@app.post("/open")
-def open_file(req: OpenFileRequest) -> dict[str, Any]:
-    """Proxy open request to host desktop agent (same-origin for HTTPS UI)."""
+def _indexed_record_for_path(path: str):
     from marvinos_common.config import host_path_to_container
 
-    rec = repo.get_by_path(req.path)
+    rec = repo.get_by_path(path)
     if not rec:
-        mapped = host_path_to_container(req.path, settings)
+        mapped = host_path_to_container(path, settings)
         rec = repo.get_by_path(str(mapped))
     if not rec:
         raise HTTPException(status_code=404, detail="File not in index")
     _require_path_access(rec.path)
+    return rec
 
+
+@app.post("/open")
+def open_file(req: OpenFileRequest) -> dict[str, Any]:
+    """Proxy open request to host desktop agent (same-origin for HTTPS UI)."""
+    rec = _indexed_record_for_path(req.path)
     host_path = to_host_path(rec.path)
     try:
         return _agent_open_host_path(host_path)
@@ -7849,6 +8583,26 @@ def open_file(req: OpenFileRequest) -> dict[str, Any]:
         ) from exc
 
 
+@app.post("/reveal")
+def reveal_file(req: OpenFileRequest) -> dict[str, Any]:
+    """Open the containing folder of an indexed file on the host desktop."""
+    rec = _indexed_record_for_path(req.path)
+    host_path = to_host_path(rec.path)
+    folder = str(Path(host_path).parent)
+    try:
+        result = _agent_open_host_path(folder)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"desktop agent unreachable at {settings.desktop_agent_url}: {exc}",
+        ) from exc
+    result["path"] = folder
+    result["file_path"] = host_path
+    return result
+
+
 @app.get("/config/public")
 def public_config() -> dict[str, Any]:
     return {
@@ -7858,3 +8612,69 @@ def public_config() -> dict[str, Any]:
         "ask_enabled": True,
         "enforce_user_access": bool(settings.enforce_user_access),
     }
+
+
+from capability_api import register_capability_routes  # noqa: E402
+from chat_api import register_chat_routes  # noqa: E402
+from models_api import register_model_routes  # noqa: E402
+from vision_api import register_vision_routes  # noqa: E402
+
+register_capability_routes(
+    app,
+    repo=repo,
+    interactive_hold=_interactive_gpu_hold,
+    require_path_access=_require_path_access,
+    to_host_path=to_host_path,
+)
+register_model_routes(app, repo=repo)
+register_vision_routes(
+    app,
+    repo=repo,
+    may_read=_principal_may_read,
+    require_path_access=_require_path_access,
+    to_host_path=to_host_path,
+    rag_enabled=lambda: bool(settings.rag_enabled),
+    open_host_path=_agent_open_host_path,
+    match_threshold=lambda kind: (
+        float(settings.face_match_threshold)
+        if kind == "person"
+        else float(settings.object_match_threshold)
+    ),
+    current_principal=get_current_principal,
+)
+
+
+def _launch_chat_via_agent(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ask the desktop agent to start or present MarvinOS Chat for this user."""
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(
+                f"{settings.desktop_agent_url.rstrip('/')}/launch-chat",
+                json=payload,
+                headers=_desktop_agent_headers(),
+            )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"desktop agent unreachable at {settings.desktop_agent_url}: {exc}",
+        ) from exc
+    try:
+        body = resp.json()
+    except Exception:
+        body = {}
+    if resp.status_code >= 400:
+        detail = body.get("detail") or body.get("status") or f"desktop agent HTTP {resp.status_code}"
+        raise HTTPException(status_code=resp.status_code if resp.status_code in {400, 403, 404, 503} else 502, detail=detail)
+    return body if isinstance(body, dict) else {"status": "launched"}
+
+
+register_chat_routes(
+    app,
+    AskRequest=AskRequest,
+    prepare_ask=lambda req: _prepare_ask(req),
+    run_ask=lambda req: _run_ask(req),
+    ask_events=lambda req: _ask_events(req),
+    interactive_hold=lambda: _interactive_gpu_hold(),
+    search_files=lambda **kwargs: search(**kwargs),
+    launch_chat=lambda payload: _launch_chat_via_agent(payload),
+)

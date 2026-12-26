@@ -149,6 +149,8 @@ ensure_runtime_prereqs() {
   # Used by indexer/extractors (.doc) and vision EXIF/XMP writeback.
   need_cmd antiword antiword
   need_cmd exiftool libimage-exiftool-perl
+  need_cmd btrfs btrfs-progs
+  need_cmd zstd zstd
   [ -e /etc/ssl/certs/ca-certificates.crt ] || missing+=(ca-certificates)
   python3 -c 'import ensurepip, venv' >/dev/null 2>&1 || missing+=(python3-venv)
   if [ "${#missing[@]}" -eq 0 ]; then
@@ -435,7 +437,7 @@ EOF
 }
 
 if [ "${INSTALL_MODE}" = "thin" ]; then
-  echo "==> Configuring Thin Client mode (offloading GPU/Qdrant/vision to a paired Provider)"
+  echo "==> Configuring Thin Client mode (offloading GPU/Qdrant/vision to a Fleet Group provider)"
   systemctl disable --now ollama.service marvinos-qdrant.service marvinos-whisper.service marvinos-peer-gateway.service marvinos-vision-indexer.service 2>/dev/null || true
   # Other units declare Wants= on these; mask so they are not pulled back in
   # (and crash-loop) on a thin client. Full mode unmasks them again.
@@ -472,9 +474,9 @@ if [ "${INSTALL_MODE}" = "thin" ]; then
     echo "  Peer:      $(grep -E '^MARVINOS_PEER_URL=' /etc/marvinos/peer.env | cut -d= -f2-)"
   else
     echo ""
-    echo "Next step — pair with a GPU Provider host:"
-    echo "  1. On the Provider: sudo marvinos-peer allow --name \"$(hostname -s)\""
-    echo "  2. On this host:    sudo marvinos-peer join https://<provider>:8443 --code <CODE>"
+    echo "Next step — join a Fleet Group:"
+    echo "  1. On a thick host: sudo marvinos-peer fleet invite --name \"$(hostname -s)\""
+    echo "  2. On this host:    sudo marvinos-peer fleet join https://<thick-host>:8443 --code <CODE>"
   fi
   echo ""
   echo "Force mode: sudo MARVINOS_MODE=full marvinos-setup"
@@ -551,6 +553,10 @@ echo "==> Vision embedding models (face + CLIP)"
 MARVINOS_DATA_ROOT="${DATA_ROOT}" "${ROOT}/native/bin/fetch-vision-models.sh" \
   || echo "    (vision models incomplete; re-run sudo marvinos-setup when the network is available)"
 
+echo "==> Speaker voice-print model"
+MARVINOS_DATA_ROOT="${DATA_ROOT}" "${ROOT}/native/bin/fetch-speaker-model.sh" \
+  || echo "    (speaker model incomplete; Chat will ask again after the model is present)"
+
 # Default Piper neural voice for full-host TTS (thin clients stay espeak-ng-only).
 if [ -x "${ROOT}/native/bin/fetch-piper-voice.sh" ]; then
   echo "==> Piper TTS voice"
@@ -589,6 +595,16 @@ fi
 
 systemctl start marvinos.target
 systemctl enable marvinos-web.service marvinos-fleet-sync.service >/dev/null 2>&1 || true
+# Snapshot timer is installed with the stack. Enable it on btrfs roots; the
+# engine skips scheduled creates until Files/Web turn the schedule on.
+if [ -f /etc/systemd/system/marvinos-snapshot.timer ]; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if [ "$(findmnt -no FSTYPE / 2>/dev/null || true)" = "btrfs" ]; then
+    install -d -m 0750 -o root -g marvinos /var/lib/marvinos/snapshots >/dev/null 2>&1 || \
+      install -d -m 0750 /var/lib/marvinos/snapshots
+    systemctl enable marvinos-snapshot.timer >/dev/null 2>&1 || true
+  fi
+fi
 systemctl restart marvinos-whisper.service marvinos-file-api.service marvinos-web.service marvinos-ranker.service marvinos-context-builder.service marvinos-tts.service marvinos-indexer.service marvinos-rag-indexer.service marvinos-vision-indexer.service marvinos-desktop-agent.service marvinos-peer-gateway.service marvinos-fleet-sync.service || true
 
 sleep 2
@@ -607,7 +623,7 @@ fi
 echo "  Qdrant:       http://127.0.0.1:6333"
 echo "  Peer Gateway: https://${ADVERTISE_HOST}:8443/peer/health"
 echo ""
-echo "Pair a thin client: sudo marvinos-peer allow --name <client-name>"
+echo "Invite a thin client: sudo marvinos-peer fleet invite --name <client-name>"
 echo ""
 echo "Desktop apps: marvinos-chat, marvinos-files (Preferences → API mode = native)"
 echo "Multi-GPU:    Files → Connection… → check local GPUs, then Save"

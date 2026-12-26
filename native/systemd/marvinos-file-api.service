@@ -18,8 +18,10 @@ RuntimeDirectoryMode=0750
 # CAP_SYS_RAWIO covers ATA/SATA SMART; NVMe SMART uses NVME_IOCTL_ADMIN_CMD,
 # which needs CAP_SYS_ADMIN (otherwise Drive health shows Permission denied).
 # CAP_SYS_MODULE lets the filesystem health scan load dm_snapshot for e2scrub.
-AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SYS_MODULE
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SETUID CAP_SETGID
+# btrfs receive restores ownership, modes, device nodes, and file capabilities
+# from a peer snapshot stream; those need the chown/mknod/fcap set below.
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_MKNOD CAP_SETFCAP CAP_LINUX_IMMUTABLE CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SYS_MODULE
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_MKNOD CAP_SETFCAP CAP_LINUX_IMMUTABLE CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SETUID CAP_SETGID
 ExecStart=/opt/marvinos/native/bin/run-file-api.sh
 Restart=on-failure
 RestartSec=3

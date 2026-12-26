@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STACK_ROOT="${MARVINOS_STACK_ROOT:-/opt/marvinos}"
 DATA_ROOT="${MARVINOS_DATA_ROOT:-/opt/MarvinOS_Data}"
-# Databases live outside any /home (root:marvinos, 0750); see migrate-db-to-varlib.sh.
+# Databases live outside any /home (root:marvinos, 0750, marvinos write ACL); see migrate-db-to-varlib.sh.
 DB_DIR="${MARVINOS_DB_DIR:-/var/lib/marvinos/indexer}"
 # Data must never live in a user's home directory. SRC_DATA is only an explicit one-time
 # migration source (MARVINOS_SRC_DATA=...), moved (not symlinked) into DATA_ROOT.
@@ -382,7 +382,20 @@ if command -v setfacl >/dev/null 2>&1; then
         setfacl -m "u:${_u}:rwX" /run/marvinos || true
         setfacl -m "u:${_u}:rw" /run/marvinos/file-api.sock || true
       fi
-      usermod -aG marvinos "${_u}" 2>/dev/null || true
+      _uid="$(id -u "${_u}" 2>/dev/null || true)"
+      if [ -n "${_uid}" ]; then
+        setfacl -R -m "u:${_uid}:rwX" "${DATA_ROOT}/indexer/config" || true
+        setfacl -R -d -m "u:${_uid}:rwX" "${DATA_ROOT}/indexer/config" || true
+        if [ -f /etc/marvinos/local-api.token ]; then
+          setfacl -m "u:${_uid}:r" /etc/marvinos/local-api.token || true
+        fi
+        if [ -S /run/marvinos/file-api.sock ]; then
+          setfacl -m "u:${_uid}:rwX" /run/marvinos || true
+          setfacl -m "u:${_uid}:rw" /run/marvinos/file-api.sock || true
+        fi
+      fi
+      # gpasswd can add NSS/directory users to the local marvinos group.
+      gpasswd -a "${_u}" marvinos >/dev/null 2>&1 || usermod -aG marvinos "${_u}" 2>/dev/null || true
     fi
   done
 fi
@@ -399,6 +412,7 @@ if [ -n "${_SETUP_USER}" ]; then
   chmod 644 /etc/marvinos/setup-user
 fi
 # Databases: root:marvinos 0750 under /var/lib (never inside a user's home).
+# migrate-db-to-varlib.sh then grants user marvinos a write ACL for the gateway.
 install -d -o root -g marvinos -m 0750 "${DB_DIR}"
 
 # Qdrant API key: reuse secrets store / legacy env if present (never rotate on re-setup)
@@ -495,6 +509,11 @@ if command -v setfacl >/dev/null 2>&1; then
     if id "${_u}" >/dev/null 2>&1; then
       setfacl -m "u:${_u}:r" /etc/marvinos/local-api.token || true
       setfacl -m "u:${_u}:r" "${DATA_ROOT}/indexer/config/local-api.token" || true
+      _uid="$(id -u "${_u}" 2>/dev/null || true)"
+      if [ -n "${_uid}" ]; then
+        setfacl -m "u:${_uid}:r" /etc/marvinos/local-api.token || true
+        setfacl -m "u:${_uid}:r" "${DATA_ROOT}/indexer/config/local-api.token" || true
+      fi
     fi
   done
 fi
@@ -821,6 +840,7 @@ fi
 mkdir -p /var/lib/marvinos/qdrant/storage /var/lib/marvinos/ollama/models
 # Per-service ownership. The indexer databases keep root:marvinos 0750 (never chown them
 # to the service user: the whole index must stay closed to every other account).
+# User marvinos still needs a write ACL so the unprivileged gateway can serve replica sync.
 chown marvinos:marvinos /var/lib/marvinos
 chown -R marvinos:marvinos /var/lib/marvinos/qdrant
 if [ -d "${DATA_ROOT}/ollama/models" ] && [ ! -d /var/lib/marvinos/ollama/models/blobs ]; then
@@ -899,6 +919,10 @@ fi
 # Install units (includes marvinos-ollama-gpu@.service template)
 # --remove-destination replaces any thin-mode mask symlink (-> /dev/null) instead of writing through it.
 cp -a --remove-destination "${STACK_ROOT}/native/systemd/"*.service "${STACK_ROOT}/native/systemd/"*.target /etc/systemd/system/
+if ls "${STACK_ROOT}/native/systemd/"*.timer >/dev/null 2>&1; then
+  cp -a --remove-destination "${STACK_ROOT}/native/systemd/"*.timer /etc/systemd/system/
+fi
+chmod 0755 "${STACK_ROOT}/native/bin/run-snapshot.sh" 2>/dev/null || true
 if [ "$(realpath -m "${STACK_ROOT}")" != "/opt/marvinos" ]; then
   install -m 0755 "${STACK_ROOT}/native/bin/apply-ollama-gpus.sh" /opt/marvinos/native/bin/apply-ollama-gpus.sh
   install -m 0755 "${STACK_ROOT}/native/bin/bench-rag-parallel.py" /opt/marvinos/native/bin/bench-rag-parallel.py

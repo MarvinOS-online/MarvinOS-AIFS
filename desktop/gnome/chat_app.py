@@ -15,6 +15,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,19 +35,30 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from config import default_wake_word
+from model_prefs import append_model_prefs
 from ollama_prefs import (
     append_ollama_server_prefs,
     save_ollama_server_prefs,
     wire_llmworker_deploy_button,
 )
-from peer_prefs import append_peer_sharing_prefs
+from peer_prefs import append_open_fleet_controls
 from config import load as load_config
 from config import save as save_config
 from context_dialog import show_context_dialog
+from barge_in import BARGE_RELEVANCE_SYSTEM, parse_barge_relevance, parse_yes_no
+from conversation_end import CONVERSATION_END_SYSTEM, parse_conversation_end
 from markdown import to_pango
 from net import Client
+from sound_prefs import (
+    default_working_sound_path,
+    show_sound_prefs,
+    thinking_volume,
+    working_sound_path,
+)
+from dictation_flag import dictation_active
 from voice_prefs import show_voice_prefs
 from voice_tts import synthesize_pref, voice_options
+from wake_prefs import append_wake_prefs, normalize_aliases, save_wake_prefs
 from wake_audio import (
     RING_SECONDS,
     KeywordSpotter,
@@ -455,40 +467,6 @@ def ensure_wake_beep() -> str:
         stderr=subprocess.DEVNULL,
     )
     return path
-
-
-DEFAULT_THINKING_VOLUME = 75
-
-
-def thinking_volume(cfg: dict | None = None) -> int:
-    try:
-        return max(0, min(100, int((cfg or {}).get("thinking_sound_volume", DEFAULT_THINKING_VOLUME))))
-    except (TypeError, ValueError):
-        return DEFAULT_THINKING_VOLUME
-
-
-def default_working_sound_path() -> str:
-    """Return the shipped working.mp3 used while Ask/RAG is running."""
-    here = Path(__file__).resolve().parent
-    candidates = (
-        here / "working.mp3",
-        Path("/usr/lib/marvinos-desktop/working.mp3"),
-        Path("/opt/marvinos/services/web_ui/static/working.mp3"),
-    )
-    for path in candidates:
-        if path.is_file() and path.stat().st_size > 1000:
-            return str(path)
-    return str(candidates[0])
-
-
-def working_sound_path(cfg: dict | None = None) -> str:
-    """Custom search sound if the user chose one; otherwise the shipped default."""
-    custom = str((cfg or {}).get("thinking_sound_path") or "").strip()
-    if custom:
-        path = Path(custom).expanduser()
-        if path.is_file() and path.stat().st_size > 1000:
-            return str(path)
-    return default_working_sound_path()
 
 
 def ensure_thinking_loop() -> str:
@@ -1164,17 +1142,21 @@ class ChatText(Gtk.TextView):
 class ChatWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application):
         super().__init__(application=app, title="MarvinOS Chat")
-        self.set_default_size(1180, 780)
+        self.set_default_size(1320, 820)
         self.cfg = load_config()
         self.client = Client.from_config(self.cfg)
         self.results: list[dict] = []
         self.ask_history: list[dict] = []
         self.ask_paths: list[str] = []
         self.ask_context = ""
+        self.ask_path_scope = ""
+        self.chat_session_id = ""
+        self._host_diagnosis_unit: str | None = None
         self.search_context = ""
         self._last_search_query = ""
         self._ask_busy = False
         self._voice_hold = False
+        self._dictation_status_shown = False
         self._record_proc = None
         self._record_path = None
         self._speech_proc = None
@@ -1186,6 +1168,8 @@ class ChatWindow(Adw.ApplicationWindow):
         self._source_rows: list[dict] = []
         self._ask_from_voice = False
         self._voice_input_pending = False
+        self._speaker_name = ""
+        self._last_voice_audio = b""
         self._wake_stop = threading.Event()
         self._wake_busy = False
         self._wake_train = False
@@ -1194,6 +1178,8 @@ class ChatWindow(Adw.ApplicationWindow):
         self._ignore_bursts_before = 0.0
         self._last_barge_check = 0.0
         self._barge_armed_at = 0.0
+        self._speech_paused = False
+        self._last_spoken_answer = ""
         self._ask_started_at = 0.0
         self._wake_thread = None
         self._wake_ring: MicRingBuffer | None = None
@@ -1206,6 +1192,8 @@ class ChatWindow(Adw.ApplicationWindow):
         self._pending_prewake = ""
         self._pending_prewake_at = 0.0
         self._clarify_listen = False
+        self._conversation_open = False
+        self._history_loading = False
         self._ask_ack_phrase = ""
         # Free the mic if a previous Chat session left pw-record running.
         kill_orphaned_recorders()
@@ -1218,52 +1206,48 @@ class ChatWindow(Adw.ApplicationWindow):
         self.toast.set_child(root)
 
         header = Adw.HeaderBar()
-        self.status_label = Gtk.Label(label="checking…")
-        self.status_label.add_css_class("dim-label")
-        header.pack_start(self.status_label)
+        header.set_title_widget(Adw.WindowTitle.new("MarvinOS Chat", "Ask and listen"))
         self.wake_label = Gtk.Label(xalign=1)
         self.wake_label.set_tooltip_text("Wake-word listener status")
         header.pack_end(self.wake_label)
         menu = Gio.Menu()
+        menu.append("Preferences…", "win.prefs")
         menu.append("Speak replies", "win.speak-replies")
         menu.append("Voice…", "win.voice")
         menu.append("Sound effects…", "win.search-sound")
+        menu.append("Fleet controls…", "win.fleet")
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic")
         menu_btn.set_menu_model(menu)
         header.pack_end(menu_btn)
+        self.ask_toggle = Gtk.ToggleButton()
+        self.ask_toggle.set_icon_name("preferences-system-symbolic")
+        self.ask_toggle.set_tooltip_text("Show Ask and Search")
+        self.ask_toggle.set_active(bool(self.cfg.get("chat_show_ask")))
+        if self.ask_toggle.get_active():
+            self.ask_toggle.set_tooltip_text("Hide Ask and Search")
+        self.ask_toggle.connect("toggled", self._on_ask_toggle)
+        header.pack_end(self.ask_toggle)
         root.append(header)
         self.connect("close-request", self._on_close_request)
 
-        progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        progress_box.set_margin_start(16)
-        progress_box.set_margin_end(16)
-        progress_box.set_margin_top(8)
-        meta = Gtk.Box(spacing=12)
-        self.progress_label = Gtk.Label(label="Indexing…", xalign=0, hexpand=True)
-        self.host_label = Gtk.Label(label="CPU — · GPU — · RAM —", xalign=1)
-        self.host_label.add_css_class("caption")
-        self.host_label.add_css_class("dim-label")
-        meta.append(self.progress_label)
-        meta.append(self.host_label)
-        self.progress = Gtk.ProgressBar()
-        self.progress_detail = Gtk.Label(xalign=0)
-        self.progress_detail.add_css_class("caption")
-        self.progress_detail.add_css_class("dim-label")
-        self.progress_detail.set_wrap(True)
-        progress_box.append(meta)
-        progress_box.append(self.progress)
-        progress_box.append(self.progress_detail)
-        root.append(progress_box)
+        workspace = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
+        workspace.set_position(260)
+        workspace.set_shrink_start_child(False)
+        workspace.set_start_child(self._build_history_column())
+        root.append(workspace)
 
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
         paned.set_position(720)
+        self.tools_paned = paned
         self._build_conversation()
         split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
         split.set_position(280)
         split.set_shrink_start_child(False)
         split.set_start_child(self.ask_chat_block)
         split.set_end_child(paned)
-        root.append(split)
+        self.chat_split = split
+        workspace.set_end_child(split)
+        workspace.set_shrink_end_child(False)
 
         left_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         self.left_scroll = left_scroll
@@ -1277,8 +1261,10 @@ class ChatWindow(Adw.ApplicationWindow):
         paned.set_start_child(left_scroll)
         paned.set_shrink_start_child(False)
 
-        left.append(self._build_ask())
-        left.append(self._build_search())
+        self.ask_panel = self._build_ask()
+        left.append(self.ask_panel)
+        self.search_panel = self._build_search()
+        left.append(self.search_panel)
         self.results_meta = Gtk.Label(xalign=0)
         self.results_meta.add_css_class("dim-label")
         left.append(self.results_meta)
@@ -1299,6 +1285,9 @@ class ChatWindow(Adw.ApplicationWindow):
         paned.set_end_child(self.detail_scroll)
         self._show_empty_detail()
 
+        prefs_action = Gio.SimpleAction.new("prefs", None)
+        prefs_action.connect("activate", lambda *_: self.show_prefs())
+        self.add_action(prefs_action)
         self._speak_action = Gio.SimpleAction.new_stateful(
             "speak-replies", None, GLib.Variant.new_boolean(bool(self.cfg.get("speak_replies")))
         )
@@ -1310,13 +1299,38 @@ class ChatWindow(Adw.ApplicationWindow):
         sound_action = Gio.SimpleAction.new("search-sound", None)
         sound_action.connect("activate", lambda *_: self.show_search_sound_prefs())
         self.add_action(sound_action)
+        fleet_action = Gio.SimpleAction.new("fleet", None)
+        fleet_action.connect("activate", lambda *_: self.show_fleet_controls())
+        self.add_action(fleet_action)
 
-        GLib.timeout_add_seconds(5, self._poll_status)
-        GLib.timeout_add_seconds(1, self._poll_load)
-        self._poll_status()
-        self._poll_load()
+        self._apply_diagnosis_visibility()
+        self._apply_ask_visibility()
         self._refresh_wake_label()
         self._start_wake_listen()
+        self._load_chat_sessions()
+
+    def _build_history_column(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_start(12)
+        box.set_margin_end(8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        heading = Gtk.Label(label="Conversations", xalign=0)
+        heading.add_css_class("heading")
+        new_btn = Gtk.Button(label="New conversation")
+        new_btn.add_css_class("suggested-action")
+        new_btn.connect("clicked", lambda *_: self._new_conversation())
+        scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.history_list = Gtk.ListBox()
+        self.history_list.add_css_class("boxed-list")
+        self.history_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.history_list.connect("row-selected", self._on_history_selected)
+        scroll.set_child(self.history_list)
+        box.append(heading)
+        box.append(new_btn)
+        box.append(scroll)
+        return box
 
     def _build_conversation(self) -> None:
         block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1349,9 +1363,21 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _build_ask(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        title = Gtk.Label(label="Ask your files", xalign=0)
+        title = Gtk.Label(label="Ask", xalign=0)
         title.add_css_class("heading")
         box.append(title)
+
+        scope_row = Gtk.Box(spacing=8)
+        self.ask_path_label = Gtk.Label(xalign=0, hexpand=True, wrap=True)
+        self.ask_path_label.add_css_class("caption")
+        self.ask_path_clear = Gtk.Button(label="Ask all files")
+        self.ask_path_clear.set_tooltip_text("Stop limiting Ask and Search to the selected file or folder")
+        self.ask_path_clear.connect("clicked", lambda *_: self.set_ask_path(""))
+        scope_row.append(self.ask_path_label)
+        scope_row.append(self.ask_path_clear)
+        self.ask_path_row = scope_row
+        box.append(scope_row)
+        self._refresh_ask_path_scope()
 
         wake_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         wake_box.add_css_class("card")
@@ -1438,7 +1464,16 @@ class ChatWindow(Adw.ApplicationWindow):
         box.append(composer)
 
         controls = Gtk.Box(spacing=8)
-        self.ask_mode = Gtk.DropDown.new_from_strings(["Both (filesystem + RAG)", "Filesystem", "RAG"])
+        self.ask_mode = Gtk.DropDown.new_from_strings(
+            [
+                "Auto (web or RAG)",
+                "Both (filesystem + RAG)",
+                "Filesystem",
+                "RAG",
+                "Web",
+                "RAG + Web",
+            ]
+        )
         self.ask_mode.set_selected(0)
         self.ask_scope = Gtk.DropDown.new_from_strings(["This machine", "All fleet hosts"])
         self.ask_scope.set_selected(0)
@@ -1474,6 +1509,7 @@ class ChatWindow(Adw.ApplicationWindow):
         self.ask_status.add_css_class("dim-label")
         self.ask_status.set_wrap(True)
         box.append(self.ask_status)
+        self.ask_status.set_visible(False)
 
         self.context_expander = Gtk.Expander(label="Context sent to model (0 chars)")
         self.context_view = Gtk.TextView(
@@ -1500,6 +1536,35 @@ class ChatWindow(Adw.ApplicationWindow):
         box.append(self.sources_meta)
         box.append(self.sources_box)
         return box
+
+    def _on_ask_toggle(self, button) -> None:
+        self.cfg["chat_show_ask"] = bool(button.get_active())
+        save_config(self.cfg)
+        self._apply_ask_visibility()
+
+    def _apply_ask_visibility(self) -> None:
+        show = bool(self.cfg.get("chat_show_ask"))
+        for widget in (
+            getattr(self, "ask_panel", None),
+            getattr(self, "search_panel", None),
+            getattr(self, "results_meta", None),
+            getattr(self, "results_box", None),
+            getattr(self, "left_scroll", None),
+            getattr(self, "detail_scroll", None),
+            getattr(self, "tools_paned", None),
+        ):
+            if widget is not None:
+                widget.set_visible(show)
+        toggle = getattr(self, "ask_toggle", None)
+        if toggle is not None:
+            toggle.set_tooltip_text("Hide Ask and Search" if show else "Show Ask and Search")
+            if toggle.get_active() != show:
+                toggle.handler_block_by_func(self._on_ask_toggle)
+                toggle.set_active(show)
+                toggle.handler_unblock_by_func(self._on_ask_toggle)
+        split = getattr(self, "chat_split", None)
+        if split is not None:
+            split.set_position(280 if show else 900)
 
     def _build_search(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -1534,91 +1599,15 @@ class ChatWindow(Adw.ApplicationWindow):
         self.toast.add_toast(Adw.Toast.new(message))
 
     def _mode_value(self, dropdown: Gtk.DropDown, ask: bool) -> str:
-        labels = ["both", "filesystem", "rag"] if ask else ["filesystem", "rag", "both"]
-        return labels[dropdown.get_selected()]
-
-    def _poll_status(self) -> bool:
-        run_bg(lambda: self.client.request("GET", "/file-api/status", timeout=20), self._apply_status)
-        return True
-
-    def _poll_load(self) -> bool:
-        run_bg(lambda: self.client.request("GET", "/file-api/system/load", timeout=4), self._apply_load)
-        return True
-
-    def _apply_load(self, data, err) -> bool:
-        self.host_label.set_text("CPU — · GPU —" if err or not data else format_host_load(data))
-        return False
-
-    def _apply_status(self, status, err) -> bool:
-        if err or not status:
-            self.status_label.set_text("API offline")
-            self.progress_label.set_text("Status unavailable")
-            self.progress.set_fraction(0)
-            self.progress_detail.set_text(str(err) if err else "")
-            return False
-        waiting = int(status.get("files_waiting") or 0)
-        done = int(status.get("files_done") or 0)
-        total = int(status.get("total_files") or 0)
-        progress = float(status.get("progress_percent") or (100 if waiting == 0 else 0))
-        rag_waiting = int(status.get("rag_waiting") or 0)
-        vision_waiting = int(status.get("vision_waiting") or 0)
-        self.status_label.set_text(
-            f"{total} files · {waiting} waiting · monitor {status.get('monitor_status') or '?'}"
+        labels = (
+            ["auto", "both", "filesystem", "rag", "web", "rag-web"]
+            if ask
+            else ["filesystem", "rag", "both"]
         )
-        self.progress.set_fraction(max(0.0, min(1.0, progress / 100.0)))
-        eta = format_eta(status.get("eta_seconds"))
-        eta_finish = format_eta_finish(status.get("eta_seconds"))
-        eta_short = f"{eta} left" if eta else "estimating…"
-        if eta and eta_finish:
-            eta_short = f"{eta} left · {eta_finish}"
-        rate = status.get("index_rate_per_minute")
-        waiting_pct = float(status.get("waiting_percent") or 0)
-        pending_jobs = int(status.get("pending_jobs") or 0)
-        stages = status.get("progress_stages") or {}
-        if waiting > 0:
-            started = int(stages.get("index_started") or 0)
-            vision_started = int(stages.get("vision_started") or 0)
-            if vision_started > 0:
-                self.progress_label.set_text("Vision in progress")
-            elif started > 0:
-                self.progress_label.set_text("Indexing in progress")
-            elif vision_waiting > 0:
-                self.progress_label.set_text("Waiting for vision")
-            else:
-                self.progress_label.set_text("Indexing in progress")
-            self.progress.set_text(f"{progress:.1f}% · {eta_short}")
-            bits = [
-                f"{waiting} waiting ({waiting_pct:.1f}%)",
-                f"{done} complete",
-                f"{total} in index",
-            ]
-            if started + vision_started:
-                bits.append(f"{started + vision_started} started")
-            if vision_waiting:
-                bits.append(f"{vision_waiting} vision")
-            if rag_waiting:
-                bits.append(f"{rag_waiting} RAG")
-            if pending_jobs:
-                bits.append(f"{pending_jobs} jobs")
-            if rate:
-                bits.append(f"{float(rate):.1f}/min")
-            if eta_finish:
-                bits.append(eta_finish)
-            self.progress_detail.set_text(" · ".join(bits))
-        elif rag_waiting > 0:
-            self.progress_label.set_text("RAG embedding in progress")
-            rag_text = f"{progress:.1f}% indexed · {rag_waiting} RAG left"
-            if eta_finish:
-                rag_text += f" · {eta_finish}"
-            self.progress.set_text(rag_text)
-            self.progress_detail.set_text(
-                f"0 file waiting · {done} processed · {total} in index · {rag_waiting} RAG embedding (GPU)"
-            )
-        else:
-            self.progress_label.set_text("Index idle")
-            self.progress.set_text(f"{progress:.1f}% done")
-            self.progress_detail.set_text(f"0 waiting · {done} processed · {total} in index")
-        return False
+        index = dropdown.get_selected()
+        if index < 0 or index >= len(labels):
+            return labels[0]
+        return labels[index]
 
     def submit_search(self) -> None:
         query = self.query.get_text().strip()
@@ -1633,18 +1622,15 @@ class ChatWindow(Adw.ApplicationWindow):
         rank = self.rank.get_active()
 
         def work():
-            return self.client.request(
-                "GET",
-                "/file-api/search",
-                query={
-                    "q": query,
-                    "mode": mode,
-                    "scope": scope,
-                    "rank": str(rank).lower(),
-                    "limit": 25,
-                    "build_context": "true",
-                },
-                timeout=90,
+            self._ensure_chat_session()
+            return self.client.chat_search(
+                query,
+                mode=mode,
+                scope=scope,
+                limit=25,
+                rank=rank,
+                restrict_path=self.ask_path_scope or None,
+                session_id=self.chat_session_id or None,
             )
 
         run_bg(work, self._show_search)
@@ -1653,6 +1639,26 @@ class ChatWindow(Adw.ApplicationWindow):
         if err or not data:
             self.results_meta.set_text(f"Search failed: {err}")
             self.view_search_context_btn.set_sensitive(False)
+            return False
+        if data.get("needs_narrowing"):
+            question = str(data.get("narrow_question") or "").strip() or (
+                "That search turned up a huge pile of information. Could you narrow it down a little?"
+            )
+            query = self._last_search_query or self.query.get_text().strip()
+            pending = self._append_exchange(query)
+            pending["live"] = False
+            self._reveal_assistant(pending, text=question)
+            if data.get("session"):
+                self._apply_chat_session(data)
+            else:
+                self.ask_history.append({"role": "user", "content": query})
+                self.ask_history.append({"role": "assistant", "content": question})
+            self.results = []
+            self.search_context = ""
+            self.results_meta.set_text("That search needs a narrower question.")
+            self._clear_list(self.results_box)
+            self.view_search_context_btn.set_sensitive(False)
+            self._reveal_chat()
             return False
         rows = data.get("results") or []
         self.search_context = data.get("context") or data.get("assembled_context") or ""
@@ -1683,17 +1689,15 @@ class ChatWindow(Adw.ApplicationWindow):
         rank = self.rank.get_active()
 
         def work():
-            return self.client.request(
-                "GET",
-                "/file-api/search",
-                query={
-                    "q": query,
-                    "mode": mode,
-                    "scope": scope,
-                    "rank": str(rank).lower(),
-                    "limit": 25,
-                    "build_context": "true",
-                },
+            self._ensure_chat_session()
+            return self.client.chat_search(
+                query,
+                mode=mode,
+                scope=scope,
+                limit=25,
+                rank=rank,
+                restrict_path=self.ask_path_scope or None,
+                session_id=self.chat_session_id or None,
                 timeout=180,
             )
 
@@ -1974,6 +1978,14 @@ class ChatWindow(Adw.ApplicationWindow):
 
         for path in candidates:
             local = path[6:] if path.startswith("/host/") else path
+            if local.startswith("http://") or local.startswith("https://"):
+                try:
+                    subprocess.Popen(["xdg-open", local], start_new_session=True)
+                    self.notify(f"Opening {local}")
+                    return
+                except OSError as exc:
+                    self.notify(f"Open failed: {exc}")
+                    return
             if os.path.isfile(local):
                 try:
                     subprocess.Popen(["xdg-open", local], start_new_session=True)
@@ -2172,9 +2184,9 @@ class ChatWindow(Adw.ApplicationWindow):
         window = Adw.Window(
             transient_for=self,
             modal=True,
-            title="Connection",
+            title="Preferences",
             default_width=560,
-            default_height=640,
+            default_height=680,
         )
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.append(Adw.HeaderBar())
@@ -2183,6 +2195,14 @@ class ChatWindow(Adw.ApplicationWindow):
         form.set_margin_start(16)
         form.set_margin_end(16)
         form.set_margin_bottom(16)
+        diag = Gtk.CheckButton(
+            label="Show Ask diagnosis",
+            active=bool(self.cfg.get("chat_show_diagnosis")),
+        )
+        diag.set_tooltip_text(
+            "Show Ask mode, source counts, context size, and the packed context sent to the model."
+        )
+        form.append(diag)
         form.append(Gtk.Label(label="File-api URL", xalign=0))
         file_api_entry = Gtk.Entry(text=self.cfg.get("file_api_url") or "unix:///run/marvinos/file-api.sock")
         form.append(file_api_entry)
@@ -2196,67 +2216,20 @@ class ChatWindow(Adw.ApplicationWindow):
         wire_llmworker_deploy_button(
             ollama_entries, parent=self, client=self.client
         )
-        append_peer_sharing_prefs(
+        append_open_fleet_controls(form, launch=self.show_fleet_controls)
+        append_model_prefs(
             form,
+            parent=window,
             client=self.client,
             run_bg=run_bg,
             notify=self.notify,
-            copy_text=self.copy_text,
         )
 
-        wake_heading = Gtk.Label(label="Always listen / wake word", xalign=0)
-        wake_heading.add_css_class("heading")
-        form.append(wake_heading)
-        form.append(Gtk.Label(label="Wake word", xalign=0))
-        wake_entry = Gtk.Entry(text=str(self.cfg.get("wake_word") or default_wake_word()))
-        wake_entry.set_placeholder_text(default_wake_word())
-        form.append(wake_entry)
-        hint = Gtk.Label(
-            label=(
-                f"First-run default is this host’s name once ({default_wake_word()}); "
-                "it does not follow later hostname changes. Default wake trigger is fuzzy "
-                "matching against your trained voice samples; Whisper is the fallback."
-            ),
-            xalign=0,
-            wrap=True,
+        wake_widgets = append_wake_prefs(
+            form,
+            self.cfg,
+            on_train=lambda count: self.show_wake_train(parent=window, suggested_count=count),
         )
-        hint.add_css_class("dim-label")
-        form.append(hint)
-        wake_listen = Gtk.CheckButton(
-            label="Listen quietly for the wake word all the time",
-            active=bool(self.cfg.get("wake_listen", True)),
-        )
-        form.append(wake_listen)
-        form.append(Gtk.Label(label="Whisper fallback aliases (optional)", xalign=0))
-        aliases_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        aliases_view.set_left_margin(6)
-        aliases_view.set_right_margin(6)
-        aliases_view.set_top_margin(4)
-        aliases_view.set_bottom_margin(4)
-        aliases_view.get_buffer().set_text("\n".join(self._wake_aliases()))
-        aliases_scroll = Gtk.ScrolledWindow(min_content_height=90, max_content_height=160)
-        aliases_scroll.set_child(aliases_view)
-        aliases_scroll.add_css_class("card")
-        form.append(aliases_scroll)
-        alias_hint = Gtk.Label(
-            label="One phrase per line. Use Train voice… to enroll your voice (primary) and optional Whisper aliases.",
-            xalign=0,
-            wrap=True,
-        )
-        alias_hint.add_css_class("dim-label")
-        form.append(alias_hint)
-        train_row = Gtk.Box(spacing=8)
-        train_row.append(Gtk.Label(label="Say it this many times", xalign=0))
-        train_count = Gtk.SpinButton.new_with_range(3, 12, 1)
-        train_count.set_value(float(self.cfg.get("wake_train_count") or 5))
-        train_row.append(train_count)
-        train_btn = Gtk.Button(label="Train voice…")
-        train_btn.connect(
-            "clicked",
-            lambda *_: self.show_wake_train(parent=window, suggested_count=int(train_count.get_value())),
-        )
-        train_row.append(train_btn)
-        form.append(train_row)
         save = Gtk.Button(label="Save")
         save.add_css_class("suggested-action")
         save.set_halign(Gtk.Align.END)
@@ -2266,28 +2239,28 @@ class ChatWindow(Adw.ApplicationWindow):
             whisper = whisper_entry.get_text().strip().rstrip("/")
             speech = speech_entry.get_text().strip().rstrip("/")
             check = file_api
-            if not check.startswith("https://") and not check.startswith("http://"):
-                self.notify("URL must start with http:// or https://")
+            if not (
+                check.startswith("https://")
+                or check.startswith("http://")
+                or check.startswith("unix://")
+            ):
+                self.notify("URL must start with http://, https://, or unix://")
                 return
             try:
                 ollama_urls = save_ollama_server_prefs(ollama_entries)
             except (OSError, ValueError) as exc:
                 self.notify(f"Ollama servers not saved: {exc}")
                 return
-            wake = wake_entry.get_text().strip() or default_wake_word()
-            buf = aliases_view.get_buffer()
-            raw = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
-            aliases = self._normalize_alias_list(raw.splitlines(), primary=wake)
             self.cfg["api_mode"] = "native"
             self.cfg["file_api_url"] = file_api or "unix:///run/marvinos/file-api.sock"
             self.cfg["whisper_url"] = whisper or "http://127.0.0.1:9000"
             self.cfg["speech_url"] = speech or "http://127.0.0.1:8000"
-            self.cfg["wake_word"] = wake
-            self.cfg["wake_word_defaulted_from_hostname"] = False
-            self.cfg["wake_listen"] = wake_listen.get_active()
-            self.cfg["wake_aliases"] = aliases
-            self.cfg["wake_train_count"] = int(train_count.get_value())
+            save_wake_prefs(self.cfg, wake_widgets)
+            self.cfg["chat_show_diagnosis"] = bool(diag.get_active())
             save_config(self.cfg)
+            self._apply_diagnosis_visibility()
+            wake = str(self.cfg.get("wake_word") or default_wake_word())
+            aliases = list(self.cfg.get("wake_aliases") or [])
             self.client = Client.from_config(self.cfg)
             self.wake_listen_btn.set_active(bool(self.cfg["wake_listen"]))
             self.wake_word_entry.set_text(wake)
@@ -2317,7 +2290,6 @@ class ChatWindow(Adw.ApplicationWindow):
                     self.notify(
                         f"Applied ({gpu_active} Ollama worker(s), {active}/{len(indexers)} indexers)"
                     )
-                self._poll_status()
                 return False
 
             def apply_work():
@@ -2358,140 +2330,300 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def show_search_sound_prefs(self) -> None:
         """Choose the RAG/search working sound and its playback volume."""
-        window = Adw.Window(
-            transient_for=self,
-            modal=True,
-            title="Sound effects",
-            default_width=520,
-            default_height=360,
-        )
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.append(Adw.HeaderBar())
-        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        form.set_margin_start(16)
-        form.set_margin_end(16)
-        form.set_margin_bottom(16)
-        heading = Gtk.Label(label="Search sound effect", xalign=0)
-        heading.add_css_class("heading")
-        form.append(heading)
-        note = Gtk.Label(
-            label="This sound loops while Chat searches, then stops as soon as the result returns.",
-            xalign=0,
-            wrap=True,
-        )
-        note.add_css_class("caption")
-        form.append(note)
+        show_sound_prefs(self, cfg=self.cfg, notify=self.notify)
 
-        chosen = {"path": str(self.cfg.get("thinking_sound_path") or "").strip()}
-        path_label = Gtk.Label(xalign=0, wrap=True)
-        path_label.add_css_class("caption")
+    def show_fleet_controls(self) -> None:
+        subprocess.Popen(["marvinos-fleet-controls"], start_new_session=True)
 
-        def refresh_path() -> None:
-            current = working_sound_path({"thinking_sound_path": chosen["path"]})
-            if chosen["path"]:
-                path_label.set_text(f"Using {current}")
+    def _diagnosis_visible(self) -> bool:
+        return bool(self.cfg.get("chat_show_diagnosis"))
+
+    def _apply_diagnosis_visibility(self) -> None:
+        show = self._diagnosis_visible()
+        if getattr(self, "ask_status", None) is not None:
+            self.ask_status.set_visible(show)
+        if getattr(self, "context_expander", None) is not None and not show:
+            self.context_expander.set_visible(False)
+        chat = getattr(self, "ask_chat", None)
+        if chat is None:
+            return
+        child = chat.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            last = child.get_last_child()
+            while last is not None:
+                if isinstance(last, Gtk.Box):
+                    btn = last.get_first_child()
+                    while btn is not None:
+                        if isinstance(btn, Gtk.Button) and btn.get_label() == "View context":
+                            btn.set_visible(show)
+                        btn = btn.get_next_sibling()
+                last = last.get_prev_sibling()
+            child = nxt
+
+    def _ensure_chat_session(self) -> str:
+        if self.chat_session_id:
+            return self.chat_session_id
+        try:
+            data = self.client.chat_session_create(
+                restrict_path=self.ask_path_scope or None,
+                assistant_name=self._wake_word(),
+                mode=self._mode_value(self.ask_mode, ask=True),
+            )
+            self.chat_session_id = str((data or {}).get("id") or "")
+            self._refresh_history_list()
+        except Exception as exc:  # noqa: BLE001
+            self.chat_session_id = ""
+            self._ask_log(f"chat-session create failed err={exc}")
+        return self.chat_session_id
+
+    def _load_chat_sessions(self) -> None:
+        def work():
+            listed = self.client.chat_session_list()
+            sessions = list((listed or {}).get("sessions") or [])
+            if sessions:
+                first = str(sessions[0].get("id") or "")
+                session = self.client.chat_session_get(first) if first else {}
+                return {"sessions": sessions, "session": session}
+            created = self.client.chat_session_create(
+                restrict_path=self.ask_path_scope or None,
+                assistant_name=self._wake_word(),
+                mode=self._mode_value(self.ask_mode, ask=True),
+            )
+            listed = self.client.chat_session_list()
+            return {"sessions": list((listed or {}).get("sessions") or []), "session": created}
+
+        def done(data, err) -> bool:
+            if err or not data:
+                self._ensure_chat_session()
+                return False
+            self._fill_history_list(data.get("sessions") or [])
+            session = data.get("session") if isinstance(data.get("session"), dict) else {}
+            if session.get("id"):
+                self._open_session_payload(session)
             else:
-                path_label.set_text(f"Default: {current}")
+                self._ensure_chat_session()
+            return False
 
-        refresh_path()
-        form.append(path_label)
+        run_bg(work, done)
 
-        preview: dict[str, subprocess.Popen | None] = {"proc": None}
+    def _refresh_history_list(self) -> None:
+        def work():
+            return self.client.chat_session_list()
 
-        def stop_preview() -> None:
-            proc = preview.get("proc")
-            preview["proc"] = None
-            if proc is not None and proc.poll() is None:
-                proc.kill()
+        def done(data, err) -> bool:
+            if err or not data:
+                return False
+            self._fill_history_list(data.get("sessions") or [])
+            return False
 
-        def play_preview() -> None:
-            stop_preview()
-            path = working_sound_path({"thinking_sound_path": chosen["path"]})
-            preview["proc"] = play_wav(
-                path,
-                loop=True,
-                prefer_default=True,
-                volume=int(volume.get_value()),
+        run_bg(work, done)
+
+    def _fill_history_list(self, sessions: list) -> None:
+        self._history_loading = True
+        child = self.history_list.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.history_list.remove(child)
+            child = nxt
+        selected = None
+        for row in sessions:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            session_id = str(row["id"])
+            title = str(row.get("title") or "New conversation")
+            item = Gtk.ListBoxRow()
+            item.session_id = session_id
+            wrap = Gtk.Box(spacing=6)
+            wrap.set_margin_start(8)
+            wrap.set_margin_end(6)
+            wrap.set_margin_top(6)
+            wrap.set_margin_bottom(6)
+            label = Gtk.Label(label=title, xalign=0, hexpand=True, wrap=True)
+            delete = Gtk.Button(icon_name="user-trash-symbolic")
+            delete.set_tooltip_text("Delete this conversation")
+            delete.connect("clicked", lambda *_a, sid=session_id: self._delete_conversation(sid))
+            wrap.append(label)
+            wrap.append(delete)
+            item.set_child(wrap)
+            self.history_list.append(item)
+            if session_id == self.chat_session_id:
+                selected = item
+        if selected is not None:
+            self.history_list.select_row(selected)
+        self._history_loading = False
+
+    def _on_history_selected(self, _list, row) -> None:
+        if self._history_loading or row is None:
+            return
+        session_id = str(getattr(row, "session_id", "") or "")
+        if not session_id or session_id == self.chat_session_id:
+            return
+        self._open_conversation(session_id)
+
+    def _open_conversation(self, session_id: str) -> None:
+        def work():
+            return self.client.chat_session_get(session_id)
+
+        def done(data, err) -> bool:
+            if err or not data:
+                self.notify(f"Could not open conversation: {err or 'missing'}")
+                return False
+            self._open_session_payload(data)
+            return False
+
+        run_bg(work, done)
+
+    def _open_session_payload(self, session: dict) -> None:
+        self.chat_session_id = str(session.get("id") or "")
+        self._apply_session_state(session)
+        self._rebuild_chat_from_history()
+        self._refresh_history_list()
+
+    def _adopt_session_context(self, payload: dict | None, question: str, pending: dict | None = None) -> bool:
+        data = payload if isinstance(payload, dict) else {}
+        session = data.get("session") if isinstance(data.get("session"), dict) else None
+        new_id = str(data.get("session_id") or (session or {}).get("id") or "")
+        if not new_id or new_id == self.chat_session_id:
+            return False
+        if session is None:
+            try:
+                session = self.client.chat_session_get(new_id)
+            except Exception as exc:  # noqa: BLE001
+                self._ask_log(f"resume session fetch failed err={exc}")
+                return False
+        self.chat_session_id = new_id
+        self._apply_session_state(session)
+        self._rebuild_chat_from_history()
+        history = list(self.ask_history)
+        last_user = ""
+        for turn in reversed(history):
+            if turn.get("role") == "user":
+                last_user = str(turn.get("content") or "")
+                break
+        last_pending = getattr(self, "_history_pending", None)
+        if question and last_user != question:
+            fresh = self._append_exchange(question)
+            if isinstance(pending, dict):
+                pending.update(fresh)
+        elif isinstance(pending, dict) and isinstance(last_pending, dict):
+            pending.update(last_pending)
+        if isinstance(pending, dict):
+            self._ask_pending = pending
+        self._refresh_history_list()
+        self.notify("Continuing the earlier conversation")
+        return False
+
+    def _apply_session_state(self, session: dict | None) -> None:
+        if not isinstance(session, dict):
+            return
+        history = []
+        for turn in session.get("history") or []:
+            if not isinstance(turn, dict) or not turn.get("role") or not turn.get("content"):
+                continue
+            row = {"role": turn.get("role"), "content": turn.get("content")}
+            sources = turn.get("sources")
+            if isinstance(sources, list) and sources:
+                row["sources"] = [src for src in sources if isinstance(src, dict)]
+            history.append(row)
+        self.ask_history = history
+        self.ask_paths = [str(path) for path in (session.get("reuse_paths") or []) if path]
+        self.ask_context = str(session.get("reuse_context") or "")
+
+    def _apply_chat_session(self, data: dict | None) -> None:
+        session = (data or {}).get("session") if isinstance(data, dict) else None
+        if not isinstance(session, dict) and isinstance(data, dict) and data.get("history") is not None:
+            session = data
+        if not isinstance(session, dict):
+            return
+        if session.get("id"):
+            self.chat_session_id = str(session.get("id") or self.chat_session_id)
+        self._apply_session_state(session)
+        self._refresh_history_list()
+
+    def _clear_chat_widgets(self) -> None:
+        child = self.ask_chat.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.ask_chat.remove(child)
+            child = nxt
+        self._show_chat_placeholder()
+
+    def _rebuild_chat_from_history(self) -> None:
+        self._clear_chat_widgets()
+        history = list(self.ask_history)
+        self._history_pending = None
+        if not history:
+            return
+        pending = None
+        for turn in history:
+            role = str(turn.get("role") or "")
+            content = str(turn.get("content") or "")
+            if role == "user":
+                pending = self._append_exchange(content)
+                pending["live"] = False
+                self._history_pending = pending
+            elif role == "assistant":
+                if pending is None:
+                    pending = self._append_exchange("")
+                    pending["live"] = False
+                    self._history_pending = pending
+                self._reveal_assistant(pending, markup=to_pango(content), text=content)
+                sources = turn.get("sources") if isinstance(turn.get("sources"), list) else []
+                if sources:
+                    self._source_buttons(
+                        pending["files"],
+                        [src for src in sources if isinstance(src, dict)],
+                        expander=pending.get("sources_expander"),
+                    )
+                pending = None
+        if pending is not None:
+            pending["answer"].set_text("")
+            pending["answer"].set_visible(False)
+        self._reveal_chat()
+
+    def _new_conversation(self) -> None:
+        self._end_conversation_mode()
+        try:
+            data = self.client.chat_session_create(
+                restrict_path=self.ask_path_scope or None,
+                assistant_name=self._wake_word(),
+                mode=self._mode_value(self.ask_mode, ask=True),
             )
+        except Exception as exc:  # noqa: BLE001
+            self.notify(f"Could not start a conversation: {exc}")
+            return
+        self.chat_session_id = str((data or {}).get("id") or "")
+        self.ask_history = []
+        self.ask_paths = []
+        self.ask_context = ""
+        self.ask_view.get_buffer().set_text("")
+        self.search_again.set_active(False)
+        self.ask_status.set_text("")
+        self.ask_steps.set_visible(False)
+        self.context_expander.set_visible(False)
+        self.context_view.get_buffer().set_text("")
+        self.sources_meta.set_text("")
+        self._source_rows = []
+        self._ask_pending = None
+        self._clear_list(self.sources_box)
+        self._clear_chat_widgets()
+        self._fill_results([], "")
+        self._refresh_history_list()
+        self.notify("New conversation")
 
-        buttons = Gtk.Box(spacing=8)
-        choose_btn = Gtk.Button(label="Choose sound…")
-        reset_btn = Gtk.Button(label="Use default")
-        test_btn = Gtk.Button(label="Test")
-        buttons.append(choose_btn)
-        buttons.append(reset_btn)
-        buttons.append(test_btn)
-        form.append(buttons)
-
-        form.append(Gtk.Label(label="Volume", xalign=0))
-        volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        volume.set_value(float(thinking_volume(self.cfg)))
-        volume.set_hexpand(True)
-        volume.set_draw_value(True)
-        volume.set_digits(0)
-        form.append(volume)
-
-        save = Gtk.Button(label="Save")
-        save.add_css_class("suggested-action")
-        save.set_halign(Gtk.Align.END)
-        form.append(save)
-        box.append(form)
-        window.set_content(box)
-
-        def on_choose(*_args) -> None:
-            dialog = Gtk.FileDialog(title="Choose sound effect")
-            filt = Gtk.FileFilter()
-            filt.set_name("Audio")
-            for pattern in ("*.mp3", "*.wav", "*.ogg", "*.flac", "*.m4a", "*.MP3", "*.WAV"):
-                filt.add_pattern(pattern)
-            filters = Gio.ListStore.new(Gtk.FileFilter)
-            filters.append(filt)
-            dialog.set_filters(filters)
-
-            def opened(dlg, result) -> None:
-                try:
-                    gfile = dlg.open_finish(result)
-                except GLib.Error:
-                    return
-                if gfile is None:
-                    return
-                src = gfile.get_path()
-                if not src or not os.path.isfile(src):
-                    self.notify("That sound file could not be opened")
-                    return
-                dest_dir = Path.home() / ".config" / "marvinos" / "sounds"
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest = dest_dir / f"search-sound{Path(src).suffix.lower() or '.mp3'}"
-                try:
-                    shutil.copy2(src, dest)
-                except OSError as exc:
-                    self.notify(f"Could not save that sound: {exc}")
-                    return
-                chosen["path"] = str(dest)
-                refresh_path()
-
-            dialog.open(window, None, opened)
-
-        def on_reset(*_args) -> None:
-            chosen["path"] = ""
-            refresh_path()
-
-        def on_save(*_args) -> None:
-            stop_preview()
-            self.cfg["thinking_sound_path"] = chosen["path"]
-            self.cfg["thinking_sound_volume"] = int(volume.get_value())
-            save_config(self.cfg)
-            self.notify(
-                f"Sound effects saved at {self.cfg['thinking_sound_volume']}% volume"
-            )
-            window.close()
-
-        choose_btn.connect("clicked", on_choose)
-        reset_btn.connect("clicked", on_reset)
-        test_btn.connect("clicked", lambda *_: play_preview())
-        save.connect("clicked", on_save)
-        window.connect("close-request", lambda *_: stop_preview() or False)
-        window.present()
+    def _delete_conversation(self, session_id: str) -> None:
+        try:
+            self.client.chat_session_delete(session_id)
+        except Exception as exc:  # noqa: BLE001
+            self.notify(f"Could not delete conversation: {exc}")
+            return
+        if session_id == self.chat_session_id:
+            self.chat_session_id = ""
+            self._load_chat_sessions()
+        else:
+            self._refresh_history_list()
+        self.notify("Conversation deleted")
 
     def _ask_buffer_text(self) -> str:
         buf = self.ask_view.get_buffer()
@@ -2507,11 +2639,18 @@ class ChatWindow(Adw.ApplicationWindow):
             from_voice = bool(self._voice_input_pending)
         self._voice_input_pending = False
         self._ask_from_voice = bool(from_voice)
+        if not from_voice:
+            self._speaker_name = ""
         search_again = self.search_again.get_active()
         reuse_paths = [] if search_again else list(self.ask_paths)
         reuse_context = "" if search_again else self.ask_context
         history = [{"role": turn["role"], "content": turn["content"]} for turn in self.ask_history]
+        session_id = self._ensure_chat_session()
         mode = self._mode_value(self.ask_mode, ask=True)
+        diagnose_unit = self._host_diagnosis_unit
+        if diagnose_unit is not None:
+            mode = "host-diagnosis"
+            self._host_diagnosis_unit = None
         scope = "fleet" if self.ask_scope.get_selected() == 1 else "local"
         self.ask_view.get_buffer().set_text("")
         self.search_again.set_active(False)
@@ -2570,25 +2709,32 @@ class ChatWindow(Adw.ApplicationWindow):
         speak_now = bool(from_voice) or self.speak_answer.get_active()
 
         def work():
+            nonlocal session_id
             final = None
             error = None
             prepared_plan = None
             try:
+                turn_body = {
+                    "question": question,
+                    "mode": mode,
+                    "scope": scope,
+                    "limit": 12,
+                    "search_again": search_again,
+                    "assistant_name": self._wake_word(),
+                    "speaker_name": self._speaker_name if from_voice else None,
+                    "restrict_path": self.ask_path_scope or None,
+                    "diagnose_unit": diagnose_unit or None,
+                }
+                prepare_path = (
+                    f"/file-api/chat/sessions/{session_id}/prepare"
+                    if session_id
+                    else "/file-api/chat/prepare"
+                )
                 prep = self.client.request(
                     "POST",
-                    "/file-api/ask/prepare",
-                    json_body={
-                        "question": question,
-                        "mode": mode,
-                        "scope": scope,
-                        "limit": 12,
-                        "reuse_paths": reuse_paths,
-                        "reuse_context": reuse_context,
-                        "history": history,
-                        "search_again": search_again,
-                        "assistant_name": self._wake_word(),
-                    },
-                    timeout=120,
+                    prepare_path,
+                    json_body=turn_body,
+                    timeout=180,
                 ) or {}
             except Exception as exc:  # noqa: BLE001
                 prep = {"action": "search", "acknowledgment": ""}
@@ -2596,6 +2742,11 @@ class ChatWindow(Adw.ApplicationWindow):
             if pending.get("cancelled") or epoch != self._ask_epoch:
                 return
             action = str(prep.get("action") or "search")
+            pending["prepare"] = prep
+            resumed_id = str(prep.get("session_id") or session_id or "")
+            if resumed_id:
+                session_id = resumed_id
+            GLib.idle_add(self._adopt_session_context, prep, question, pending)
             if action == "clarify":
                 clarify = str(prep.get("clarify_question") or "").strip() or (
                     "What specifically should I look up?"
@@ -2611,7 +2762,12 @@ class ChatWindow(Adw.ApplicationWindow):
                 return
             ack = str(prep.get("acknowledgment") or "").strip()
             if not ack:
-                ack = f"I'll look through your files for {question.rstrip('.?!')}."
+                if mode == "web":
+                    ack = f"I'll search the web for {question.rstrip('.?!')}."
+                elif mode == "rag-web":
+                    ack = f"I'll search your files and the web for {question.rstrip('.?!')}."
+                else:
+                    ack = f"I'll look through your files for {question.rstrip('.?!')}."
             self._ask_ack_phrase = ack
             prepared_plan = prep.get("retrieval_plan") if isinstance(prep.get("retrieval_plan"), dict) else None
             GLib.idle_add(self._show_ask_ack, ack, epoch)
@@ -2627,19 +2783,24 @@ class ChatWindow(Adw.ApplicationWindow):
                     "mode": mode,
                     "scope": scope,
                     "limit": 12,
-                    "reuse_paths": reuse_paths,
-                    "reuse_context": reuse_context,
-                    "history": history,
                     "search_again": search_again,
                     "assistant_name": self._wake_word(),
+                    "speaker_name": self._speaker_name if from_voice else None,
+                    "restrict_path": self.ask_path_scope or None,
+                    "diagnose_unit": diagnose_unit or None,
                 }
                 if prepared_plan:
                     stream_body["retrieval_plan"] = prepared_plan
+                stream_path = (
+                    f"/file-api/chat/sessions/{session_id}/ask/stream"
+                    if session_id
+                    else "/file-api/chat/ask/stream"
+                )
                 for line in self.client.iter_lines(
                     "POST",
-                    "/file-api/ask/stream",
+                    stream_path,
                     json_body=stream_body,
-                    timeout=600,
+                    timeout=900,
                     accept="application/x-ndjson",
                 ):
                     if pending.get("cancelled") or epoch != self._ask_epoch:
@@ -2869,6 +3030,7 @@ class ChatWindow(Adw.ApplicationWindow):
         box.append(Gtk.Label(label="You", xalign=0))
         box.append(you)
         role = Gtk.Label(label="Assistant", xalign=0)
+        role.set_visible(False)
         box.append(role)
         box.append(answer)
         # Collapsed by default so long source names don't widen the window;
@@ -2885,10 +3047,12 @@ class ChatWindow(Adw.ApplicationWindow):
         view_ctx = Gtk.Button(label="View context")
         view_ctx.set_tooltip_text("Show the exact text passed into the model context window")
         view_ctx.set_sensitive(False)
+        view_ctx.set_visible(self._diagnosis_visible())
         actions.append(view_ctx)
         box.append(actions)
         pending = {
             "answer": answer,
+            "assistant_label": role,
             "files": sources_list,
             "sources_expander": sources_expander,
             "view_context_btn": view_ctx,
@@ -2904,6 +3068,25 @@ class ChatWindow(Adw.ApplicationWindow):
         self.ask_chat.append(box)
         self._reveal_chat()
         return pending
+
+    def _reveal_assistant(self, pending: dict, *, text: str | None = None, markup: str | None = None) -> None:
+        label = pending.get("assistant_label")
+        if label is not None:
+            label.set_visible(True)
+        answer = pending.get("answer")
+        if answer is None:
+            return
+        answer.set_visible(True)
+        if markup:
+            try:
+                answer.set_use_markup(True)
+                answer.set_markup(markup)
+                return
+            except GLib.Error:
+                pass
+        if text is not None:
+            answer.set_use_markup(False)
+            answer.set_text(text)
 
     def _set_step(self, step: str, label: str) -> bool:
         self.ask_steps.set_visible(True)
@@ -2962,12 +3145,14 @@ class ChatWindow(Adw.ApplicationWindow):
         self._ask_busy = False
         self.ask_button.set_sensitive(True)
         pending["live"] = False
-        pending["answer"].set_use_markup(False)
-        pending["answer"].set_text(clarify)
-        self.ask_history.append({"role": "user", "content": question})
-        self.ask_history.append({"role": "assistant", "content": clarify})
-        self.ask_paths = []
-        self.ask_context = ""
+        self._reveal_assistant(pending, text=clarify)
+        if isinstance(pending.get("prepare"), dict):
+            self._apply_chat_session(pending.get("prepare"))
+        if not self.ask_history or self.ask_history[-1].get("content") != clarify:
+            self.ask_history.append({"role": "user", "content": question})
+            self.ask_history.append({"role": "assistant", "content": clarify})
+            self.ask_paths = []
+            self.ask_context = ""
         self.ask_status.set_text(clarify)
         self._ask_from_voice = False
         self._reveal_chat()
@@ -2995,6 +3180,13 @@ class ChatWindow(Adw.ApplicationWindow):
             if not content_words(reply):
                 self._set_wake_status("Still need a clearer request")
                 return
+            if self._judge_conversation_end(reply):
+                self._conversation_open = False
+                GLib.idle_add(self._show_closing_utterance, reply)
+                self._set_wake_status("Conversation ended")
+                self._restore_speakers()
+                self._speak_blocking("Alright.")
+                return
             GLib.idle_add(self._apply_wake_command, reply)
         finally:
             self._restore_speakers()
@@ -3007,6 +3199,7 @@ class ChatWindow(Adw.ApplicationWindow):
         spoken = speakable(text)
         if not spoken:
             return
+        answer_still_playing = self._answer_playing()
         self._speaking = True
         try:
             audio = synthesize_pref(self.client, spoken, self.cfg)
@@ -3018,7 +3211,7 @@ class ChatWindow(Adw.ApplicationWindow):
         except Exception as exc:  # noqa: BLE001
             self._ask_log(f"speak-blocking failed err={exc}")
         finally:
-            self._speaking = False
+            self._speaking = bool(answer_still_playing and self._answer_playing())
             self._deaf_wake_for(0.4)
 
     def _schedule_ask_received_ack(self, phrase: str | None = None) -> None:
@@ -3088,8 +3281,7 @@ class ChatWindow(Adw.ApplicationWindow):
         self._ask_from_voice = False
         if error or not data:
             self._stop_thinking_sound()
-            pending["answer"].set_use_markup(False)
-            pending["answer"].set_text(f"Ask failed: {error or 'no result'}")
+            self._reveal_assistant(pending, text=f"Ask failed: {error or 'no result'}")
             self.ask_status.set_text(f"Ask failed: {error or 'no result'}")
             self._chat_transcript(
                 "error",
@@ -3099,31 +3291,37 @@ class ChatWindow(Adw.ApplicationWindow):
             )
             self._reveal_chat()
             return False
-        used = selected_sources(data)
-        answer = data.get("answer") or "(empty answer)"
-        try:
-            pending["answer"].set_use_markup(True)
-            pending["answer"].set_markup(to_pango(answer))
-        except GLib.Error:
-            pending["answer"].set_use_markup(False)
-            pending["answer"].set_text(answer)
-        mentioned = filenames_in_text(answer, used)
+        if data.get("session_id") and str(data.get("session_id")) != self.chat_session_id:
+            self._adopt_session_context(data, question, pending)
+        used = data.get("sources") if isinstance(data.get("sources"), list) else None
+        if used is None:
+            used = selected_sources(data)
+            mentioned = filenames_in_text(answer := (data.get("answer") or "(empty answer)"), used)
+            used = mentioned or used
+        else:
+            answer = data.get("answer") or "(empty answer)"
+            used = [row for row in used if isinstance(row, dict)]
+        self._reveal_assistant(pending, markup=to_pango(answer), text=answer)
         self._source_buttons(
             pending["files"],
-            mentioned or used,
+            used,
             expander=pending.get("sources_expander"),
         )
-        self.ask_history.append({"role": "user", "content": question})
-        self.ask_history.append({"role": "assistant", "content": answer})
-        intent = data.get("local_intent")
-        # Only file answers carry sources/context into the next question. Health checks,
-        # opened files and chit-chat must not leak their text into an unrelated question.
-        if intent in ("health", "chat", "clarify"):
-            self.ask_paths = []
-            self.ask_context = ""
+        if data.get("session"):
+            self._apply_chat_session(data)
         else:
-            self.ask_paths = data.get("selected_paths") or [row.get("path") for row in used if row.get("path")]
-            self.ask_context = data.get("assembled_context") or ""
+            self.ask_history.append({"role": "user", "content": question})
+            self.ask_history.append({"role": "assistant", "content": answer})
+            intent = data.get("local_intent")
+            # Only file answers carry sources/context into the next question. Health checks,
+            # opened files and chit-chat must not leak their text into an unrelated question.
+            if intent in ("health", "chat", "clarify"):
+                self.ask_paths = []
+                self.ask_context = ""
+            else:
+                self.ask_paths = data.get("selected_paths") or [row.get("path") for row in used if row.get("path")]
+                self.ask_context = data.get("assembled_context") or ""
+        intent = data.get("local_intent")
         context = data.get("assembled_context") or ""
         chars = data.get("context_chars") if data.get("context_chars") is not None else len(context)
         pending["context"] = context
@@ -3131,7 +3329,7 @@ class ChatWindow(Adw.ApplicationWindow):
         if view_btn is not None:
             view_btn.set_sensitive(True)  # always viewable; explains when no files were used
         self.context_expander.set_label(f"Context sent to model ({chars} chars)")
-        self.context_expander.set_visible(True)
+        self.context_expander.set_visible(self._diagnosis_visible())
         self.context_view.get_buffer().set_text(context or "(no file context for this answer)")
         rep = self._repetition_stats(answer)
         statuses = list(pending.get("status_events") or [])
@@ -3201,6 +3399,10 @@ class ChatWindow(Adw.ApplicationWindow):
         self._stop_thinking_sound()
         if speak_now:
             self._play_answer(answer, reason="keyword request" if was_voice else "reply")
+        if was_voice and self.cfg.get("wake_listen", True):
+            self._conversation_open = True
+            self._set_wake_status("In conversation — speak anytime")
+        self._refresh_history_list()
         self.sources_meta.set_text(f"{len(used)} source file(s) used for this answer")
         self._source_rows = used
         self._clear_list(self.sources_box)
@@ -3228,11 +3430,12 @@ class ChatWindow(Adw.ApplicationWindow):
                 f"Sources ({len(shown)})" if shown else "Sources"
             )
             expander.set_visible(bool(shown))
-            expander.set_expanded(False)
+            expander.set_expanded(bool(shown))
         else:
             box.set_visible(bool(shown))
         for src in shown:
-            name = str(src.get("filename") or "file")
+            name = str(src.get("filename") or src.get("title") or src.get("path") or "file")
+            target = str(src.get("host_path") or src.get("path") or src.get("url") or "")
             button = Gtk.Button()
             button.set_halign(Gtk.Align.FILL)
             button.set_hexpand(True)
@@ -3244,7 +3447,7 @@ class ChatWindow(Adw.ApplicationWindow):
             )
             label.set_max_width_chars(48)
             button.set_child(label)
-            button.set_tooltip_text(name)
+            button.set_tooltip_text(target or name)
             button.connect("clicked", lambda _b, item=src: self.open_file(item))
             box.append(button)
 
@@ -3293,10 +3496,23 @@ class ChatWindow(Adw.ApplicationWindow):
         self.copy_text(text)
         self.notify("Context copied")
 
+    def _dictation_in_progress(self) -> bool:
+        return dictation_active()
+
+    def _notify_dictation_busy(self) -> None:
+        self.notify("MarvinOS Voice is dictating")
+
     def _on_voice_toggled(self, button) -> None:
         if self._voice_hold:
             return
         if button.get_active():
+            if self._dictation_in_progress():
+                self._voice_hold = True
+                button.set_active(False)
+                self._voice_hold = False
+                button.set_label("Voice")
+                self._notify_dictation_busy()
+                return
             try:
                 self._start_recording()
             except Exception as exc:  # noqa: BLE001 — mic/tool failures stay on screen
@@ -3326,19 +3542,7 @@ class ChatWindow(Adw.ApplicationWindow):
         return [primary, *[alias for alias in self._wake_aliases() if alias.lower() != primary.lower()]]
 
     def _normalize_alias_list(self, values: list[str], primary: str | None = None) -> list[str]:
-        primary_key = normalize_spoken(primary or self._wake_word())
-        out: list[str] = []
-        seen: set[str] = set()
-        for raw in values:
-            text = re.sub(r"\s+", " ", str(raw or "").strip(" \t\r\n,.;:\"'"))
-            if not text:
-                continue
-            key = normalize_spoken(text)
-            if not key or key == primary_key or key in seen:
-                continue
-            seen.add(key)
-            out.append(text)
-        return out
+        return normalize_aliases(values, primary or self._wake_word())
 
     def _set_speak_replies(self, on: bool) -> None:
         """Single source of truth for 'speak every reply': saved config, ☰ menu, Speak box."""
@@ -3417,6 +3621,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._start_wake_listen()
             self.notify(f"Always listening for “{self._wake_word()}”")
         else:
+            self._end_conversation_mode()
             self._stop_wake_listen()
             self._refresh_wake_label()
             self.notify("Wake listening off")
@@ -3437,6 +3642,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._start_wake_listen()
             self.notify(f"Listening for “{wake}”")
         else:
+            self._end_conversation_mode()
             self._stop_wake_listen()
             self._refresh_wake_label()
             self.notify(f"Wake word saved as “{wake}” (listening off)")
@@ -3447,6 +3653,8 @@ class ChatWindow(Adw.ApplicationWindow):
             text = detail
         elif not self.cfg.get("wake_listen", True):
             text = "Wake listen off"
+        elif self._conversation_open:
+            text = "In conversation — speak anytime"
         elif aliases:
             text = f"Listening for “{self._wake_word()}” (+{len(aliases)} alias{'es' if len(aliases) != 1 else ''})…"
         else:
@@ -3555,6 +3763,7 @@ class ChatWindow(Adw.ApplicationWindow):
     def _on_close_request(self, *_args) -> bool:
         # Kill every mpv/espeak child we started — otherwise speech keeps
         # playing after the window is gone.
+        self._end_conversation_mode()
         self._stop_speech(deaf_seconds=0.0)
         self._stop_thinking_sound()
         self._stop_wake_listen()
@@ -3585,9 +3794,13 @@ class ChatWindow(Adw.ApplicationWindow):
         status = self._status_speech_proc
         self._status_speech_proc = None
         self._speaking = False
+        paused = bool(getattr(self, "_speech_paused", False))
+        self._speech_paused = False
         for item in (proc, status):
             if item is not None and item.poll() is None:
                 try:
+                    if paused:
+                        item.send_signal(signal.SIGCONT)
                     item.terminate()
                     item.wait(timeout=0.8)
                 except (OSError, subprocess.TimeoutExpired):
@@ -3624,110 +3837,214 @@ class ChatWindow(Adw.ApplicationWindow):
         if until > self._wake_deaf_until:
             self._wake_deaf_until = until
 
-    def _check_barge_in(self) -> None:
-        """Interrupt answer TTS only when the user says the wake keyword (not speaker echo)."""
-        # Never cancel RAG search or the ack cue — only the final spoken answer.
-        if self._ask_busy or not self._answer_playing():
-            return
-        now = time.time()
-        # Do not barge-in on the same utterance that started this Ask.
-        if now < float(getattr(self, "_barge_armed_at", 0.0) or 0.0):
-            return
-        # Whisper is slower than the spotter — don't flood the API.
-        if now - float(getattr(self, "_last_barge_check", 0.0) or 0.0) < 0.55:
-            return
-        self._last_barge_check = now
-        ring = self._wake_ring
-        if ring is None:
-            return
-
-        # Skip template spotter here: it keeps matching the wake word still buffered
-        # in the mic ring from the original request and cuts speech off mid-sentence.
-        # Whisper on a *new* finished burst is the barge-in detector.
-
-        # Primary path (matches normal wake): finished speech burst → Whisper → keyword.
-        burst = completed_burst(
-            ring.snapshot(None),
-            abs_min=getattr(self, "_wake_abs_min", gate_abs_min(False)),
-            quiet_after=0.35,
-            max_seconds=3.5,
-        )
-        if burst is None:
-            return
-        seg, end_age = burst
-        burst_ended_at = now - float(end_age)
-        ask_started = float(getattr(self, "_ask_started_at", 0.0) or 0.0)
-        if ask_started and burst_ended_at < ask_started + 0.8:
-            return
-        # Ignore tiny residual pops from the speakers.
+    def _speech_in_ring(self, ring: MicRingBuffer) -> bool:
         try:
-            energy = seg.astype("float64")
+            samples = ring.snapshot(0.45)
+            if samples is None or getattr(samples, "size", 0) < 800:
+                return False
+            energy = samples.astype("float64")
             rms = float((energy * energy).mean() ** 0.5)
+            return rms >= 180.0
         except Exception:
-            rms = 0.0
-        if rms < 180.0:
+            return False
+
+    def _pause_answer_speech(self) -> bool:
+        proc = self._speech_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        if getattr(self, "_speech_paused", False):
+            return True
+        try:
+            proc.send_signal(signal.SIGSTOP)
+        except OSError:
+            return False
+        self._speech_paused = True
+        self._set_wake_status("Paused — listening…")
+        return True
+
+    def _resume_answer_speech(self) -> None:
+        proc = self._speech_proc
+        was_paused = bool(getattr(self, "_speech_paused", False))
+        self._speech_paused = False
+        if not was_paused or proc is None or proc.poll() is not None:
             return
+        try:
+            proc.send_signal(signal.SIGCONT)
+        except OSError:
+            return
+        self._speaking = True
+        self._barge_armed_at = max(float(getattr(self, "_barge_armed_at", 0.0) or 0.0), time.time() + 0.8)
+        if self._conversation_open:
+            self._set_wake_status("In conversation — speak anytime")
+        else:
+            self._set_wake_status(None)
+
+    def _heard_own_answer(self, text: str) -> bool:
+        heard = normalize_spoken(text)
+        spoken = normalize_spoken(getattr(self, "_last_spoken_answer", "") or "")
+        if len(heard) < 6 or not spoken:
+            return False
+        return heard in spoken
+
+    def _transcribe_burst(self, seg) -> str:
         path = os.path.join(tempfile.gettempdir(), f"marvinos-barge-{uuid.uuid4().hex}.wav")
         try:
             write_wav_s16(path, seg)
             with open(path, "rb") as handle:
-                text = (self.client.transcribe(handle.read()) or "").strip()
+                return (self.client.transcribe(handle.read()) or "").strip()
         except Exception as exc:  # noqa: BLE001
             self._ask_log(f"barge-in whisper err={exc}")
-            return
+            return ""
         finally:
             try:
                 os.remove(path)
             except OSError:
                 pass
-        if self._ask_busy or not self._answer_playing():
-            return
-        heard = any_keyword_heard(text, self._wake_keywords())
-        if not heard:
-            return
-        # If Whisper only heard our own answer echoing the name, require the
-        # keyword near the start (user barge-in) rather than buried mid-sentence.
-        norm = normalize_spoken(text)
-        key_norm = normalize_spoken(heard)
-        if key_norm and key_norm not in norm[: max(24, len(key_norm) + 8)]:
-            self._ask_log(f"barge-in ignored mid-phrase echo text={text!r}")
-            return
-        self._ask_log(f"barge-in keyword={heard!r} text={text!r} (whisper)")
-        self._handle_barge_in()
 
-    def _handle_barge_in(self) -> None:
-        """Stop spoken/search output immediately and wait for the next voice query."""
-        self._wake_busy = True
-        self._set_wake_status("Interrupted — listening…")
-        self._stop_speech(deaf_seconds=0.0)
-        self._stop_thinking_sound()
-        self._speak_blocking("I'm listening.")
-        # Cancel in-flight Ask so a late stream result cannot speak over the new query.
-        pending = self._ask_pending
-        if pending is not None:
-            pending["cancelled"] = True
-            pending["live"] = False
-        self._ask_epoch += 1
-        self._ask_busy = False
-        self._ask_from_voice = False
+    def _wait_finished_burst(self, timeout: float = 10.0):
+        ring = self._wake_ring
+        if ring is None:
+            return None
+        deadline = time.time() + max(1.0, float(timeout))
+        while time.time() < deadline and not self._wake_stop.is_set():
+            burst = completed_burst(
+                ring.snapshot(None),
+                abs_min=getattr(self, "_wake_abs_min", gate_abs_min(False)),
+                quiet_after=0.35,
+                max_seconds=12.0,
+            )
+            if burst is not None:
+                return burst[0]
+            time.sleep(0.1)
+        return None
+
+    def _judge_barge_relevance(self, utterance: str) -> bool:
+        if any_keyword_heard(utterance, self._wake_keywords()):
+            return True
+        history = []
+        for turn in list(self.ask_history)[-6:]:
+            role = str(turn.get("role") or "")
+            content = str(turn.get("content") or "").strip()
+            if role and content:
+                history.append(f"{role}: {content}")
+        spoken = (getattr(self, "_last_spoken_answer", "") or "").strip()
+        prompt = (
+            "Conversation so far:\n"
+            + ("\n".join(history) if history else "(none)")
+            + f"\n\nAssistant is currently saying:\n{spoken or '(unknown)'}"
+            + f"\n\nHeard while speaking:\n{utterance}"
+        )
         try:
-            self.ask_button.set_sensitive(True)
-        except Exception:
-            pass
+            reply = self.client.llm_chat(
+                [
+                    {"role": "system", "content": BARGE_RELEVANCE_SYSTEM},
+                    {"role": "user", "content": prompt},
+                ],
+                options={"temperature": 0, "num_predict": 32},
+                timeout=60,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._ask_log(f"barge relevance check failed err={exc}")
+            return False
+        judged = parse_barge_relevance(reply)
+        return bool(judged)
+
+    def _listen_after_prompt(self, prompt: str) -> str:
+        self._speak_blocking(prompt)
         self._mute_speakers()
+        try:
+            time.sleep(0.2)
+            heard = self._capture_command_text(max_seconds=8.0, require_speech=True)
+        finally:
+            self._restore_speakers()
+        return (heard or "").strip()
+
+    def _check_barge_in(self) -> None:
+        """Pause spoken answers when someone starts talking, then listen."""
+        if self._dictation_in_progress() or self._ask_busy or not self._answer_playing():
+            return
+        if getattr(self, "_speech_paused", False):
+            return
+        now = time.time()
+        if now < float(getattr(self, "_barge_armed_at", 0.0) or 0.0):
+            return
+        if now - float(getattr(self, "_last_barge_check", 0.0) or 0.0) < 0.25:
+            return
+        self._last_barge_check = now
+        ring = self._wake_ring
+        if ring is None:
+            return
+        live = self._speech_in_ring(ring)
+        burst = completed_burst(
+            ring.snapshot(None),
+            abs_min=getattr(self, "_wake_abs_min", gate_abs_min(False)),
+            quiet_after=0.35,
+            max_seconds=12.0,
+        )
+        if not live and burst is None:
+            return
+        if burst is not None:
+            seg, end_age = burst
+            burst_ended_at = now - float(end_age)
+            ask_started = float(getattr(self, "_ask_started_at", 0.0) or 0.0)
+            if ask_started and burst_ended_at < ask_started + 0.8:
+                return
+            try:
+                energy = seg.astype("float64")
+                rms = float((energy * energy).mean() ** 0.5)
+            except Exception:
+                rms = 0.0
+            if rms < 180.0 and not live:
+                return
+        self._handle_barge_in(burst[0] if burst is not None else None)
+
+    def _handle_barge_in(self, first_seg=None) -> None:
+        """Pause speech, hear the interruption, then answer or ask gently."""
+        self._wake_busy = True
         queued = False
         try:
-            time.sleep(0.35)
-            command = self._capture_command_text(max_seconds=10.0, require_speech=True)
-            if not command:
-                self._set_wake_status("Interrupted — say your next request")
+            if not self._pause_answer_speech() and not self._answer_playing():
                 return
-            # Strip a leading wake word if they said "Black Box, …" again.
-            keywords = self._wake_keywords()
-            cleaned = strip_any_wake_word(command, keywords) or command
+            self._set_wake_status("Paused — listening…")
+            seg = first_seg
+            if seg is None:
+                seg = self._wait_finished_burst()
+            text = self._transcribe_burst(seg) if seg is not None else ""
+            if not text:
+                self._resume_answer_speech()
+                return
+            if self._heard_own_answer(text):
+                self._ask_log(f"barge-in ignored own speech text={text!r}")
+                self._resume_answer_speech()
+                return
+            cleaned = strip_any_wake_word(text, self._wake_keywords()) or text
             if not content_words(cleaned):
-                self._set_wake_status("Interrupted — say your next request")
+                self._resume_answer_speech()
                 return
+            self._ask_log(f"barge-in heard text={text!r}")
+            relevant = self._judge_barge_relevance(cleaned)
+            if not relevant:
+                talking = parse_yes_no(
+                    self._listen_after_prompt("Sorry, were you talking to me?")
+                )
+                if talking != "yes":
+                    keep_going = parse_yes_no(
+                        self._listen_after_prompt("Should I continue speaking?")
+                    )
+                    if keep_going == "no":
+                        self._stop_speech(deaf_seconds=0.0)
+                    else:
+                        self._resume_answer_speech()
+                    return
+            self._stop_speech(deaf_seconds=0.0)
+            self._stop_thinking_sound()
+            if self._conversation_open and self._judge_conversation_end(cleaned):
+                self._conversation_open = False
+                GLib.idle_add(self._show_closing_utterance, cleaned)
+                self._set_wake_status("Conversation ended")
+                self._speak_blocking("Alright.")
+                return
+            self._speaker_name = self._resolve_speaker(self._last_voice_audio)
             GLib.idle_add(self._apply_wake_command, cleaned)
             queued = True
         finally:
@@ -3735,8 +4052,8 @@ class ChatWindow(Adw.ApplicationWindow):
             if not queued:
                 self._wake_busy = False
                 self._deaf_wake_for(0.8)
-                if not self._wake_stop.is_set():
-                    self._set_wake_status(None)
+                if not self._wake_stop.is_set() and not self._answer_playing():
+                    self._set_wake_status(self._idle_listen_status())
 
     def _ensure_wake_templates(self) -> bool:
         """Enroll one template if none exist yet (one-shot capture, not always-on Whisper)."""
@@ -3781,11 +4098,15 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _wake_from_burst(self, seg) -> bool:
         """Transcribe one finished speech burst; wake if it contains the wake word."""
+        if self._dictation_in_progress():
+            return False
         path = os.path.join(tempfile.gettempdir(), f"marvinos-burst-{uuid.uuid4().hex}.wav")
         try:
             write_wav_s16(path, seg)
             with open(path, "rb") as handle:
-                text = (self.client.transcribe(handle.read()) or "").strip()
+                audio = handle.read()
+                text = (self.client.transcribe(audio) or "").strip()
+            self._last_voice_audio = audio
         except Exception as exc:  # noqa: BLE001
             self._set_wake_status(f"Whisper: {exc}")
             return False
@@ -3796,13 +4117,28 @@ class ChatWindow(Adw.ApplicationWindow):
                 pass
         letters = [c for c in text if c.isalpha()]
         ascii_ratio = (sum(c.isascii() for c in letters) / len(letters)) if letters else 0.0
-        if (
-            not text
-            or ascii_ratio < 0.8
-            or normalize_spoken(text) in {"you", "thankyou", "thanksforwatching", "bye", "okay"}
-        ):
-            return False  # silence/noise hallucination
+        hallucination = normalize_spoken(text) in {
+            "you",
+            "thankyou",
+            "thanksforwatching",
+            "bye",
+            "okay",
+        }
+        if not text or ascii_ratio < 0.8:
+            return False
+        # In conversation mode a short closer must reach the model check.
+        # Outside that mode those phrases are treated as Whisper silence noise.
+        if hallucination and not self._conversation_open:
+            return False
+        if self._dictation_in_progress():
+            return False
         heard = any_keyword_heard(text, self._wake_keywords())
+        if self._conversation_open:
+            remainder = strip_any_wake_word(text, self._wake_keywords()) or text
+            if not content_words(remainder):
+                return False
+            self._handle_followup(remainder)
+            return True
         if not heard:
             if len(content_words(text)) >= 2:
                 # Keep a request spoken just before the wake word.
@@ -3821,7 +4157,9 @@ class ChatWindow(Adw.ApplicationWindow):
             if wav_rms(path) < 70:
                 return False
             with open(path, "rb") as handle:
-                transcript = (self.client.transcribe(handle.read()) or "").strip()
+                audio = handle.read()
+                transcript = (self.client.transcribe(audio) or "").strip()
+            self._last_voice_audio = audio
         except Exception as exc:  # noqa: BLE001
             self._set_wake_status(f"Whisper fallback: {exc}")
             return False
@@ -3855,20 +4193,22 @@ class ChatWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._refresh_wake_label)
             return
         ring = self._ensure_wake_audio_flowing(ring)
-        self._set_wake_status(
-            f"Listening for “{self._wake_word()}” — speech is transcribed by Whisper"
-        )
+        self._set_wake_status(self._idle_listen_status())
         cooldown_until = 0.0
+        self._dictation_status_shown = False
         while not self._wake_stop.is_set():
+            dictating = self._dictation_in_progress()
             # Barge-in only during the final answer — never during search or the ack cue.
             # Ack speech used to count as TTS and re-open barge-in on the original wake word.
             barge_window = (
                 bool(self.cfg.get("voice_barge_in", True))
                 and self._answer_playing()
                 and not self._ask_busy
+                and not dictating
             )
             if (
-                self._wake_busy
+                dictating
+                or self._wake_busy
                 or self._wake_train
                 or self._record_proc is not None
                 or (
@@ -3880,6 +4220,17 @@ class ChatWindow(Adw.ApplicationWindow):
                 # must never be re-heard as a new wake attempt. Skip this while barge-in
                 # is actively listening for the wake keyword over answer audio.
                 self._ignore_bursts_before = time.time()
+            if dictating:
+                if self._conversation_open:
+                    self._conversation_open = False
+                if not self._dictation_status_shown:
+                    self._set_wake_status("Dictation in progress")
+                    self._dictation_status_shown = True
+                time.sleep(0.2)
+                continue
+            if self._dictation_status_shown:
+                self._dictation_status_shown = False
+                self._set_wake_status(self._idle_listen_status())
             if (
                 self._wake_busy
                 or self._wake_train
@@ -3889,8 +4240,9 @@ class ChatWindow(Adw.ApplicationWindow):
                 time.sleep(0.2)
                 continue
             if barge_window:
-                # Mid-answer wake word pauses output and listens for the next query.
+                # Mid-answer speech pauses output, then Chat listens and judges it.
                 self._check_barge_in()
+                time.sleep(0.08)
                 continue
             if self._tts_playing() or self._ask_busy or self._own_audio_active():
                 time.sleep(0.25)
@@ -3946,6 +4298,70 @@ class ChatWindow(Adw.ApplicationWindow):
         self._wake_abs_min = gate_abs_min(False)
         self._set_wake_status("Echo canceller was silent; listening on the microphone directly")
         return ring
+
+    def _idle_listen_status(self) -> str:
+        if self._conversation_open:
+            return "In conversation — speak anytime"
+        return f"Listening for “{self._wake_word()}” — speech is transcribed by Whisper"
+
+    def _end_conversation_mode(self) -> None:
+        self._conversation_open = False
+
+    def _judge_conversation_end(self, utterance: str) -> bool:
+        try:
+            reply = self.client.llm_chat(
+                [
+                    {"role": "system", "content": CONVERSATION_END_SYSTEM},
+                    {"role": "user", "content": utterance},
+                ],
+                options={"temperature": 0, "num_predict": 32},
+                timeout=60,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._ask_log(f"conversation-end check failed err={exc}")
+            return False
+        ended = parse_conversation_end(reply)
+        self._ask_log(f"conversation-end utterance={utterance!r} ended={ended}")
+        return ended
+
+    def _show_closing_utterance(self, utterance: str) -> bool:
+        text = (utterance or "").strip()
+        if not text:
+            return False
+        pending = self._append_exchange(text)
+        pending["live"] = False
+        pending["answer"].set_text("")
+        pending["answer"].set_visible(False)
+        self.ask_history.append({"role": "user", "content": text})
+        if self.chat_session_id:
+            try:
+                data = self.client.chat_session_utterance(self.chat_session_id, text)
+                self._apply_chat_session(data)
+                self._rebuild_chat_from_history()
+            except Exception as exc:  # noqa: BLE001
+                self._ask_log(f"closing utterance persist failed err={exc}")
+        self._reveal_chat()
+        return False
+
+    def _handle_followup(self, utterance: str) -> None:
+        self._wake_busy = True
+        queued = False
+        try:
+            self._set_wake_status(f"Heard “{utterance}”")
+            if self._judge_conversation_end(utterance):
+                self._conversation_open = False
+                GLib.idle_add(self._show_closing_utterance, utterance)
+                self._set_wake_status("Conversation ended")
+                self._speak_blocking("Alright.")
+                return
+            self._speaker_name = self._resolve_speaker(self._last_voice_audio)
+            GLib.idle_add(self._apply_wake_command, utterance)
+            queued = True
+        finally:
+            if not queued:
+                self._wake_busy = False
+                if not self._wake_stop.is_set():
+                    self._set_wake_status(self._idle_listen_status())
 
     def _handle_wake(self, transcript: str, matched: str | None = None) -> None:
         self._wake_busy = True
@@ -4003,6 +4419,7 @@ class ChatWindow(Adw.ApplicationWindow):
             if not content_words(strip_any_wake_word(command, keywords)):
                 self._set_wake_status(f"Still here — say “{keyword}” when you need me")
                 return
+            self._speaker_name = self._resolve_speaker(self._last_voice_audio)
             # Keep _wake_busy set until Ask starts so the mic cannot re-arm mid-handoff.
             GLib.idle_add(self._apply_wake_command, command)
             queued = True
@@ -4026,11 +4443,7 @@ class ChatWindow(Adw.ApplicationWindow):
         """Show the wake greeting in the conversation pane."""
         pending = self._append_exchange(f"(wake) {self._wake_word()}")
         pending["live"] = False
-        try:
-            pending["answer"].set_use_markup(False)
-            pending["answer"].set_text(prompt)
-        except Exception:
-            pass
+        self._reveal_assistant(pending, text=prompt)
         self.ask_history.append({"role": "assistant", "content": prompt})
         self._reveal_chat()
         return False
@@ -4073,6 +4486,9 @@ class ChatWindow(Adw.ApplicationWindow):
         deadline = time.time() + max(1.0, float(max_seconds))
         try:
             while time.time() < deadline and not self._wake_stop.is_set():
+                if self._dictation_in_progress():
+                    self._set_wake_status("Dictation in progress")
+                    return ""
                 path = os.path.join(tempfile.gettempdir(), f"marvinos-cmd-{uuid.uuid4().hex}.wav")
                 try:
                     record_wav(0.85, path, stop_event=self._wake_stop)
@@ -4107,7 +4523,9 @@ class ChatWindow(Adw.ApplicationWindow):
             joined = os.path.join(tempfile.gettempdir(), f"marvinos-cmd-join-{uuid.uuid4().hex}.wav")
             concat_wavs(chunks, joined)
             with open(joined, "rb") as handle:
-                text = self.client.transcribe(handle.read())
+                audio = handle.read()
+                text = self.client.transcribe(audio)
+            self._last_voice_audio = audio
             return strip_any_wake_word((text or "").strip(), self._wake_keywords())
         finally:
             for path in chunks:
@@ -4122,6 +4540,9 @@ class ChatWindow(Adw.ApplicationWindow):
                     pass
 
     def test_wake_once(self) -> None:
+        if self._dictation_in_progress():
+            self._notify_dictation_busy()
+            return
         if self._wake_train or self._wake_busy:
             self.notify("Wait until training/wake handling finishes")
             return
@@ -4301,6 +4722,9 @@ class ChatWindow(Adw.ApplicationWindow):
             window.close()
 
         def record_samples(total: int) -> None:
+            if self._dictation_in_progress():
+                self._notify_dictation_busy()
+                return
             if self._wake_train:
                 return
             one_btn.set_sensitive(False)
@@ -4399,11 +4823,86 @@ class ChatWindow(Adw.ApplicationWindow):
             status.set_text("Existing aliases are listed and checked. Record more samples if needed.")
         window.present()
 
+    def _spoken_name(self, text: str) -> str:
+        raw = re.sub(r"\s+", " ", (text or "").strip(" \t\r\n,.;:!?\"'"))
+        raw = re.sub(
+            r"^(?:(?:hi|hey|hello|okay|ok)[,.]?\s+)*(?:(?:my name is|i am|i'm|im|this is|it's|its|call me)\s+)",
+            "",
+            raw,
+            flags=re.IGNORECASE,
+        ).strip(" \t\r\n,.;:!?\"'")
+        words = [word for word in raw.split() if word]
+        if not words or len(words) > 3:
+            return ""
+        if any(not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", word) for word in words):
+            return ""
+        blocked = {
+            "no", "yes", "yeah", "yep", "nope", "what", "who", "why", "how",
+            "hello", "hi", "hey", "okay", "ok", "thanks", "please", "nobody",
+        }
+        if any(word.casefold() in blocked for word in words):
+            return ""
+        return " ".join(word[:1].upper() + word[1:] for word in words)
+
+    def _resolve_speaker(self, audio: bytes) -> str:
+        """Match this utterance, or ask a new voice for a name and save a print."""
+        if not audio:
+            return ""
+        try:
+            result = self.client.identify_speaker(audio) or {}
+        except Exception as exc:  # noqa: BLE001
+            self._ask_log(f"speaker identify failed err={exc}")
+            return ""
+        self._ask_log(
+            "speaker identify "
+            f"known={result.get('known')} name={result.get('name')!r} "
+            f"score={result.get('score')} reason={result.get('reason')!r}"
+        )
+        if not result.get("ready"):
+            return ""
+        if result.get("known") and str(result.get("name") or "").strip():
+            name = str(result.get("name") or "").strip()
+            self._set_wake_status(f"Speaking with {name}")
+            return name
+        if str(result.get("reason") or "") == "utterance too short":
+            return ""
+        self._restore_speakers()
+        prompt = "I don't recognize this voice. Who am I speaking with?"
+        self._set_wake_status(prompt)
+        self._speak_blocking(prompt)
+        self._mute_speakers()
+        for _attempt in range(2):
+            reply_text = self._capture_command_text(max_seconds=6.0, require_speech=True)
+            name_audio = self._last_voice_audio
+            name = self._spoken_name(reply_text)
+            if name and normalize_spoken(name) in {normalize_spoken(item) for item in self._wake_keywords()}:
+                name = ""
+            if not name:
+                self._restore_speakers()
+                self._speak_blocking("Please say just your name.")
+                self._mute_speakers()
+                continue
+            try:
+                saved = self.client.enroll_speaker(name, audio) or {}
+                if name_audio:
+                    saved = self.client.enroll_speaker(saved.get("name") or name, name_audio) or saved
+            except Exception as exc:  # noqa: BLE001
+                self._ask_log(f"speaker enroll failed err={exc}")
+                return ""
+            saved_name = str(saved.get("name") or name).strip()
+            if saved_name:
+                self._restore_speakers()
+                self._speak_blocking(f"Thanks, {saved_name}. I'll remember your voice.")
+                return saved_name
+        self._restore_speakers()
+        return ""
+
     def _apply_wake_command(self, command: str) -> bool:
         try:
             command = strip_any_wake_word(command, self._wake_keywords()) or command
             self.ask_view.get_buffer().set_text(command)
-            self.notify(f"Wake request: {command}")
+            who = f"{self._speaker_name}: " if self._speaker_name else ""
+            self.notify(f"Wake request: {who}{command}")
             self._refresh_wake_label()
             self.submit_ask(from_voice=True)
         finally:
@@ -4460,6 +4959,8 @@ class ChatWindow(Adw.ApplicationWindow):
         self._deaf_wake_for(0.8)
 
     def _start_recording(self) -> None:
+        if self._dictation_in_progress():
+            raise RuntimeError("MarvinOS Voice is dictating")
         kill_orphaned_recorders()
         path = os.path.join(tempfile.gettempdir(), f"marvinos-voice-{uuid.uuid4().hex}.wav")
         proc = subprocess.Popen(
@@ -4490,9 +4991,13 @@ class ChatWindow(Adw.ApplicationWindow):
 
         def work():
             with open(path, "rb") as handle:
-                return self.client.transcribe(handle.read())
+                audio = handle.read()
+            text = self.client.transcribe(audio)
+            self._last_voice_audio = audio
+            speaker = self._resolve_speaker(audio)
+            return {"text": text, "speaker": speaker}
 
-        def done(text, err):
+        def done(payload, err):
             try:
                 os.remove(path)
             except OSError:
@@ -4500,13 +5005,17 @@ class ChatWindow(Adw.ApplicationWindow):
             if err:
                 self.notify(f"Voice recognition failed: {err}")
                 return False
-            words = (text or "").strip()
+            words = str((payload or {}).get("text") or "").strip()
             if not words:
                 self.notify("No words recognized")
                 return False
+            self._speaker_name = str((payload or {}).get("speaker") or "").strip()
             self._voice_input_pending = True
             self._insert_ask_text(words)
-            self.notify("Added voice text")
+            if self._speaker_name:
+                self.notify(f"Added voice text from {self._speaker_name}")
+            else:
+                self.notify("Added voice text")
             return False
 
         run_bg(work, done)
@@ -4554,6 +5063,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._speech_log(reason, False, "nothing speakable in the answer")
             self._chat_transcript("speech_skip", reason=reason, detail="nothing speakable")
             return
+        self._last_spoken_answer = spoken
         # Unified voice API — same Voice… path as acks / Test / wake.
         # Closing the chat window stops playback via _on_close_request → _stop_speech.
         # Re-merge disk prefs so a Save in Files (or a prior Test) is honored.
@@ -4777,6 +5287,12 @@ class ChatWindow(Adw.ApplicationWindow):
         self._play_tts_audio(audio, role="answer")
 
     def clear_ask(self) -> None:
+        self._end_conversation_mode()
+        if self.chat_session_id:
+            try:
+                self.client.chat_session_clear(self.chat_session_id)
+            except Exception as exc:  # noqa: BLE001
+                self._ask_log(f"chat-session clear failed err={exc}")
         self.ask_history = []
         self.ask_paths = []
         self.ask_context = ""
@@ -4790,31 +5306,101 @@ class ChatWindow(Adw.ApplicationWindow):
         self._source_rows = []
         self._ask_pending = None
         self._clear_list(self.sources_box)
-        child = self.ask_chat.get_first_child()
-        while child is not None:
-            nxt = child.get_next_sibling()
-            self.ask_chat.remove(child)
-            child = nxt
-        self._show_chat_placeholder()
+        self._clear_chat_widgets()
         self._fill_results([], "")
+        self._refresh_history_list()
         self.notify("Ask context cleared")
+
+    def _refresh_ask_path_scope(self) -> None:
+        path = (self.ask_path_scope or "").strip()
+        if path:
+            self.ask_path_label.set_text(f"Questions are limited to {path}")
+            self.ask_path_row.set_visible(True)
+        else:
+            self.ask_path_label.set_text("")
+            self.ask_path_row.set_visible(False)
+
+    def set_ask_path(self, path: str) -> None:
+        cleaned = (path or "").strip()
+        self.ask_path_scope = cleaned
+        self.ask_paths = []
+        self.ask_context = ""
+        self._refresh_ask_path_scope()
+        if cleaned:
+            self.ask_view.grab_focus()
+            self.notify(f"Ask is limited to {cleaned}")
+        self.present()
+
+    def start_host_diagnosis(self, unit: str = "") -> None:
+        self._host_diagnosis_unit = unit or ""
+        label = unit or "a failed MarvinOS service"
+        self.ask_view.get_buffer().set_text(f"What failed with {label}, and what should I check next?")
+        self.notify("Chat is using host diagnosis. This question does not search your files.")
+        self.present()
+        self.submit_ask()
 
 
 class ChatApp(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
         self.connect("activate", self.on_activate)
+        self._pending_ask_path = ""
+        self._pending_diagnose = ""
+        self._pending_train_voice = False
+        self._pending_ask = ""
+
+    def do_command_line(self, command_line):
+        args = list(command_line.get_arguments() or [])
+        path = ""
+        if "--ask-path" in args:
+            index = args.index("--ask-path")
+            if index + 1 < len(args):
+                path = args[index + 1]
+        diagnose = ""
+        if "--diagnose" in args:
+            index = args.index("--diagnose")
+            diagnose = args[index + 1] if index + 1 < len(args) and not args[index + 1].startswith("-") else "*"
+        self._pending_ask_path = path
+        self._pending_diagnose = diagnose
+        self._pending_train_voice = "--train-voice" in args
+        ask = ""
+        if "--ask" in args:
+            index = args.index("--ask")
+            if index + 1 < len(args):
+                ask = args[index + 1]
+        self._pending_ask = ask
+        self.activate()
+        return 0
 
     def on_activate(self, _app):
         win = self.props.active_window
         if not win:
             win = ChatWindow(self)
         win.present()
+        path = self._pending_ask_path
+        self._pending_ask_path = ""
+        if path:
+            win.set_ask_path(path)
+        diagnose = self._pending_diagnose
+        self._pending_diagnose = ""
+        if diagnose:
+            win.start_host_diagnosis("" if diagnose == "*" else diagnose)
+        if self._pending_train_voice:
+            self._pending_train_voice = False
+            GLib.idle_add(win.show_wake_train)
+        ask = self._pending_ask
+        self._pending_ask = ""
+        if ask:
+            win.ask_view.get_buffer().set_text(ask)
+            GLib.idle_add(win.submit_ask)
 
 
 def main() -> None:
     Adw.init()
-    raise SystemExit(ChatApp().run(None))
+    raise SystemExit(ChatApp().run(sys.argv))
 
 
 if __name__ == "__main__":

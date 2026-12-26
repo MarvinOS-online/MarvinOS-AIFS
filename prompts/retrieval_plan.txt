@@ -15,17 +15,23 @@ Return ONLY one JSON object (no markdown, no commentary):
   "needs_clarification": false,
   "clarify_question": "",
   "acknowledgment": "one short spoken sentence restating what you will look up",
-  "rationale": "one short sentence"
+  "rationale": "one short sentence",
+  "search_target": "rag",
+  "search_target_unsure": false
 }
 
 Rules:
 - subject_tokens: separate people AND organizations named in the question, e.g. ["john","vincent","tamman"] — never merge into one string, never ask-verbs.
 - search_keywords: SHORT entity list for FTS (person + org). Keep org names like TAMMAN. Do NOT replace them with soft words like work/history. Example: "john tamman" — not "john work history".
-- semantic_query: put the information need here (skills, employers, invoices, work history, …).
+- semantic_query: put the information need here (skills, employers, invoices, work history, …). Keep the facet the user asked for. If they asked about adoption, keep adoption; do not replace it with history.
 - prefer_doc_classes when clearly helpful: resume, cover_letter, document, clinical, insurance, tax, invoice, media, credential; else [].
 - needs_clarification=true ONLY if you truly cannot tell who/what information to seek. Clear questions about a named person must search, not clarify.
 - If needs_clarification=true, clarify_question is one short question back to the user. Do not search yet.
 - acknowledgment: one short spoken sentence that shows you understood the request and what you will look up. Do not answer the question and do not mention RAG or searching internals.
+- search_target: rag when the answer should come from this computer's files; web when it needs current public internet information; both when the question needs local files and the public web.
+- Public facts use web: product or project history, software adoption, market share, news, weather, and other world information. A named person, invoice, resume, or "my files" stays rag.
+- search_target_unsure=true when you cannot tell whether this is a file question, a web question, or both. If either source is plausible, set search_target_unsure=true and do not guess.
+- Do not set prefer_doc_classes to resume unless the question is about a person, job, or resume.
 - Do not answer with facts — only plan, acknowledge, or clarify.
 
 User query:

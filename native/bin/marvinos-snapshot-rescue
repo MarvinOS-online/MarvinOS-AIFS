@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Restore MarvinOS snapshots from live media. Uses system python3 because the
+# live ISO does not have the marvinos-setup venv.
+set -euo pipefail
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Run as root: sudo marvinos-snapshot-rescue" >&2
+  exit 1
+fi
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export PYTHONPATH="${ROOT}/services/common${PYTHONPATH:+:${PYTHONPATH}}"
+exec python3 -m marvinos_common.snapshot_rescue "$@"

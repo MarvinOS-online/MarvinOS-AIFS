@@ -144,7 +144,7 @@ class FilesystemMonitor:
         inotify = self._inotify
         if inotify is None:
             return
-        pending_moves: dict[int, tuple[str, float]] = {}
+        pending_moves: dict[int, tuple[str, float, bool]] = {}
         while not self._stop.is_set():
             try:
                 rlist, _, _ = select.select([inotify.fd], [], [], 0.5)
@@ -153,10 +153,10 @@ class FilesystemMonitor:
             if not rlist:
                 # Flush stale unpaired move-from events as deletes.
                 now = time.monotonic()
-                for cookie, (src_p, ts) in list(pending_moves.items()):
+                for cookie, (src_p, ts, is_dir) in list(pending_moves.items()):
                     if now - ts > 1.0:
                         pending_moves.pop(cookie, None)
-                        self.callback("delete", src_p, None)
+                        self.callback("delete_dir" if is_dir else "delete", src_p, None)
                 continue
             try:
                 events = inotify.read_events()
@@ -170,8 +170,17 @@ class FilesystemMonitor:
                 except Exception:
                     continue
                 if ev.is_directory:
+                    if ev.is_moved_from:
+                        pending_moves[ev.cookie] = (src, time.monotonic(), True)
+                        continue
+                    if ev.is_delete:
+                        self.callback("delete_dir", src, None)
+                        continue
                     if ev.is_create or ev.is_moved_to:
+                        prev = pending_moves.pop(ev.cookie, None) if ev.is_moved_to else None
                         p = Path(src)
+                        if prev:
+                            self.callback("move_dir", prev[0], src)
                         if not self._is_excluded_dir(p):
                             try:
                                 self._watch_tree(p)
@@ -182,7 +191,7 @@ class FilesystemMonitor:
                                 pass
                     continue
                 if ev.is_moved_from:
-                    pending_moves[ev.cookie] = (src, time.monotonic())
+                    pending_moves[ev.cookie] = (src, time.monotonic(), False)
                 elif ev.is_moved_to:
                     prev = pending_moves.pop(ev.cookie, None)
                     if prev:

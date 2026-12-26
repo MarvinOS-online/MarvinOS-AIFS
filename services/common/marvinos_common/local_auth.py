@@ -146,15 +146,18 @@ def token_readable_by_user(username: str) -> bool:
         return False
     if out.returncode != 0:
         return False
-    # Lines like: user:john:r--  or user:john:rw-
-    needle = f"user:{name}:"
+    # Lines like: user:john:r--  user:john:rw-  or user:1000:r--
+    from marvinos_common.access import acl_user_needles
+
+    needles = acl_user_needles(name, int(pw.pw_uid))
     for line in out.stdout.splitlines():
         line = line.strip()
-        if not line.startswith(needle):
-            continue
-        perms = line[len(needle) :].split("\t", 1)[0].strip()
-        if perms[:1] == "r" or "r" in perms[:3]:
-            return True
+        for needle in needles:
+            if not line.startswith(needle):
+                continue
+            perms = line[len(needle) :].split("\t", 1)[0].strip()
+            if perms[:1] == "r" or "r" in perms[:3]:
+                return True
     return False
 
 

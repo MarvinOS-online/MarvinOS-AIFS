@@ -1,12 +1,13 @@
 """Voice preferences dialog for MarvinOS desktop clients.
 
-☰ menu → Voice… (separate from Connection…). Shared by Chat and Files so both
-apps edit the same ``voice_id`` / rate / pitch / speaker keys.
+☰ menu → Voice… (separate from Connection…). Shared by Chat, Files, and
+MarvinOS Settings so all three edit the same voice keys.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import gi
@@ -20,8 +21,18 @@ from config import save as save_config
 from voice_tts import synthesize_pref
 
 
-def show_voice_prefs(
-    parent: Gtk.Window,
+@dataclass
+class VoicePrefsWidgets:
+    voice_drop: Gtk.DropDown
+    speed_spin: Gtk.SpinButton
+    pitch_spin: Gtk.SpinButton
+    speaker_spin: Gtk.SpinButton
+    voice_ids: list[str]
+    persist: Callable[[], str]
+
+
+def append_voice_prefs(
+    form: Gtk.Box,
     *,
     cfg: dict,
     client: Any,
@@ -29,23 +40,7 @@ def show_voice_prefs(
     notify: Callable[[str], None],
     play_audio: Callable[[bytes], None] | None = None,
     sample_text: str | None = None,
-) -> None:
-    """Modal Voice dialog: picker, rate/pitch/speaker, Test, Save."""
-    window = Adw.Window(
-        transient_for=parent,
-        modal=True,
-        title="Voice",
-        default_width=480,
-        default_height=520,
-    )
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-    box.append(Adw.HeaderBar())
-    scroll = Gtk.ScrolledWindow(vexpand=True)
-    form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-    form.set_margin_start(16)
-    form.set_margin_end(16)
-    form.set_margin_bottom(16)
-
+) -> VoicePrefsWidgets:
     heading = Gtk.Label(label="Text-to-speech", xalign=0)
     heading.add_css_class("heading")
     form.append(heading)
@@ -134,7 +129,7 @@ def show_voice_prefs(
 
     voice_drop.connect("notify::selected", _sync_voice_option_sensitivity)
 
-    def _persist_from_widgets() -> str:
+    def persist() -> str:
         idx = voice_drop.get_selected()
         chosen = voice_ids[idx] if 0 <= idx < len(voice_ids) else ""
         cfg["voice_id"] = chosen
@@ -186,7 +181,7 @@ def show_voice_prefs(
     run_bg(lambda: client.list_voices(), _apply_voices)
 
     def on_test_voice(*_a):
-        chosen = _persist_from_widgets()
+        chosen = persist()
         spoken = (sample_text or "Hi, this is how I sound.").strip()
         speed = int(speed_spin.get_value())
         pitch = int(pitch_spin.get_value())
@@ -217,13 +212,57 @@ def show_voice_prefs(
         run_bg(work, done)
 
     voice_test.connect("clicked", on_test_voice)
+    return VoicePrefsWidgets(
+        voice_drop=voice_drop,
+        speed_spin=speed_spin,
+        pitch_spin=pitch_spin,
+        speaker_spin=speaker_spin,
+        voice_ids=voice_ids,
+        persist=persist,
+    )
+
+
+def show_voice_prefs(
+    parent: Gtk.Window,
+    *,
+    cfg: dict,
+    client: Any,
+    run_bg: Callable,
+    notify: Callable[[str], None],
+    play_audio: Callable[[bytes], None] | None = None,
+    sample_text: str | None = None,
+) -> None:
+    """Modal Voice dialog: picker, rate/pitch/speaker, Test, Save."""
+    window = Adw.Window(
+        transient_for=parent,
+        modal=True,
+        title="Voice",
+        default_width=480,
+        default_height=520,
+    )
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    box.append(Adw.HeaderBar())
+    scroll = Gtk.ScrolledWindow(vexpand=True)
+    form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    form.set_margin_start(16)
+    form.set_margin_end(16)
+    form.set_margin_bottom(16)
+    widgets = append_voice_prefs(
+        form,
+        cfg=cfg,
+        client=client,
+        run_bg=run_bg,
+        notify=notify,
+        play_audio=play_audio,
+        sample_text=sample_text,
+    )
 
     save = Gtk.Button(label="Save")
     save.add_css_class("suggested-action")
     save.set_halign(Gtk.Align.END)
 
     def on_save(*_a):
-        _persist_from_widgets()
+        widgets.persist()
         notify("Voice preferences saved")
         window.close()
 

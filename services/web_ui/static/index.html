@@ -49,6 +49,17 @@ a:hover{text-decoration:underline}
 .drive-card .drive-status.warning{color:#ffd27a}
 .drive-card .drive-status.failing,.drive-card .drive-status.unavailable{color:#ff9e9e}
 .drive-card .attrs{margin-top:6px;display:grid;grid-template-columns:1fr 1fr;gap:2px 16px}
+button.snapshots-unavailable{opacity:.55}
+.snap-row{border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer}
+.snap-row.selected{border-color:var(--accent);background:#152033}
+.snap-layout{display:grid;grid-template-columns:minmax(320px,400px) minmax(0,1fr);gap:16px;align-items:stretch;min-height:520px}
+.snap-settings,.snap-lists{display:flex;flex-direction:column;gap:8px;min-width:0}
+.snap-settings{border-right:1px solid var(--border);padding-right:14px}
+.snap-lists .snap-scroll{flex:1;min-height:140px;overflow:auto}
+@media (max-width: 980px){
+  .snap-layout{grid-template-columns:1fr;min-height:0}
+  .snap-settings{border-right:0;padding-right:0;border-bottom:1px solid var(--border);padding-bottom:12px}
+}
 .badge.accent{border-color:#2b4d8f;color:#9bc0ff;background:#152440}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .spacer{flex:1}
@@ -87,6 +98,23 @@ header.topbar{display:flex;align-items:center;gap:8px;padding:8px 14px;backgroun
 /* Main workspace */
 main.workspace{flex:1;overflow:hidden;display:flex;flex-direction:column;min-height:0}
 .view{flex:1;overflow:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px;min-height:0}
+.vision-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.vision-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.vision-card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.vision-thumbs{display:flex;gap:6px;flex-wrap:wrap}
+.vision-thumbs img{width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--border);cursor:pointer;background:var(--panel2)}
+.vision-name{display:flex;flex-direction:column;gap:4px}
+.vision-name-row{display:flex;gap:6px}
+.vision-save-hint{font-size:12px}
+.vision-head{display:flex;gap:8px;align-items:flex-start}
+.vision-head input[type="checkbox"]{margin-top:3px}
+.vision-name input{flex:1;min-width:0}
+.vision-review{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px}
+.vision-review-card{display:flex;flex-direction:column;gap:6px}
+.vision-review-card img{width:112px;height:112px;object-fit:cover;border-radius:8px;border:1px solid var(--border);background:var(--panel2);cursor:pointer}
+#vision-ctx{position:fixed;z-index:80;min-width:180px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:6px;box-shadow:0 12px 36px rgba(0,0,0,.6);display:flex;flex-direction:column;gap:2px}
+#vision-ctx button{text-align:left;background:transparent;border:0;border-radius:6px;padding:8px 10px;width:100%}
+#vision-ctx button:hover{background:var(--panel2)}
 
 /* Conversation block */
 .conv-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:10px 12px;display:flex;flex-direction:column;gap:8px;max-height:220px;min-height:110px;overflow:auto}
@@ -96,6 +124,16 @@ main.workspace{flex:1;overflow:hidden;display:flex;flex-direction:column;min-hei
 .msg.assistant{align-self:flex-start;background:var(--panel2);border:1px solid var(--border);width:100%}
 .sources{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .source-chip{font-size:12px;padding:3px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--border)}
+
+/* Chat layout: history column + conversation */
+.chat-grid{display:grid;grid-template-columns:minmax(200px,240px) minmax(0,1fr);gap:12px;flex:1;min-height:0}
+.chat-session-list{display:flex;flex-direction:column;gap:6px;overflow:auto;min-height:0}
+.chat-session{display:flex;gap:6px;align-items:flex-start;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--bg);cursor:pointer}
+.chat-session:hover,.chat-session.selected{border-color:var(--accent);background:#151d2b}
+.chat-session span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+button.icon-btn{min-width:36px;padding:6px 9px;line-height:1}
+button.icon-btn.active{border-color:var(--accent);background:#152440;color:#d7e6ff}
+@media(max-width:960px){.chat-grid{grid-template-columns:1fr}}
 
 /* Files 2-pane layout (mirrors FilesWindow paned) */
 .files-grid{display:grid;grid-template-columns:minmax(360px,1.05fr) minmax(320px,0.95fr);gap:12px;flex:1;min-height:0}
@@ -124,7 +162,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
   <form class="login-card" id="login-form">
     <h1>MarvinOS Console</h1>
     <p id="login-host-info">Sign in with your Linux account (PAM).</p>
-    <div class="field"><label for="login-user">Username</label><input id="login-user" autocomplete="username" required></div>
+    <div class="field"><label for="login-user">Username</label><input id="login-user" autocomplete="username" placeholder="username or user@domain" required></div>
     <div class="field"><label for="login-pass">Password</label><input id="login-pass" type="password" autocomplete="current-password" required></div>
     <button class="primary" style="width:100%" id="login-btn" type="submit">Sign in</button>
     <div id="login-err"></div>
@@ -137,21 +175,29 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
     <div class="mode-switch" id="mode-switch">
       <button class="active" data-view="files">Files</button>
       <button data-view="chat">Chat</button>
+      <button data-view="vision">Vision</button>
     </div>
     <span class="small muted" id="header-status">checking…</span>
     <span class="badge accent" id="host-badge">host</span>
     <div class="spacer"></div>
     <button id="failed-btn" class="failed-queue-ok" title="Inspect unacknowledged failed queue items; acknowledge ones that cannot be reprocessed">Failed queue</button>
+    <button id="snapshots-btn" title="Create, browse, restore, and schedule btrfs snapshots of this system">Snapshots</button>
+    <button id="update-btn" title="Take a snapshot, then install package updates">Update</button>
     <button id="ops-btn" title="Queues, GPUs, Ollama endpoints, bottlenecks, and service logs">Ops insights</button>
     <button id="drives-btn" title="SMART health and errors for every drive on this machine">Drive health</button>
+    <button id="disk-btn" title="Root and home free space, largest indexed directories, and snapshot-store usage">Disk space</button>
     <button id="pause-btn" title="Pause or resume indexer services">Pause indexing</button>
     <span class="badge ok" id="user-badge">user</span>
+    <button id="chat-ask-btn" class="icon-btn hidden" type="button" title="Show Ask" aria-pressed="false">⚙</button>
     <div class="menu-wrap">
       <button id="menu-btn" title="Menu">☰</button>
       <div class="menu-drop hidden" id="menu-drop">
         <button data-act="failed">Failed queue…</button>
+        <button data-act="snapshots">Snapshots…</button>
+        <button data-act="update">Update…</button>
         <button data-act="ops">Ops insights…</button>
         <button data-act="drives">Drive health…</button>
+        <button data-act="disk">Disk space…</button>
         <hr>
         <button data-act="rebuild-fsi">Rebuild filesystem index</button>
         <button data-act="rebuild-rag">Rebuild RAG embeddings</button>
@@ -161,6 +207,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
         <button data-act="speak" id="menu-speak">Speak replies: off</button>
         <button data-act="dirs">Directory setup…</button>
         <button data-act="conn">Connection…</button>
+        <button data-act="fleet">Fleet controls…</button>
         <button data-act="voice">Voice…</button>
         <button data-act="search-sound">Sound effects…</button>
         <hr>
@@ -170,7 +217,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
   </header>
 
   <!-- STATUS + WORKERS STRIP (mirrors FilesWindow) -->
-  <section class="status-strip">
+  <section class="status-strip" id="status-strip">
     <div class="row small">
       <span id="progress-label">Indexing…</span>
       <div class="spacer"></div>
@@ -230,36 +277,97 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
       </div>
     </section>
 
+    <section class="view hidden" id="view-vision">
+      <div class="vision-toolbar">
+        <button class="active" data-vision-view="people" type="button">People</button>
+        <button data-vision-view="objects" type="button">Objects</button>
+        <button data-vision-view="overlaps" type="button">Overlaps</button>
+        <select id="vision-named">
+          <option value="unknown">Unknown</option>
+          <option value="named">Named</option>
+          <option value="all" selected>All</option>
+        </select>
+        <button id="vision-refresh" type="button">Refresh</button>
+        <button id="vision-merge" type="button" disabled>Same identity</button>
+        <span class="small muted" id="vision-status">Loading clusters…</span>
+      </div>
+      <div class="vision-grid" id="vision-grid"></div>
+      <button id="vision-more" type="button" class="hidden">Load more</button>
+    </section>
+    <div class="modal-bg hidden" id="modal-vision-review">
+      <div class="modal" style="max-width:960px">
+        <div class="modal-head">
+          <strong id="vision-review-title">Photos</strong>
+          <div class="spacer"></div>
+          <button id="vision-review-trash" class="danger" type="button">Delete these photos</button>
+          <button id="vision-review-split" type="button" disabled>Remove mismatches</button>
+          <button type="button" onclick="closeModal('modal-vision-review')">Close</button>
+        </div>
+        <div class="modal-body">
+          <div class="small muted" id="vision-review-status">Loading photos…</div>
+          <div class="vision-review" id="vision-review-grid"></div>
+        </div>
+      </div>
+    </div>
+    <div id="vision-ctx" class="hidden">
+      <button type="button" id="vision-ctx-open">Open photo</button>
+      <button type="button" id="vision-ctx-folder">Open source folder</button>
+      <button type="button" id="vision-ctx-identity">Open identity</button>
+    </div>
+
     <!-- CHAT VIEW (mirrors ChatWindow) -->
     <section class="view hidden" id="view-chat">
-      <div style="max-width:960px;width:100%;margin:0 auto;flex:1;display:flex;flex-direction:column;gap:10px;min-height:0">
-        <div class="row small muted">
-          <span>Assistant / wake name:</span>
-          <input id="chat-wake-name" style="width:180px" placeholder="Marvin">
-          <div class="spacer"></div>
-          <span id="chat-step"></span>
-        </div>
-        <div class="conv-card full" id="chat-conv">
-          <div class="muted small">Ask anything about your files. Access matches your Linux user permissions.</div>
-        </div>
-        <div class="section-box">
-          <textarea id="chat-input" style="width:100%;min-height:68px;resize:vertical" placeholder="Ask MarvinOS… (Ctrl+Enter to send)"></textarea>
+      <div class="chat-grid">
+        <div class="pane" id="chat-history-pane">
           <div class="row">
-            <select id="chat-mode">
-              <option value="both">Both (filesystem + RAG)</option>
-              <option value="filesystem">Filesystem</option>
-              <option value="rag">RAG</option>
-            </select>
-            <select id="chat-scope">
-              <option value="local">This machine</option>
-              <option value="fleet">All fleet hosts</option>
-            </select>
-            <label class="small muted"><input type="checkbox" id="chat-search-again"> Search again</label>
-            <label class="small muted"><input type="checkbox" id="chat-speak"> Speak</label>
-            <button id="chat-voice-btn" type="button">Voice</button>
+            <strong>Conversations</strong>
             <div class="spacer"></div>
-            <button id="chat-clear-btn" type="button">Clear context</button>
-            <button class="primary" id="chat-send-btn" type="button">Ask</button>
+            <button id="chat-new-btn" type="button" class="primary">New conversation</button>
+          </div>
+          <div class="chat-session-list" id="chat-session-list"><div class="muted small">No conversations yet.</div></div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px;min-height:0">
+          <div class="row small muted">
+            <span>Assistant / wake name:</span>
+            <input id="chat-wake-name" style="width:180px" placeholder="Marvin">
+            <div class="spacer"></div>
+            <span id="chat-step"></span>
+          </div>
+          <div class="conv-card full" id="chat-conv">
+            <div class="muted small">Ask about your files or the web. Access matches your Linux user permissions.</div>
+          </div>
+          <div class="section-box hidden" id="chat-ask-panel">
+            <strong>Ask</strong>
+            <textarea id="chat-input" style="width:100%;min-height:68px;resize:vertical" placeholder="Ask MarvinOS… (Ctrl+Enter to send)"></textarea>
+            <div class="row">
+              <select id="chat-mode">
+                <option value="auto">Auto (web or RAG)</option>
+                <option value="both">Both (filesystem + RAG)</option>
+                <option value="filesystem">Filesystem</option>
+                <option value="rag">RAG</option>
+                <option value="web">Web</option>
+                <option value="rag-web">RAG + Web</option>
+              </select>
+              <select id="chat-scope">
+                <option value="local">This machine</option>
+                <option value="fleet">All fleet hosts</option>
+              </select>
+              <input id="chat-path-scope" placeholder="Limit to file or folder" style="min-width:220px" title="Ask and RAG stay inside this path">
+              <button id="chat-path-clear" type="button">Ask all files</button>
+              <label class="small muted"><input type="checkbox" id="chat-search-again"> Search again</label>
+              <label class="small muted"><input type="checkbox" id="chat-speak"> Speak</label>
+              <button id="chat-voice-btn" type="button">Voice</button>
+              <div class="spacer"></div>
+              <button id="chat-clear-btn" type="button">Clear context</button>
+              <button class="primary" id="chat-send-btn" type="button">Ask</button>
+            </div>
+            <div id="chat-diag" class="hidden">
+              <div class="small muted" id="chat-ask-status"></div>
+              <details>
+                <summary class="small muted">Context sent to model</summary>
+                <pre class="codebox" id="chat-context"></pre>
+              </details>
+            </div>
           </div>
         </div>
       </div>
@@ -281,6 +389,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
         <div class="row">
           <label class="small muted">Search result cap (1–5000): <input id="pref-cap" type="number" min="1" max="5000" value="50" style="width:90px"></label>
           <label class="small muted">Assistant / wake name: <input id="pref-wake" placeholder="Marvin" style="width:170px"></label>
+          <label class="small muted"><input type="checkbox" id="pref-chat-diag"> Show Chat Ask diagnosis</label>
         </div>
       </div>
 
@@ -307,64 +416,87 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
 
       <div class="section-box">
         <div class="row">
-          <strong>Fleet: peer-to-peer GPU &amp; Qdrant sharing</strong>
+          <strong>Ollama models</strong>
+          <div class="spacer"></div>
+          <button id="models-explore-btn" type="button">Explore models</button>
+          <button id="models-reload-btn" type="button">Reload</button>
+        </div>
+        <div class="small muted">Models installed on this machine and on fleet GPUs. Explore models opens the Ollama library so you can look them over, then pull a name here. Chat, summary, and ranking can change immediately. RAG and vision ask before a full reindex.</div>
+        <div class="small" id="models-status">Loading models…</div>
+        <div class="small" id="models-catalog" style="white-space:pre-wrap"></div>
+        <div id="models-roles-box" style="display:flex;flex-direction:column;gap:8px;margin-top:8px"></div>
+        <div class="row" style="margin-top:8px">
+          <input id="models-pull-name" placeholder="Model name to pull, for example qwen2.5:7b" style="flex:1">
+          <button id="models-pull-btn" type="button">Pull model</button>
+        </div>
+        <div class="row">
+          <div class="spacer"></div>
+          <button class="primary" id="models-save-btn" type="button">Save models</button>
+        </div>
+      </div>
+
+      <div class="section-box">
+        <strong>Fleet Group</strong>
+        <div class="small muted">Start, join, invite, and manage fleet machines in Fleet Controls.</div>
+        <div class="row" style="margin-top:6px">
+          <button id="conn-fleet-btn" type="button">Open Fleet Controls</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: FLEET CONTROLS (parity with desktop Fleet Controls) -->
+<div class="modal-bg hidden" id="modal-fleet">
+  <div class="modal">
+    <div class="modal-head">
+      <strong>Fleet Controls</strong>
+      <div class="spacer"></div>
+      <button onclick="closeFleetModal()">Close</button>
+    </div>
+    <div class="modal-body" id="fleet-modal-body">
+      <div class="section-box" id="fleet-section">
+        <div class="row">
+          <strong>Fleet Group</strong>
           <div class="spacer"></div>
           <button id="peer-refresh-btn" type="button">Refresh</button>
         </div>
         <div class="small muted" id="peer-status-text">Checking fleet status…</div>
-        <div class="section-box" style="margin:6px 0">
+        <div class="row" id="fg-start-row">
+          <button id="fg-init-btn" type="button" class="hidden">Start a fleet</button>
+        </div>
+        <div id="fg-join-box">
+          <div class="small"><strong>Join a fleet</strong></div>
           <div class="row">
-            <strong class="small">Fleet Group (shared GPUs, RAG &amp; replicated SQL across thick hosts)</strong>
-            <div class="spacer"></div>
-            <button id="fg-init-btn" type="button" class="hidden">Initialize group</button>
-            <button id="fg-sync-btn" type="button" class="hidden">Sync roster</button>
+            <input id="fg-join-prov" placeholder="Other machine name or address" style="flex:1;min-width:180px">
+            <input id="fg-join-code" placeholder="Invite code" style="width:160px">
+            <button class="primary" id="fg-join-btn" type="button">Join</button>
           </div>
-          <div class="small muted" id="fg-status-text">Fleet Group: checking…</div>
-          <div class="row hidden" id="fg-invite-row">
-            <input id="fg-inv-name" placeholder="Joining host name" style="flex:1;min-width:140px">
-            <select id="fg-inv-role">
-              <option value="thin">Thin client</option>
-              <option value="thick">Thick provider</option>
-            </select>
-            <input id="fg-inv-host" placeholder="My host/IP (optional)" style="width:170px">
-            <button id="fg-inv-btn" type="button">Invite to group</button>
-          </div>
-          <div class="row">
-            <input id="fg-join-prov" placeholder="Any thick host (e.g. 192.168.1.10)" style="flex:1;min-width:160px">
-            <input id="fg-join-code" placeholder="Group invite code" style="width:160px">
-            <input id="fg-join-my-url" placeholder="My thick URL (if thick)" style="width:190px">
-            <button class="primary" id="fg-join-btn" type="button">Join group</button>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
-            <input id="fg-join-fp" placeholder="Host cert SHA-256 fingerprint (from invite)" style="flex:1;min-width:220px">
-            <label class="chk"><input type="checkbox" id="fg-join-tofu"> Trust first use (unsafe)</label>
-          </div>
+        </div>
+        <div id="fg-members-wrap" class="hidden">
+          <div class="small"><strong>This fleet</strong></div>
           <div id="fg-members" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
-        <div class="small"><strong>Let another host use this host's GPUs (generate a pairing code)</strong></div>
-        <div class="row">
-          <input id="peer-allow-name" placeholder="Client name (e.g. kitchen-pc)" style="flex:1;min-width:150px">
-          <input id="peer-allow-host" placeholder="Hostname / DNS (optional)" style="flex:1;min-width:160px">
-          <button id="peer-allow-btn" type="button">Generate code</button>
+        <div id="fg-invite-box" class="hidden">
+          <div class="small"><strong>Invite a machine</strong></div>
+          <div class="row">
+            <input id="fg-inv-name" placeholder="Name (optional)" style="flex:1;min-width:140px">
+            <button id="fg-inv-btn" type="button">Invite</button>
+          </div>
+          <div class="row hidden" id="peer-code-wrap">
+            <pre class="codebox mono" id="peer-code-out" style="flex:1"></pre>
+            <button id="peer-copy-btn" type="button">Copy code</button>
+          </div>
         </div>
-        <div class="row hidden" id="peer-code-wrap">
-          <pre class="codebox mono" id="peer-code-out" style="flex:1"></pre>
-          <button id="peer-copy-btn" type="button">Copy command</button>
-        </div>
-        <div id="peer-list" style="display:flex;flex-direction:column;gap:6px"></div>
-        <div class="small" style="margin-top:4px"><strong>Use another host's GPUs (enter its pairing code)</strong></div>
-        <div class="row">
-          <input id="peer-join-host" placeholder="Provider host (e.g. provider.example.lan)" style="flex:1;min-width:200px">
-          <input id="peer-join-code" placeholder="Pairing code (MVO-XXXX-XXXX)" style="width:200px">
-          <button class="primary" id="peer-join-btn" type="button">Join</button>
-        </div>
-        <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
-          <input id="peer-join-fp" placeholder="Provider cert SHA-256 fingerprint (from pairing code)" style="flex:1;min-width:220px">
-          <label class="chk"><input type="checkbox" id="peer-join-tofu"> Trust first use (unsafe)</label>
-        </div>
-        <label class="small hidden" id="peer-gpu-only-wrap"><input type="checkbox" id="peer-gpu-only"> Add GPUs only (keep the current primary provider for Qdrant, Whisper and TTS)</label>
-        <div class="small" style="margin-top:4px"><strong>GPUs this host can use (linked hosts)</strong></div>
-        <div id="peer-links" style="display:flex;flex-direction:column;gap:6px"></div>
+        <details style="margin-top:8px">
+          <summary class="small">Advanced</summary>
+          <div class="small muted" id="fg-fp-text">Fingerprint appears after Join looks up the other machine.</div>
+          <label class="chk"><input type="checkbox" id="fg-join-tofu"> Trust first use (unsafe)</label>
+          <div class="row" style="margin-top:6px">
+            <button id="fg-sync-btn" type="button" class="hidden">Sync roster</button>
+          </div>
+          <div class="small muted" id="fg-sealed-text"></div>
+        </details>
       </div>
     </div>
   </div>
@@ -441,8 +573,8 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
       <button onclick="closeModal('modal-dirs')">Close</button>
     </div>
     <div class="modal-body">
-      <div class="small"><strong>Directories to exclude from indexing</strong></div>
-      <div class="small muted" id="dirs-hint">One absolute path per line. Excluded trees are skipped and dequeued from vision/RAG when you save (indexers restart).</div>
+      <div class="small"><strong>Files and folders to exclude from indexing</strong></div>
+      <div class="small muted" id="dirs-hint">One absolute path per line. Files and folders listed here are skipped and dequeued from vision/RAG when you save. In GNOME Files, right-click a file or folder and choose Excluded in AIFS services.</div>
       <textarea id="dirs-textarea" class="mono" style="width:100%;min-height:150px" placeholder="/home/user/Downloads/some-huge-folder"></textarea>
       <div class="section-box">
         <strong class="small">Largest vision queues (pending/processing)</strong>
@@ -495,6 +627,7 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
       <strong>Ops insights</strong>
       <div class="spacer"></div>
       <button id="ops-log-health-clear-btn" type="button" title="Acknowledge current log issues; only newer warnings/errors re-arm the button">Clear warnings / errors</button>
+      <button id="ops-ask-chat-btn" type="button" title="Open Chat in host-diagnosis mode">Ask Chat about this failure</button>
       <button id="ops-refresh-btn" type="button">Refresh</button>
       <button onclick="closeModal('modal-ops')">Close</button>
     </div>
@@ -537,6 +670,41 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
   </div>
 </div>
 
+<!-- MODAL: DISK SPACE -->
+<div class="modal-bg hidden" id="modal-disk">
+  <div class="modal" style="max-width:760px">
+    <div class="modal-head">
+      <strong>Disk space</strong>
+      <div class="spacer"></div>
+      <label class="small muted"><input type="checkbox" id="disk-home-only"> Home only</label>
+      <button id="disk-baobab-btn" type="button" class="hidden">Open GNOME disk usage</button>
+      <button id="disk-refresh-btn" type="button">Refresh</button>
+      <button onclick="closeModal('modal-disk')">Close</button>
+    </div>
+    <div class="modal-body">
+      <pre class="codebox mono" id="disk-report">Loading…</pre>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: UPDATE -->
+<div class="modal-bg hidden" id="modal-update">
+  <div class="modal" style="max-width:560px">
+    <div class="modal-head">
+      <strong>Update</strong>
+      <div class="spacer"></div>
+      <button onclick="closeModal('modal-update')">Close</button>
+    </div>
+    <div class="modal-body">
+      <p>MarvinOS takes a snapshot before package updates, then installs the updates. If the snapshot fails or the snapshot store is over its space cap, the update stops.</p>
+      <p id="update-status" class="small muted">Checking snapshot support…</p>
+      <p>Run this in a terminal on this machine:</p>
+      <pre class="codebox mono">sudo marvinos update</pre>
+      <button id="update-snapshots-btn" type="button">Open Snapshots</button>
+    </div>
+  </div>
+</div>
+
 <!-- MODAL: DUPLICATES -->
 <div class="modal-bg hidden" id="modal-dups">
   <div class="modal" style="max-width:740px">
@@ -553,6 +721,80 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
   </div>
 </div>
 
+<!-- MODAL: SNAPSHOTS -->
+<div class="modal-bg hidden" id="modal-snapshots">
+  <div class="modal" style="max-width:1280px;width:min(1280px,96vw);min-width:min(1100px,96vw)">
+    <div class="modal-head">
+      <strong>Snapshots</strong>
+      <span class="small muted" id="snap-meta"></span>
+      <div class="spacer"></div>
+      <button class="primary" id="snap-create-btn" type="button">Create now</button>
+      <button id="snap-prune-btn" type="button">Prune</button>
+      <button onclick="closeModal('modal-snapshots')">Close</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+      <div class="snap-layout">
+        <div class="snap-settings">
+          <div class="small muted" id="snap-progress">Idle</div>
+          <div class="small muted" id="snap-cap-note">Space cap is for this machine, including received copies. A send uses the other machine's cap. The meter counts boot archives.</div>
+          <label class="small"><input type="checkbox" id="snap-enabled"> Create snapshots on a schedule</label>
+          <label class="small">Schedule
+            <select id="snap-schedule">
+              <option value="hourly">hourly</option>
+              <option value="daily" selected>daily</option>
+              <option value="weekly">weekly</option>
+            </select>
+          </label>
+          <label class="small">Hour <input id="snap-hour" type="number" min="0" max="23" value="3" style="width:70px"></label>
+          <label class="small">Keep last N from this machine <input id="snap-keep" type="number" min="1" max="365" value="14" style="width:80px"></label>
+          <label class="small">Keep last N received <input id="snap-keep-received" type="number" min="1" max="365" value="14" style="width:80px"></label>
+          <label class="small">Space cap % of this machine <input id="snap-cap" type="number" min="1" max="90" value="25" style="width:70px"></label>
+          <label class="small"><input type="checkbox" id="snap-send-enabled"> Also send each scheduled snapshot to another machine</label>
+          <label class="small">Destination <select id="snap-schedule-peer"></select></label>
+          <label class="small">Scheduled send
+            <select id="snap-send-mode">
+              <option value="auto" selected>Automatic</option>
+              <option value="full">Full</option>
+              <option value="incremental">Incremental</option>
+            </select>
+          </label>
+          <input id="snap-comment" placeholder="Optional comment for Create now">
+          <button id="snap-save-btn" type="button">Save schedule</button>
+        </div>
+        <div class="snap-lists">
+          <strong id="snap-local-heading">Snapshots from this machine</strong>
+          <div id="snap-list" class="snap-scroll" style="display:flex;flex-direction:column;gap:6px"></div>
+          <strong id="snap-received-heading">Copies received from other machines</strong>
+          <div id="snap-received-list" class="snap-scroll" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div class="row">
+            <button class="danger" id="snap-delete-btn" type="button">Delete selected</button>
+            <button id="snap-browse-btn" type="button">Browse selected</button>
+            <button id="snap-restore-btn" type="button">Restore selected…</button>
+          </div>
+          <div class="row">
+            <label class="small">Send to <select id="snap-peer"></select></label>
+            <button id="snap-send-btn" type="button">Send selected full</button>
+            <button id="snap-send-inc-btn" type="button">Send selected incremental</button>
+          </div>
+          <div class="small muted" id="snap-peer-copies">Choose a fleet machine to see copies already stored there.</div>
+          <div id="snap-browse" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+            <div class="row">
+              <button id="snap-browse-back-btn" type="button">Back to snapshots</button>
+              <button id="snap-browse-up-btn" type="button">Up</button>
+              <button class="primary" id="snap-browse-restore-btn" type="button" disabled>Restore</button>
+              <button id="snap-browse-restore-copy-btn" type="button" disabled>Restore as copy</button>
+            </div>
+            <div class="small" id="snap-browse-path">/</div>
+            <div class="small muted" id="snap-browse-status">Select a snapshot to browse.</div>
+            <div id="snap-browse-list" class="snap-scroll" style="display:flex;flex-direction:column;gap:6px"></div>
+          </div>
+        </div>
+      </div>
+      <pre class="codebox mono" id="snap-output"></pre>
+    </div>
+  </div>
+</div>
+
 <div class="toast hidden" id="toast"></div>
 
 <script>
@@ -565,6 +807,7 @@ function toast(msg){
 function esc(s){
   return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+let hostDiagnosisUnit = null;
 async function api(path, opts={}){
   const r = await fetch(path, opts);
   if(r.status === 401){ showLogin(); throw new Error('Session expired'); }
@@ -580,23 +823,61 @@ async function api(path, opts={}){
 function openModal(id){ $(id).classList.remove('hidden'); }
 window.closeModal = id => {
   if(id === 'modal-search-sound') stopSearchSoundPreview();
+  if(id === 'modal-snapshots' && snapPoll){ clearInterval(snapPoll); snapPoll = null; }
+  if(id === 'modal-fleet' || id === 'modal-conn') restoreFleetSection();
   $(id).classList.add('hidden');
 };
-document.querySelectorAll('.modal-bg').forEach(bg=>bg.addEventListener('click', e=>{ if(e.target===bg) bg.classList.add('hidden'); }));
+document.querySelectorAll('.modal-bg').forEach(bg=>bg.addEventListener('click', e=>{
+  if(e.target===bg){
+    if(bg.id === 'modal-fleet' || bg.id === 'modal-conn') restoreFleetSection();
+    bg.classList.add('hidden');
+  }
+}));
 
 // Client prefs stored in localStorage
 function getSearchCap(){ return Math.max(1, Math.min(5000, Number(localStorage.getItem('marvinos_cap') || 50))); }
 function getWakeName(){ return localStorage.getItem('marvinos_wake') || 'Marvin'; }
+function getChatDiagnosis(){ return localStorage.getItem('marvinos_chat_diag') === '1'; }
+function getChatAskOpen(){ return localStorage.getItem('marvinos_chat_ask') === '1'; }
+function applyChatDiagnosis(){
+  const box = $('chat-diag');
+  if(box) box.classList.toggle('hidden', !getChatDiagnosis());
+}
+function applyChatAskPanel(){
+  const show = getChatAskOpen();
+  const panel = $('chat-ask-panel');
+  if(panel) panel.classList.toggle('hidden', !show);
+  const btn = $('chat-ask-btn');
+  if(btn){
+    btn.classList.toggle('active', show);
+    btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+    btn.title = show ? 'Hide Ask' : 'Show Ask';
+  }
+}
+function setChatAskOpen(show){
+  localStorage.setItem('marvinos_chat_ask', show ? '1' : '0');
+  applyChatAskPanel();
+}
+function syncChatHeaderButtons(view){
+  const chat = view === 'chat';
+  if($('chat-ask-btn')) $('chat-ask-btn').classList.toggle('hidden', !chat);
+}
 function syncClientPrefsUI(){
   $('cap-val').textContent = getSearchCap();
   $('pref-cap').value = getSearchCap();
   $('pref-wake').value = getWakeName();
   $('chat-wake-name').value = getWakeName();
+  if($('pref-chat-diag')) $('pref-chat-diag').checked = getChatDiagnosis();
+  applyChatDiagnosis();
+  applyChatAskPanel();
 }
 $('chat-wake-name').addEventListener('change', ()=>{
   localStorage.setItem('marvinos_wake', $('chat-wake-name').value.trim() || 'Marvin');
   syncClientPrefsUI();
 });
+if($('chat-ask-btn')){
+  $('chat-ask-btn').addEventListener('click', ()=>setChatAskOpen(!getChatAskOpen()));
+}
 
 // --- Auth ---
 function showLogin(info){
@@ -646,6 +927,14 @@ $('mode-switch').addEventListener('click', e=>{
   $('mode-switch').querySelectorAll('button').forEach(b=>b.classList.toggle('active', b.dataset.view===v));
   $('view-files').classList.toggle('hidden', v!=='files');
   $('view-chat').classList.toggle('hidden', v!=='chat');
+  if($('view-vision')) $('view-vision').classList.toggle('hidden', v!=='vision');
+  const strip = $('status-strip');
+  if(strip) strip.classList.toggle('hidden', v==='chat' || v==='vision');
+  const headerStatus = $('header-status');
+  if(headerStatus) headerStatus.classList.toggle('hidden', v==='chat');
+  syncChatHeaderButtons(v);
+  if(v==='chat') loadChatSessions();
+  if(v==='vision') loadVision();
 });
 $('menu-btn').addEventListener('click', e=>{ e.stopPropagation(); $('menu-drop').classList.toggle('hidden'); });
 document.addEventListener('click', ()=>$('menu-drop').classList.add('hidden'));
@@ -655,12 +944,16 @@ $('menu-drop').addEventListener('click', e=>{
   $('menu-drop').classList.add('hidden');
   const a = btn.dataset.act;
   if(a==='failed') openFailedModal();
+  else if(a==='snapshots') openSnapshotsModal();
+  else if(a==='update') openUpdateModal();
   else if(a==='ops') openOpsModal();
   else if(a==='drives') openDrivesModal();
+  else if(a==='disk') openDiskModal();
   else if(a==='dups') openDupsModal();
   else if(a==='speak') setSpeakReplies(!getSpeakReplies());
   else if(a==='dirs') openDirsModal();
   else if(a==='conn') openConnModal();
+  else if(a==='fleet') openFleetModal();
   else if(a==='voice') openVoiceModal();
   else if(a==='search-sound') openSearchSoundModal();
   else if(a==='rebuild-fsi') runRebuild('fsi');
@@ -669,8 +962,11 @@ $('menu-drop').addEventListener('click', e=>{
   else if(a==='logout') doLogout();
 });
 $('failed-btn').onclick = openFailedModal;
+$('snapshots-btn').onclick = openSnapshotsModal;
+$('update-btn').onclick = openUpdateModal;
 $('ops-btn').onclick = openOpsModal;
 $('drives-btn').onclick = openDrivesModal;
+$('disk-btn').onclick = openDiskModal;
 
 // --- Status & Workers ---
 let pollTimer = null, indexingPaused = false;
@@ -853,15 +1149,30 @@ async function pollStatus(){
         for(const j of jobs){
           const p = j.path || '';
           const name = j.filename || p || '—';
-          const href = p ? `/api/open-by-path?path=${encodeURIComponent(p)}` : '#';
+          const click = p ? ` class="worker-file" data-path="${esc(p)}" title="Click to show location: ${esc(p)}"` : '';
           rows.push(`<div class="worker-line"><span>${esc(host)}</span><span>${esc(j.role||'?')}</span>` +
-            `<a href="${href}" target="_blank" title="Click to open: ${esc(p)}">${esc(name)}</a>` +
+            `<a href="#"${click}>${esc(name)}</a>` +
             `<span class="muted"></span><span style="text-align:right">${esc(fmtElapsed(j.elapsed_sec))}</span></div>`);
         }
       }
     }
     $('workers-table').innerHTML = rows.join('');
+    document.querySelectorAll('#workers-table a.worker-file').forEach(a=>{
+      a.addEventListener('click', (ev)=>{
+        ev.preventDefault();
+        revealWorkerLocation(a.dataset.path || '');
+      });
+    });
   }catch{}
+}
+async function revealWorkerLocation(path){
+  if(!path){ toast('No path available'); return; }
+  try{
+    const r = await api('/api/file-api/reveal', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path})});
+    toast(`Opened folder ${(r && r.path) || folderOfPath(path)}`);
+  }catch{
+    await copyFailedLocation(path);
+  }
 }
 let driveHealthTimer = null;
 let opsLogHealthTimer = null;
@@ -873,6 +1184,7 @@ function startPolling(){
   driveHealthTimer = setInterval(pollDriveHealthButton, 60000);
   pollOpsLogHealth();
   opsLogHealthTimer = setInterval(pollOpsLogHealth, 15 * 60 * 1000);
+  refreshSnapshotsCap();
 }
 function stopPolling(){
   if(pollTimer){ clearInterval(pollTimer); pollTimer=null; }
@@ -901,6 +1213,123 @@ applyOpsHealthButton('ok', opsLogHealth);
 
 // --- Chat Ask engine (Files view is search-only) ---
 let askHistory = [], askPaths = [], askContext = '', askBusy = false;
+let chatSessionId = '';
+function chatPathScope(){
+  const el = $('chat-path-scope');
+  return (el && el.value || '').trim();
+}
+async function ensureChatSession(){
+  if(chatSessionId) return chatSessionId;
+  const created = await api('/api/file-api/chat/sessions', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      restrict_path: chatPathScope() || null,
+      assistant_name: getWakeName(),
+      mode: ($('chat-mode') && $('chat-mode').value) || 'auto',
+      scope: ($('chat-scope') && $('chat-scope').value) || 'local'
+    })
+  });
+  chatSessionId = (created && created.id) || '';
+  if(!chatSessionId) throw new Error('Chat session API is unavailable');
+  return chatSessionId;
+}
+function applyChatSession(session){
+  if(!session) return;
+  askHistory = Array.isArray(session.history) ? session.history : askHistory;
+  askPaths = Array.isArray(session.reuse_paths) ? session.reuse_paths : askPaths;
+  askContext = session.reuse_context || '';
+}
+async function adoptChatSession(payload, question){
+  const data = payload && typeof payload === 'object' ? payload : {};
+  const session = data.session && typeof data.session === 'object' ? data.session : null;
+  const newId = String(data.session_id || (session && session.id) || '');
+  if(!newId || newId === chatSessionId) return chatSessionId;
+  const full = session || await api('/api/file-api/chat/sessions/' + encodeURIComponent(newId));
+  chatSessionId = String(full.id || newId);
+  applyChatSession(full);
+  rebuildChatFromHistory();
+  const lastUser = [...askHistory].reverse().find(turn => turn && turn.role === 'user');
+  if(question && (!lastUser || lastUser.content !== question)){
+    appendConversation('user', question);
+  }
+  toast('Continuing the earlier conversation');
+  loadChatSessions();
+  return chatSessionId;
+}
+function rebuildChatFromHistory(){
+  const box = $('chat-conv');
+  if(!box) return;
+  box.innerHTML = '';
+  if(!askHistory.length){
+    box.innerHTML = '<div class="muted small">Ask about your files or the web. Access matches your Linux user permissions.</div>';
+    return;
+  }
+  for(const turn of askHistory){
+    if(!turn || !turn.role) continue;
+    appendConversation(turn.role === 'assistant' ? 'assistant' : 'user', turn.content || '', turn.sources);
+  }
+}
+function fillChatSessionList(sessions){
+  const box = $('chat-session-list');
+  if(!box) return;
+  const rows = Array.isArray(sessions) ? sessions : [];
+  if(!rows.length){
+    box.innerHTML = '<div class="muted small">No conversations yet.</div>';
+    return;
+  }
+  box.innerHTML = rows.map(row => {
+    const id = String(row.id || '');
+    const title = esc(row.title || 'New conversation');
+    const selected = id && id === chatSessionId ? ' selected' : '';
+    return `<div class="chat-session${selected}" data-id="${esc(id)}"><span>${title}</span><button type="button" data-del="${esc(id)}" title="Delete this conversation">Delete</button></div>`;
+  }).join('');
+}
+async function loadChatSessions(){
+  try{
+    const listed = await api('/api/file-api/chat/sessions');
+    const sessions = (listed && listed.sessions) || [];
+    fillChatSessionList(sessions);
+    if(!chatSessionId && sessions.length){
+      await openChatSession(sessions[0].id);
+    }else if(!chatSessionId){
+      await ensureChatSession();
+      const again = await api('/api/file-api/chat/sessions');
+      fillChatSessionList((again && again.sessions) || []);
+    }
+  }catch(e){
+    toast('Could not load conversations: ' + e.message);
+  }
+}
+async function openChatSession(sessionId){
+  if(!sessionId) return;
+  const session = await api('/api/file-api/chat/sessions/' + encodeURIComponent(sessionId));
+  chatSessionId = session.id || sessionId;
+  applyChatSession(session);
+  rebuildChatFromHistory();
+  applyChatDiagnosis();
+  const listed = await api('/api/file-api/chat/sessions');
+  fillChatSessionList((listed && listed.sessions) || []);
+}
+async function newChatSession(){
+  chatSessionId = '';
+  askHistory = []; askPaths = []; askContext = '';
+  const created = await ensureChatSession();
+  rebuildChatFromHistory();
+  applyChatDiagnosis();
+  await loadChatSessions();
+  return created;
+}
+async function deleteChatSession(sessionId){
+  if(!sessionId) return;
+  await api('/api/file-api/chat/sessions/' + encodeURIComponent(sessionId), {method:'DELETE'});
+  if(sessionId === chatSessionId){
+    chatSessionId = '';
+    askHistory = []; askPaths = []; askContext = '';
+    rebuildChatFromHistory();
+  }
+  await loadChatSessions();
+}
 function citationFilename(name){
   return String(name || '').trim().replace(/ \(\d+\)(?=\.[^.]+$)|(?: - copy| copy)(?=\.[^.]+$)/i, '');
 }
@@ -965,9 +1394,15 @@ function appendConversation(role, text, sources){
     for(const s of sources){
       const a = document.createElement('a');
       a.className = 'source-chip';
-      a.textContent = s.filename || s.path || 'file';
-      a.title = s.path || '';
-      a.href = s.id ? `/api/file-api/files/${encodeURIComponent(s.id)}/content` : `/api/open-by-path?path=${encodeURIComponent(s.path||'')}`;
+      const target = String(s.host_path || s.path || s.url || '');
+      a.textContent = s.filename || s.title || target || 'file';
+      a.title = target;
+      if(/^https?:\/\//i.test(target)){
+        a.href = target;
+        a.rel = 'noopener noreferrer';
+      }else{
+        a.href = s.id ? `/api/file-api/files/${encodeURIComponent(s.id)}/content` : `/api/open-by-path?path=${encodeURIComponent(s.path||'')}`;
+      }
       a.target = '_blank';
       sb.appendChild(a);
     }
@@ -995,7 +1430,7 @@ $('chat-speak').addEventListener('change', e=> setSpeakReplies(e.target.checked)
 async function loadVoices(){
   const sel = $('pref-voice'), status = $('pref-voice-status');
   try{
-    const r = await fetch('/api/tts/v1/voices');
+    const r = await fetch('/api/file-api/tts/v1/voices');
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     const voices = j.voices || [];
@@ -1042,7 +1477,7 @@ async function speakText(text, voice, {stopThink=false, speed, pitch, speaker}={
     speaker: Number.isFinite(speaker) ? speaker : getVoiceSpeaker(),
   };
   try{
-    const r = await fetch('/api/tts/v1/audio/speech', {
+    const r = await fetch('/api/file-api/tts/v1/audio/speech', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify(body)
     });
@@ -1062,6 +1497,106 @@ async function speakText(text, voice, {stopThink=false, speed, pitch, speaker}={
   }
 }
 const voiceAsk = {};  // input id -> true when the question was dictated (always spoken)
+let voiceSpeakerName = '';
+let lastVoiceBlob = null;
+function spokenName(text){
+  let raw = String(text || '').trim().replace(/^[\s,.;:!?]+|[\s,.;:!?]+$/g, '');
+  raw = raw.replace(/^(?:(?:hi|hey|hello|okay|ok)[,.]?\s+)*(?:(?:my name is|i am|i'm|im|this is|it's|its|call me)\s+)/i, '');
+  raw = raw.replace(/^[\s,.;:!?]+|[\s,.;:!?]+$/g, '');
+  const words = raw.split(/\s+/).filter(Boolean);
+  if(!words.length || words.length > 3) return '';
+  if(words.some(word => !/^[A-Za-z][A-Za-z'\-]*$/.test(word))) return '';
+  const blocked = new Set(['no','yes','yeah','yep','nope','what','who','why','how','hello','hi','hey','okay','ok','thanks','please','nobody']);
+  if(words.some(word => blocked.has(word.toLowerCase()))) return '';
+  return words.map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+}
+async function whisperJson(path, blob, fields){
+  const fd = new FormData();
+  fd.append('audio_file', blob, 'voice.webm');
+  for(const [key, value] of Object.entries(fields || {})) fd.append(key, value);
+  const r = await fetch(path, {method:'POST', body:fd});
+  if(!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status));
+  return await r.json();
+}
+async function dictationActive(){
+  try{
+    const r = await fetch('/api/file-api/system/dictation');
+    if(!r.ok) return false;
+    const j = await r.json();
+    return !!j.active;
+  }catch(e){
+    return false;
+  }
+}
+function recordVoiceBlob(){
+  return new Promise(async (resolve, reject)=>{
+    if(await dictationActive()){ reject(new Error('MarvinOS Voice is dictating')); return; }
+    if(!navigator.mediaDevices?.getUserMedia){ reject(new Error('Microphone unavailable')); return; }
+    try{
+      const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      const chunks = [];
+      const rec = new MediaRecorder(stream);
+      rec.ondataavailable = e=>{ if(e.data.size) chunks.push(e.data); };
+      rec.onstop = ()=>{
+        stream.getTracks().forEach(t=>t.stop());
+        resolve(new Blob(chunks, {type:'audio/webm'}));
+      };
+      rec.start();
+      setTimeout(()=>{ if(rec.state === 'recording') rec.stop(); }, 6000);
+    }catch(e){ reject(e); }
+  });
+}
+async function resolveVoiceSpeaker(blob){
+  voiceSpeakerName = '';
+  if(!blob) return '';
+  let identified;
+  try{
+    identified = await whisperJson('/api/file-api/whisper/speaker/identify', blob);
+  }catch(e){
+    return '';
+  }
+  if(!identified || !identified.ready) return '';
+  if(identified.known && identified.name){
+    voiceSpeakerName = identified.name;
+    return voiceSpeakerName;
+  }
+  if(identified.reason === 'utterance too short') return '';
+  const prompt = "I don't recognize this voice. Who am I speaking with?";
+  toast(prompt);
+  await speakText(prompt);
+  for(let attempt = 0; attempt < 2; attempt++){
+    toast('Listening for your name…');
+    let nameBlob;
+    try{ nameBlob = await recordVoiceBlob(); }
+    catch(e){ toast('Mic error: ' + e.message); return ''; }
+    let heard = '';
+    try{
+      const said = await whisperJson('/api/file-api/whisper/asr?task=transcribe&output=json', nameBlob);
+      heard = (said.text || '').trim();
+    }catch(e){
+      toast('Transcription failed: ' + e.message);
+      return '';
+    }
+    const name = spokenName(heard);
+    if(!name){
+      await speakText('Please say just your name.');
+      continue;
+    }
+    try{
+      const saved = await whisperJson('/api/file-api/whisper/speaker/enroll', blob, {name});
+      voiceSpeakerName = (saved.name || name).trim();
+      try{ await whisperJson('/api/file-api/whisper/speaker/enroll', nameBlob, {name: voiceSpeakerName}); }catch(e){}
+      const thanks = `Thanks, ${voiceSpeakerName}. I'll remember your voice.`;
+      toast(thanks);
+      await speakText(thanks);
+      return voiceSpeakerName;
+    }catch(e){
+      toast('Could not save that voice: ' + e.message);
+      return '';
+    }
+  }
+  return '';
+}
 let askThinkAudio = null;
 function getSearchSoundVolume(){
   const n = parseInt(localStorage.getItem('marvinos_thinking_volume') || '75', 10);
@@ -1193,46 +1728,55 @@ async function runAsk(){
   lastAskProgressPhrase = '';
   let spokeAnswer = false;
   try{
-    const prepResp = await fetch('/api/file-api/ask/prepare', {
+    let sessionId = await ensureChatSession();
+    const turnBody = {
+      question: q, mode: hostDiagnosisUnit !== null ? 'host-diagnosis' : modeEl.value, scope: (scopeEl && scopeEl.value) || 'local', limit: 12,
+      search_again: searchAgain,
+      assistant_name: getWakeName(),
+      speaker_name: fromVoice ? (voiceSpeakerName || null) : null,
+      restrict_path: chatPathScope() || null,
+      diagnose_unit: hostDiagnosisUnit || null
+    };
+    const prepResp = await fetch('/api/file-api/chat/sessions/' + encodeURIComponent(sessionId) + '/prepare', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        question: q, mode: modeEl.value, scope: (scopeEl && scopeEl.value) || 'local', limit: 12,
-        reuse_paths: searchAgain ? [] : askPaths,
-        reuse_context: searchAgain ? '' : askContext,
-        history: askHistory, search_again: searchAgain,
-        assistant_name: getWakeName()
-      })
+      body: JSON.stringify(turnBody)
     });
     if(prepResp.status===401){ showLogin(); return; }
     const prep = prepResp.ok ? await prepResp.json() : {action:'search', acknowledgment:'', retrieval_plan:null};
+    const beforePrepare = chatSessionId;
+    sessionId = await adoptChatSession(prep, q) || sessionId;
+    const switchedOnPrepare = sessionId !== beforePrepare;
     if((prep.action || '') === 'clarify'){
       const clarify = (prep.clarify_question || 'What specifically should I look up?').trim();
       stepEl.textContent = clarify;
-      appendConversation('assistant', clarify);
-      askHistory.push({role:'user', content:q}, {role:'assistant', content:clarify});
-      askPaths = [];
-      askContext = '';
+      if(!switchedOnPrepare) appendConversation('assistant', clarify);
+      applyChatSession(prep.session);
+      if(!askHistory.length){
+        askHistory.push({role:'user', content:q}, {role:'assistant', content:clarify});
+        askPaths = [];
+        askContext = '';
+      }
       if(speakEl.checked || fromVoice){
         spokeAnswer = true;
         await speakText(clarify, undefined, {stopThink:true});
       }
       return;
     }
-    const ack = (prep.acknowledgment || '').trim() || `I'll look through your files for ${q.replace(/[.?!]+$/,'')}.`;
+    const modeNow = hostDiagnosisUnit !== null ? 'host-diagnosis' : modeEl.value;
+    const ack = (prep.acknowledgment || '').trim() || (
+      modeNow === 'web' ? `I'll search the web for ${q.replace(/[.?!]+$/,'')}.`
+      : modeNow === 'rag-web' ? `I'll search your files and the web for ${q.replace(/[.?!]+$/,'')}.`
+      : `I'll look through your files for ${q.replace(/[.?!]+$/,'')}.`
+    );
     stepEl.textContent = ack;
     lastAskProgressPhrase = ack;
     if(speakEl.checked || fromVoice) await speakText(ack);
     startAskThinkSound();
-    const streamBody = {
-      question: q, mode: modeEl.value, scope: (scopeEl && scopeEl.value) || 'local', limit: 12,
-      reuse_paths: searchAgain ? [] : askPaths,
-      reuse_context: searchAgain ? '' : askContext,
-      history: askHistory, search_again: searchAgain,
-      assistant_name: getWakeName()
-    };
+    const streamBody = Object.assign({}, turnBody);
+    hostDiagnosisUnit = null;
     if(prep.retrieval_plan) streamBody.retrieval_plan = prep.retrieval_plan;
-    const resp = await fetch('/api/file-api/ask/stream', {
+    const resp = await fetch('/api/file-api/chat/sessions/' + encodeURIComponent(sessionId) + '/ask/stream', {
       method:'POST',
       headers:{'Content-Type':'application/json','Accept':'application/x-ndjson'},
       body: JSON.stringify(streamBody)
@@ -1266,19 +1810,34 @@ async function runAsk(){
     }
     if(errMsg) throw new Error(errMsg);
     const answer = (finalData && finalData.answer) || '(no answer)';
-    const used = selectedAskSources(finalData || {});
-    const mentioned = filenamesInText(answer, used);
-    const sources = mentioned.length ? mentioned : used;
-    appendConversation('assistant', answer, sources);
-    askHistory.push({role:'user', content:q}, {role:'assistant', content:answer});
-    if(finalData){
-      const intent = finalData.local_intent || '';
-      if(intent === 'health' || intent === 'chat' || intent === 'clarify'){
-        askPaths = [];
-        askContext = '';
-      }else{
-        askPaths = (finalData.selected_paths || sources.map(s=>s.path)).filter(Boolean);
-        askContext = finalData.assembled_context || finalData.context || askContext;
+    const used = (finalData && Array.isArray(finalData.sources)) ? finalData.sources : selectedAskSources(finalData || {});
+    const sources = (finalData && Array.isArray(finalData.sources)) ? used : (() => {
+      const mentioned = filenamesInText(answer, used);
+      return mentioned.length ? mentioned : used;
+    })();
+    const beforeResult = chatSessionId;
+    if(finalData) sessionId = await adoptChatSession(finalData, q) || sessionId;
+    if(sessionId === beforeResult) appendConversation('assistant', answer, sources);
+    if(getChatDiagnosis() && finalData){
+      const chars = finalData.context_chars != null ? finalData.context_chars : String(finalData.assembled_context || finalData.context || '').length;
+      $('chat-ask-status').textContent = `mode ${finalData.mode || ''} · ${sources.length} source(s) · ${chars} context chars`;
+      $('chat-context').textContent = finalData.assembled_context || finalData.context || '(no file context for this answer)';
+      applyChatDiagnosis();
+    }
+    if(finalData && finalData.session){
+      applyChatSession(finalData.session);
+      loadChatSessions();
+    }else{
+      askHistory.push({role:'user', content:q}, {role:'assistant', content:answer});
+      if(finalData){
+        const intent = finalData.local_intent || '';
+        if(intent === 'health' || intent === 'chat' || intent === 'clarify'){
+          askPaths = [];
+          askContext = '';
+        }else{
+          askPaths = (finalData.selected_paths || sources.map(s=>s.path)).filter(Boolean);
+          askContext = finalData.assembled_context || finalData.context || askContext;
+        }
       }
     }
     if((speakEl.checked || fromVoice) && answer){
@@ -1297,12 +1856,35 @@ async function runAsk(){
 }
 $('chat-send-btn').onclick = ()=>runAsk();
 $('chat-input').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.ctrlKey||e.metaKey)) runAsk(); });
+$('chat-new-btn').onclick = ()=>newChatSession().catch(e=>toast(e.message));
+$('chat-session-list').addEventListener('click', e=>{
+  const del = e.target.closest('[data-del]');
+  if(del){
+    e.preventDefault();
+    deleteChatSession(del.dataset.del).catch(err=>toast(err.message));
+    return;
+  }
+  const row = e.target.closest('.chat-session');
+  if(row && row.dataset.id) openChatSession(row.dataset.id).catch(err=>toast(err.message));
+});
 function clearAskContext(){
   askHistory=[]; askPaths=[]; askContext='';
+  if(chatSessionId){
+    api('/api/file-api/chat/sessions/' + encodeURIComponent(chatSessionId) + '/clear', {method:'POST'}).catch(()=>{});
+  }
   $('chat-conv').innerHTML = '<div class="muted small">Conversation cleared.</div>';
+  if($('chat-ask-status')) $('chat-ask-status').textContent = '';
+  if($('chat-context')) $('chat-context').textContent = '';
+  loadChatSessions();
 }
 $('ask-clear-btn').onclick = clearAskContext;
 $('chat-clear-btn').onclick = clearAskContext;
+$('chat-path-clear').onclick = ()=>{
+  const el = $('chat-path-scope');
+  if(el) el.value = '';
+  askPaths = [];
+  askContext = '';
+};
 function searchFromAskBox(){ runSearch(); }
 $('ask-search-box-btn').onclick = searchFromAskBox;
 $('ask-input').addEventListener('keydown', e=>{
@@ -1314,6 +1896,7 @@ let mediaRec = null, recChunks = [];
 function bindVoiceBtn(btnId, targetInputId, stepId){
   $(btnId).addEventListener('click', async ()=>{
     if(mediaRec && mediaRec.state==='recording'){ mediaRec.stop(); $(btnId).textContent='Voice'; return; }
+    if(await dictationActive()){ toast('MarvinOS Voice is dictating'); return; }
     if(!navigator.mediaDevices?.getUserMedia){ toast('Microphone unavailable in this browser'); return; }
     try{
       const stream = await navigator.mediaDevices.getUserMedia({audio:true});
@@ -1322,15 +1905,19 @@ function bindVoiceBtn(btnId, targetInputId, stepId){
       mediaRec.ondataavailable = e=>{ if(e.data.size) recChunks.push(e.data); };
       mediaRec.onstop = async ()=>{
         stream.getTracks().forEach(t=>t.stop());
-        const fd = new FormData(); fd.append('audio_file', new Blob(recChunks,{type:'audio/webm'}), 'voice.webm');
+        const blob = new Blob(recChunks,{type:'audio/webm'});
+        lastVoiceBlob = blob;
         $(stepId).textContent = 'Transcribing…';
         try{
-          const r = await fetch('/api/whisper/asr?task=transcribe&output=json', {method:'POST', body:fd});
-          if(!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status));
-          const j = await r.json();
+          const j = await whisperJson('/api/file-api/whisper/asr?task=transcribe&output=json', blob);
           if(j.text){
             $(targetInputId).value = ($(targetInputId).value + ' ' + j.text.trim()).trim();
             voiceAsk[targetInputId] = true;
+            if(targetInputId === 'chat-input'){
+              $(stepId).textContent = 'Checking voice…';
+              const speaker = await resolveVoiceSpeaker(blob);
+              if(speaker) toast('Speaking with ' + speaker);
+            }
           }
         }catch(e){ toast('Transcription failed: ' + e.message); }
         $(stepId).textContent = '';
@@ -1394,6 +1981,8 @@ async function showDetail(item){
         <button type="button" id="d-copy-btn">Copy path</button>
         <button type="button" id="d-refresh-btn">Refresh metadata</button>
         <button type="button" id="d-reproc-btn">Reprocess</button>
+        <button type="button" id="d-rag-in-btn">Included in AIFS services</button>
+        <button type="button" id="d-rag-out-btn">Excluded in AIFS services</button>
         <button type="button" id="d-sim-btn">Similar files</button>
         <button type="button" id="d-text-btn">Extracted text</button>
       </div>
@@ -1410,6 +1999,44 @@ async function showDetail(item){
       await api('/api/file-api/ops/reprocess', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:full.path})});
       toast('Queued for reprocessing');
     };
+    const ragInBtn = $('d-rag-in-btn');
+    const ragOutBtn = $('d-rag-out-btn');
+    const ragPath = full.path || '';
+    const paintRag = (included)=>{
+      ragInBtn.textContent = included ? '✓ Included in AIFS services' : 'Included in AIFS services';
+      ragOutBtn.textContent = included ? 'Excluded in AIFS services' : '✓ Excluded in AIFS services';
+      ragInBtn.disabled = !!included;
+      ragOutBtn.disabled = !included;
+    };
+    try{
+      const ex = await api('/api/file-api/ops/exclusions?path=' + encodeURIComponent(ragPath));
+      paintRag(!!ex.included);
+    }catch(e){ /* leave both actions available */ }
+    const setRag = async (exclude)=>{
+      ragInBtn.disabled = true;
+      ragOutBtn.disabled = true;
+      try{
+        const r = await api('/api/file-api/ops/exclusions/path', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({path: ragPath, excluded: exclude, restart_indexers: true})
+        });
+        const cover = ((r.blocked || [])[0] || {}).covered_by;
+        if(exclude) toast(r.indexing_paused ? 'Excluded from RAG · indexing is paused' : 'Excluded from RAG');
+        else if(cover) toast('Still excluded by ' + cover);
+        else if((r.changed || []).length) toast(r.indexing_paused ? 'Included in RAG · indexing is paused' : 'Included in RAG');
+        else toast('Already included in RAG');
+        const ex = await api('/api/file-api/ops/exclusions?path=' + encodeURIComponent(ragPath));
+        paintRag(!!ex.included);
+      }catch(e){
+        toast('RAG exclusion failed: ' + e.message);
+        try{
+          const ex = await api('/api/file-api/ops/exclusions?path=' + encodeURIComponent(ragPath));
+          paintRag(!!ex.included);
+        }catch(_e){ ragInBtn.disabled = false; ragOutBtn.disabled = false; }
+      }
+    };
+    ragInBtn.onclick = ()=>setRag(false);
+    ragOutBtn.onclick = ()=>setRag(true);
     $('d-text-btn').onclick = async ()=>{
       const t = await api(`/api/file-api/files/${encodeURIComponent(full.id)}/text`);
       $('d-extra').innerHTML = `<strong>Extracted text</strong><pre class="codebox mono">${esc(t.extracted_text || t.text || '(empty)')}</pre>`;
@@ -1478,63 +2105,145 @@ async function loadOllamaSettings(){
 async function loadPeers(){
   try{
     const d = await api('/api/file-api/ops/peer/status');
-    const fs = d.fair_share || {};
-    const roles = (fs.fair_share && fs.fair_share.roles) || fs.roles || {};
-    const fairBits = ['vision','rag','text'].filter(r=>roles[r]).map(r=>`${r} ${roles[r].slots_used||0}/${roles[r].slots_total||0}`);
-    $('peer-status-text').textContent = `Mode: ${d.mode} · Peer gateway: ${d.gateway_state} · Primary provider: ${d.paired_provider || 'none'}` + (d.paired_collection ? ` (${d.paired_collection})` : '') + (fairBits.length ? ` · Fair-share: ${fairBits.join(', ')}` : '');
-    $('peer-gpu-only-wrap').classList.toggle('hidden', d.mode !== 'thin');
     const fg = d.fleet || {};
     const fgInit = !!fg.initialized, fgCa = !!fg.has_ca_key;
     $('fg-init-btn').classList.toggle('hidden', d.mode === 'thin' || fgInit);
+    $('fg-join-box').classList.toggle('hidden', fgInit);
+    $('fg-members-wrap').classList.toggle('hidden', !fgInit);
+    $('fg-invite-box').classList.toggle('hidden', !fgInit);
     $('fg-sync-btn').classList.toggle('hidden', !fgInit);
-    $('fg-invite-row').classList.toggle('hidden', !(fgInit && fgCa));
-    $('fg-join-my-url').classList.toggle('hidden', d.mode === 'thin');
-    $('fg-status-text').textContent = fgInit
-      ? `Group ${fg.fleet_id} · role=${fg.role} · roster v${fg.roster_version} · fleet-sync: ${fg.sync_service_state || 'inactive'} · local replicas: ${fg.replica_count || 0}`
-      : `Not in a Fleet Group yet (fleet-sync: ${fg.sync_service_state || 'inactive'}). ` + (d.mode !== 'thin' ? 'Click Initialize group or join an existing group.' : 'Enter an invite code from any thick host to join.');
+    $('peer-status-text').textContent = fgInit
+      ? `${fg.name || 'This host'} · ${fg.role || d.mode} · Fleet Group ${fg.fleet_id}`
+      : (d.mode === 'thin' ? 'Join a fleet with an invite code from a thick host.' : 'Start a fleet on this host, or join an existing fleet.');
+    $('fg-sealed-text').textContent = (fgInit && !fgCa) ? 'Unlock the fleet root to invite or remove a machine.' : '';
+    const linksById = {};
+    for(const l of (d.links || [])){
+      if(l && l.peer_id) linksById[l.peer_id] = l;
+      if(l && l.name) linksById[l.name] = l;
+    }
     const fgMembers = fg.members || [];
     $('fg-members').innerHTML = fgMembers.length ? fgMembers.map(m=>{
       const st = m.status || 'active';
       const bits = [m.role || 'thin'];
       if(m.is_self) bits.push('this host');
-      if(m.sql_rows != null) bits.push(`SQL ${m.sql_rows} rows`);
-      if(m.rag_seq != null) bits.push(`RAG seq ${m.rag_seq}`);
+      bits.push(st === 'active' ? 'online' : st);
+      const link = linksById[m.node_id] || linksById[m.name] || null;
+      const tgt = esc((link && (link.peer_id || link.name)) || m.node_id || m.name || '');
+      const on = !link || (link.use_gpu !== false && link.enabled !== false);
+      const use = (m.role === 'thick' && !m.is_self && st === 'active')
+        ? `<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ${on?'checked':''} onchange="setLinkUse('${tgt}', this.checked)"> Use GPUs</label>`
+        : '';
+      const remove = (fgCa && st==='active' && !m.is_self)
+        ? `<button class="danger" onclick="revokeFleetMember('${esc(m.node_id)}')">Remove</button>`
+        : '';
       return `<div class="queue-row">
-        <div style="flex:1"><strong>${esc(m.name || m.node_id)}</strong> <span class="badge ${st==='active'?'ok':'err'}">${esc(st)}</span>
-          <div class="small muted mono">${esc(bits.join(' · '))}${m.url ? ' · ' + esc(m.url) : ''}</div></div>
-        ${(fgCa && st==='active' && !m.is_self) ? `<button class="danger" onclick="revokeFleetMember('${esc(m.node_id)}')">Revoke</button>` : ''}
+        <div style="flex:1"><strong>${esc(m.name || m.node_id)}</strong>
+          <div class="small muted">${esc(bits.join(' · '))}</div></div>
+        ${use}${remove}
       </div>`;
     }).join('') : '';
-    const links = d.links || [];
-    $('peer-links').innerHTML = links.length ? links.map(l=>{
-      const gpus = (l.gpus||[]).map(g=>g.name||'GPU').join(', ') || 'no GPU reported';
-      const free = l.slots_free ? ' · free slots ' + Object.entries(l.slots_free).map(([k,v])=>`${k} ${v}`).join(', ') : '';
-      const state = l.reachable ? `online · ${gpus}${free}` : `unreachable (${l.error || 'no answer'})`;
-      const on = l.use_gpu !== false && l.enabled !== false;
-      const tgt = esc(l.peer_id || l.name || l.url);
-      const kind = l.fleet ? ' · fleet' : (l.legacy ? ' · legacy' : '');
-      return `<div class="queue-row">
-        <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ${on?'checked':''} onchange="setLinkUse('${tgt}', this.checked)"> Use</label>
-        <div style="flex:1"><strong>${esc(l.name)}</strong> <span class="badge ${l.reachable?'ok':'err'}">${l.reachable?'online':'offline'}</span>${kind?`<span class="small muted">${esc(kind)}</span>`:''}
-          <div class="small muted mono">${esc(l.url)}</div>
-          <div class="small muted">${esc(state)}</div></div>
-        <button class="danger" title="${l.fleet?'Stop using GPUs; remains a fleet member until Revoke':'Forget this GPU link'}" onclick="unlinkPeer('${tgt}')">Unlink</button>
-      </div>`;
-    }).join('') : '<div class="small muted">Not linked to any other host: only this host\'s own GPUs are used.</div>';
-    const peers = d.peers || [];
-    $('peer-list').innerHTML = peers.length ? peers.map(p=>`
-      <div class="queue-row">
-        <div style="flex:1"><strong>${esc(p.name)}</strong> <span class="badge ${p.revoked?'err':'ok'}">${p.revoked?'REVOKED':'active'}</span>
-          <div class="small muted mono">${esc(p.peer_id)} · ${esc(p.collection)}</div></div>
-        ${p.revoked ? '' : `<button class="danger" onclick="revokePeer('${esc(p.peer_id)}')">Revoke</button>`}
-      </div>`).join('') : '<div class="small muted">No paired clients yet.</div>';
-  }catch(e){ $('peer-status-text').textContent = 'Peer status unavailable: ' + e.message; }
+  }catch(e){ $('peer-status-text').textContent = 'Fleet status unavailable: ' + e.message; }
+}
+function restoreFleetSection(){}
+let loadedModelRoles = [];
+function modelSizeLabel(size){
+  const n = Number(size || 0);
+  if(!n) return '';
+  if(n >= 1024*1024*1024) return (n / (1024*1024*1024)).toFixed(1) + ' GiB';
+  return Math.round(n / (1024*1024)) + ' MiB';
+}
+async function loadModelSettings(){
+  const status = $('models-status');
+  if(status) status.textContent = 'Loading models…';
+  try{
+    const d = await api('/api/file-api/ops/models');
+    loadedModelRoles = d.roles || [];
+    const models = d.models || [];
+    const names = models.map(row => row.name).filter(Boolean);
+    if($('models-catalog')){
+      $('models-catalog').textContent = models.length ? models.map(row => {
+        const bits = [row.name];
+        const size = modelSizeLabel(row.size);
+        if(size) bits.push(size);
+        if((row.hosts || []).length) bits.push(row.hosts.slice(0, 4).join(', '));
+        return bits.join(' · ');
+      }).join('\n') : 'No Ollama models are installed yet.';
+    }
+    const box = $('models-roles-box');
+    if(box){
+      box.innerHTML = loadedModelRoles.map(role => {
+        const choices = names.slice();
+        if(role.model && !choices.includes(role.model)) choices.unshift(role.model);
+        const opts = choices.map(name => `<option value="${esc(name)}" ${name===role.model?'selected':''}>${esc(name)}</option>`).join('');
+        return `<label class="small">${esc(role.label || role.id)}<br><select class="model-role" data-role="${esc(role.id)}">${opts}</select></label>`;
+      }).join('');
+    }
+    if(status) status.textContent = models.length + ' model(s) available.' + (d.fleet ? ' Fleet members are included.' : '');
+  }catch(e){
+    if(status) status.textContent = 'Could not load models: ' + e.message;
+  }
+}
+async function saveModelSettings(){
+  const status = $('models-status');
+  const selects = Array.from(document.querySelectorAll('.model-role'));
+  for(const sel of selects){
+    const role = loadedModelRoles.find(row => row.id === sel.dataset.role);
+    if(!role) continue;
+    const model = sel.value;
+    if(!model || model === role.model) continue;
+    let confirmRebuild = false;
+    if(role.warning){
+      if(!confirm(role.warning)) return;
+      confirmRebuild = true;
+    }
+    if(status) status.textContent = 'Saving ' + (role.label || role.id) + '…';
+    try{
+      const d = await api('/api/file-api/ops/models/apply', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({role: role.id, model, confirm_rebuild: confirmRebuild, fleet: true})
+      });
+      const failed = d.fleet_failed || [];
+      toast(failed.length ? ('Saved here, but these fleet machines did not update: ' + failed.join(', ')) : ((role.label || role.id) + ' now uses ' + model));
+    }catch(e){
+      if(status) status.textContent = 'Could not save models: ' + e.message;
+      toast(e.message);
+      return;
+    }
+  }
+  await loadModelSettings();
+}
+async function pullModelSettings(){
+  const name = (($('models-pull-name') || {}).value || '').trim();
+  if(!name){ toast('Enter a model name to pull'); return; }
+  const status = $('models-status');
+  if(status) status.textContent = 'Pulling ' + name + '…';
+  try{
+    await api('/api/file-api/ops/models/pull', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({model: name, fleet: true})
+    });
+    if($('models-pull-name')) $('models-pull-name').value = '';
+    toast('Pulled ' + name);
+    await loadModelSettings();
+  }catch(e){
+    if(status) status.textContent = 'Pull failed: ' + e.message;
+    toast(e.message);
+  }
 }
 function openConnModal(){
   syncClientPrefsUI();
   openModal('modal-conn');
   loadOllamaSettings();
+  loadModelSettings();
+}
+function openFleetModal(){
+  openModal('modal-fleet');
   loadPeers();
+}
+function closeFleetModal(){
+  closeModal('modal-fleet');
 }
 function openVoiceModal(){
   openModal('modal-voice');
@@ -1548,6 +2257,10 @@ function saveVoicePrefs(){
   syncSpeakUI();
 }
 $('ollama-reload-btn').onclick = loadOllamaSettings;
+if($('models-explore-btn')) $('models-explore-btn').onclick = () => window.open('https://ollama.com/library', '_blank', 'noopener');
+if($('models-reload-btn')) $('models-reload-btn').onclick = loadModelSettings;
+if($('models-save-btn')) $('models-save-btn').onclick = saveModelSettings;
+if($('models-pull-btn')) $('models-pull-btn').onclick = pullModelSettings;
 $('llmworker-deploy-btn').onclick = async ()=>{
   try{
     const r = await fetch('/api/file-api/ops/llmworker/deploy.zip');
@@ -1578,6 +2291,7 @@ $('voice-save-btn').onclick = ()=>{
 $('conn-save-btn').onclick = async ()=>{
   localStorage.setItem('marvinos_cap', String(Math.max(1, Math.min(5000, Number($('pref-cap').value||50)))));
   localStorage.setItem('marvinos_wake', $('pref-wake').value.trim() || 'Marvin');
+  localStorage.setItem('marvinos_chat_diag', $('pref-chat-diag') && $('pref-chat-diag').checked ? '1' : '0');
   syncClientPrefsUI();
   syncSpeakUI();
   const extras = [];
@@ -1621,60 +2335,18 @@ $('conn-save-btn').onclick = async ()=>{
   finally{ $('conn-save-btn').disabled = false; }
 };
 let lastJoinCmd = '';
-$('peer-allow-btn').onclick = async ()=>{
-  try{
-    const d = await api('/api/file-api/ops/peer/allow', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name:$('peer-allow-name').value.trim(), host:$('peer-allow-host').value.trim(), ttl:600})
-    });
-    lastJoinCmd = d.join_command || '';
-    $('peer-code-out').textContent = `Code (10 min): ${d.code}\n${lastJoinCmd}`;
-    $('peer-code-wrap').classList.remove('hidden');
-    toast('Pairing code generated: ' + d.code);
-  }catch(e){ toast('Generate code failed: ' + e.message); }
-};
-$('peer-copy-btn').onclick = ()=>{ navigator.clipboard?.writeText(lastJoinCmd); toast('Join command copied'); };
-$('peer-join-btn').onclick = async ()=>{
-  try{
-    const d = await api('/api/file-api/ops/peer/join', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        provider:$('peer-join-host').value.trim(),
-        code:$('peer-join-code').value.trim(),
-        gpu_only: !!$('peer-gpu-only').checked,
-        fingerprint: $('peer-join-fp').value.trim(),
-        trust_first_use: !!$('peer-join-tofu').checked,
-      })
-    });
-    toast(`Linked to ${d.provider_hostname} (${d.primary ? 'primary provider' : 'GPU link'}) · services restarting`);
-    $('peer-join-code').value = '';
-    setTimeout(loadPeers, 1500);
-  }catch(e){ toast('Join failed: ' + e.message); }
-};
+if($('conn-fleet-btn')) $('conn-fleet-btn').onclick = ()=>{ closeModal('modal-conn'); openFleetModal(); };
 window.setLinkUse = async (target, on)=>{
   try{
     await api('/api/file-api/ops/peer/link/use', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target, use_gpu:!!on})});
     toast(`${on ? 'Using' : 'Not using'} GPUs of ${target} · services restarting`);
-  }catch(e){ toast('Could not change link: ' + e.message); loadPeers(); }
-};
-window.unlinkPeer = async (target)=>{
-  try{
-    const d = await api('/api/file-api/ops/peer/unlink', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target})});
-    toast((d && d.note) ? d.note : ('Unlinked ' + target + ' · services restarting'));
-    setTimeout(loadPeers, 1500);
-  }catch(e){ toast('Unlink failed: ' + e.message); }
-};
-window.revokePeer = async (id)=>{
-  try{
-    await api('/api/file-api/ops/peer/revoke', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target:id})});
-    toast('Peer revoked'); loadPeers();
-  }catch(e){ toast('Revoke failed: ' + e.message); }
+  }catch(e){ toast('Could not change GPU use: ' + e.message); loadPeers(); }
 };
 $('fg-init-btn').onclick = async ()=>{
   try{
-    await api('/api/file-api/ops/fleet/init', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({host:$('peer-allow-host').value.trim()})});
-    toast('Fleet Group initialized · services restarting'); setTimeout(loadPeers, 1500);
-  }catch(e){ toast('Fleet init failed: ' + e.message); }
+    await api('/api/file-api/ops/fleet/init', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({})});
+    toast('Fleet started · services restarting'); setTimeout(loadPeers, 1500);
+  }catch(e){ toast('Could not start a fleet: ' + e.message); }
 };
 $('fg-sync-btn').onclick = async ()=>{
   try{
@@ -1686,23 +2358,37 @@ $('fg-inv-btn').onclick = async ()=>{
   try{
     const d = await api('/api/file-api/ops/fleet/invite', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name:$('fg-inv-name').value.trim(), role:$('fg-inv-role').value, host:$('fg-inv-host').value.trim(), ttl:600})
+      body: JSON.stringify({name:$('fg-inv-name').value.trim(), ttl:600})
     });
-    lastJoinCmd = d.command || '';
-    $('peer-code-out').textContent = `Fleet Group invite (${d.role}, 10 min): ${d.code}\n${lastJoinCmd}`;
+    lastJoinCmd = d.code || '';
+    $('peer-code-out').textContent = `Invite code (10 min): ${lastJoinCmd}`;
     $('peer-code-wrap').classList.remove('hidden');
-    toast('Fleet Group invite code generated: ' + d.code);
-  }catch(e){ toast('Group invite failed: ' + e.message); }
+    toast('Invite code generated: ' + d.code);
+  }catch(e){
+    const msg = String(e.message || '');
+    toast(msg.toLowerCase().includes('sealed') || msg.toLowerCase().includes('unlock') ? 'Unlock the fleet root to invite' : ('Invite failed: ' + msg));
+  }
 };
+$('peer-copy-btn').onclick = ()=>{ navigator.clipboard?.writeText(lastJoinCmd); toast('Invite code copied'); };
 $('fg-join-btn').onclick = async ()=>{
+  const provider = $('fg-join-prov').value.trim();
+  const code = $('fg-join-code').value.trim();
+  if(!provider || !code){ toast('Enter the other machine and the invite code'); return; }
   try{
+    const preview = await api('/api/file-api/ops/fleet/join/preview', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({provider})
+    });
+    const hostname = preview.hostname || preview.fqdn || provider;
+    const fingerprint = preview.cert_sha256 || '';
+    $('fg-fp-text').textContent = `Fingerprint for ${hostname}: ${fingerprint || 'unavailable'}`;
+    if(!confirm(`Join ${hostname}?`)) return;
     const d = await api('/api/file-api/ops/fleet/join', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
-        provider:$('fg-join-prov').value.trim(),
-        code:$('fg-join-code').value.trim(),
-        url:$('fg-join-my-url').value.trim(),
-        fingerprint: $('fg-join-fp').value.trim(),
+        provider,
+        code,
+        fingerprint,
         trust_first_use: !!$('fg-join-tofu').checked,
       })
     });
@@ -1714,8 +2400,11 @@ $('fg-join-btn').onclick = async ()=>{
 window.revokeFleetMember = async (id)=>{
   try{
     await api('/api/file-api/ops/fleet/revoke', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target:id})});
-    toast('Revoked ' + id + ' across Fleet Group'); loadPeers();
-  }catch(e){ toast('Revoke failed: ' + e.message); }
+    toast('Removed ' + id); loadPeers();
+  }catch(e){
+    const msg = String(e.message || '');
+    toast(msg.toLowerCase().includes('sealed') || msg.toLowerCase().includes('unlock') ? 'Unlock the fleet root to invite' : ('Remove failed: ' + msg));
+  }
 };
 
 // --- MODAL: Directory Setup ---
@@ -1725,7 +2414,7 @@ async function openDirsModal(){
   try{
     const ex = await api('/api/file-api/ops/exclusions');
     $('dirs-textarea').value = (ex.paths || []).join('\n');
-    if(ex.config_file) $('dirs-hint').textContent = `One absolute path per line. Saved under ${ex.config_file}. Indexers restart on Save.`;
+    if(ex.config_file) $('dirs-hint').textContent = `One absolute path per line. Files and folders listed here are skipped. Right-click in GNOME Files to exclude a path. Saved under ${ex.config_file}.`;
   }catch(e){ toast('Exclusions load failed: ' + e.message); }
   try{
     const vq = await api('/api/file-api/ops/vision-queue-dirs?depth=5&limit=12');
@@ -1941,6 +2630,70 @@ async function loadOps(){
   }
 }
 $('ops-refresh-btn').onclick = loadOps;
+$('ops-ask-chat-btn').onclick = ()=>{
+  closeModal('modal-ops');
+  startHostDiagnosis('');
+};
+function fmtDisk(n){
+  let v = Number(n||0), i = 0;
+  const u = ['B','KiB','MiB','GiB','TiB'];
+  while(v >= 1024 && i < u.length-1){ v /= 1024; i++; }
+  return (i ? v.toFixed(1) : String(Math.round(v))) + ' ' + u[i];
+}
+async function loadDisk(){
+  const home = $('disk-home-only').checked ? '1' : '0';
+  $('disk-report').textContent = 'Loading…';
+  try{
+    const d = await api('/api/file-api/ops/disk-space?home=' + home);
+    const root = d.root || {}, homeFs = d.home || {}, snaps = d.snapshots || {};
+    const lines = [
+      `Root: ${fmtDisk(root.used_bytes)} used, ${fmtDisk(root.free_bytes)} free of ${fmtDisk(root.total_bytes)}`,
+      `Home: ${fmtDisk(homeFs.used_bytes)} used, ${fmtDisk(homeFs.free_bytes)} free of ${fmtDisk(homeFs.total_bytes)}`,
+      `Snapshots: ${fmtDisk(snaps.used_bytes)} of ${fmtDisk(snaps.cap_bytes)} cap (${snaps.cap_percent || 25}%)`,
+    ];
+    if(snaps.over_cap) lines.push('Snapshot store is over the space cap.');
+    if(snaps.supported === false) lines.push(snaps.reason || 'Snapshots are not supported on this host.');
+    lines.push('', 'Largest indexed directories:');
+    for(const row of (d.directories || [])) lines.push(`${fmtDisk(row.bytes)}  ${row.path}`);
+    if(!(d.directories || []).length) lines.push('(none yet)');
+    $('disk-report').textContent = lines.join('\n');
+    const bao = $('disk-baobab-btn');
+    if(d.baobab){ bao.classList.remove('hidden'); bao.onclick = ()=>toast('Open GNOME disk usage on the desktop session.'); }
+    else bao.classList.add('hidden');
+  }catch(e){
+    $('disk-report').textContent = 'Error: ' + e.message;
+  }
+}
+function openDiskModal(){
+  openModal('modal-disk');
+  loadDisk();
+}
+$('disk-refresh-btn').onclick = loadDisk;
+$('disk-home-only').onchange = loadDisk;
+async function openUpdateModal(){
+  openModal('modal-update');
+  try{
+    const d = await api('/api/file-api/ops/update/status');
+    const last = (d.last_pre_update || {}).id;
+    let text = d.snapshots_supported ? 'This host can take a rollback snapshot.' : (d.reason || 'Snapshots are not supported.');
+    if(last) text += ` Last pre-update snapshot: ${last}. Restore it from Snapshots if an update goes wrong.`;
+    $('update-status').textContent = text;
+  }catch(e){
+    $('update-status').textContent = 'Update status unavailable: ' + e.message;
+  }
+}
+$('update-snapshots-btn').onclick = ()=>{ closeModal('modal-update'); openSnapshotsModal(); };
+function startHostDiagnosis(unit){
+  hostDiagnosisUnit = unit || '';
+  const chatBtn = document.querySelector('#mode-switch button[data-view="chat"]');
+  if(chatBtn) chatBtn.click();
+  const input = $('chat-input');
+  if(input){
+    input.value = 'What failed with ' + (unit || 'a failed MarvinOS service') + ', and what should I check next?';
+  }
+  const send = $('chat-send-btn');
+  if(send) send.click();
+}
 $('ops-log-health-clear-btn').onclick = async ()=>{
   const btn = $('ops-log-health-clear-btn');
   btn.disabled = true;
@@ -2131,6 +2884,281 @@ async function loadDups(){
 }
 $('dups-refresh-btn').onclick = loadDups;
 
+let snapSelected = null;
+let snapPoll = null;
+let snapSupported = true;
+function fmtBytes(n){
+  let v = Number(n||0), i = 0;
+  const u = ['B','KiB','MiB','GiB','TiB'];
+  while(v >= 1024 && i < u.length-1){ v /= 1024; i++; }
+  return (i ? v.toFixed(1) : String(Math.round(v))) + ' ' + u[i];
+}
+function applySnapshotsButton(supported, reason){
+  snapSupported = !!supported;
+  const btn = $('snapshots-btn');
+  if(!btn) return;
+  btn.classList.toggle('snapshots-unavailable', !supported);
+  btn.title = supported
+    ? 'Create, browse, restore, and schedule btrfs snapshots of this system'
+    : (reason || 'Snapshots need a btrfs root filesystem.');
+}
+async function refreshSnapshotsCap(){
+  try{
+    const d = await api('/api/file-api/ops/snapshots');
+    const cap = d.capability || {};
+    applySnapshotsButton(!!cap.supported, cap.reason || '');
+  }catch{}
+}
+function openSnapshotsModal(){
+  setSnapBrowseVisible(false);
+  snapBrowse = {id:null, path:'/', parent:null, selected:null};
+  openModal('modal-snapshots');
+  loadSnapshots();
+  clearInterval(snapPoll);
+  snapPoll = setInterval(loadSnapshots, 1000);
+}
+let snapLoadInflight = false;
+async function loadSnapshots(){
+  if(snapLoadInflight) return;
+  snapLoadInflight = true;
+  try{
+    const d = await api('/api/file-api/ops/snapshots');
+    const cap = d.capability || {};
+    const cfg = d.config || {};
+    const space = d.space || {};
+    const op = d.operation || {};
+    applySnapshotsButton(!!cap.supported, cap.reason || '');
+    $('snap-meta').textContent = cap.supported
+      ? `${(d.snapshots||[]).filter(s=>!s.received_from).length} from this machine · ${(d.snapshots||[]).filter(s=>s.received_from).length} received · boot archives ${fmtBytes(space.used_bytes)} / cap ${fmtBytes(space.cap_bytes)}`
+      : (cap.reason || 'Snapshots need a btrfs root filesystem.');
+    const editing = ['snap-enabled','snap-schedule','snap-hour','snap-keep','snap-keep-received','snap-cap','snap-send-enabled','snap-schedule-peer','snap-send-mode','snap-comment','snap-save-btn'].includes((document.activeElement||{}).id);
+    if(!editing){
+      $('snap-enabled').checked = !!cfg.schedule_enabled;
+      $('snap-schedule').value = cfg.schedule || 'daily';
+      $('snap-hour').value = cfg.hour ?? 3;
+      $('snap-keep').value = cfg.keep ?? 14;
+      $('snap-keep-received').value = cfg.keep_received ?? 14;
+      $('snap-cap').value = cfg.space_cap_percent ?? 25;
+      $('snap-send-enabled').checked = !!cfg.send_peer_id;
+      $('snap-send-mode').value = cfg.send_mode || 'auto';
+    }
+    $('snap-progress').textContent = op.summary || op.phase || op.status || 'Idle';
+    $('snap-output').textContent = op.output || op.error || '';
+    const busy = op.status === 'running' || !cap.supported;
+    $('snap-create-btn').disabled = busy;
+    $('snap-prune-btn').disabled = busy;
+    $('snap-delete-btn').disabled = busy;
+    $('snap-browse-btn').disabled = busy;
+    $('snap-restore-btn').disabled = busy;
+    $('snap-save-btn').disabled = !cap.supported;
+    const peers = d.peers || [];
+    const peerSel = $('snap-peer');
+    const previousPeer = peerSel.value;
+    const peerOptions = peers.length
+      ? peers.map(p => `<option value="${esc(p.id)}">${esc(p.name || p.id)} — ${p.can_receive ? 'can receive' : esc(p.reason || 'cannot receive')}</option>`).join('')
+      : '<option value="">No fleet peer can receive snapshots</option>';
+    peerSel.innerHTML = peerOptions;
+    if(previousPeer) peerSel.value = previousPeer;
+    const schedulePeer = $('snap-schedule-peer');
+    if(!editing){
+      schedulePeer.innerHTML = '<option value="">Do not send</option>' + (peers.length ? peers.map(p => `<option value="${esc(p.id)}">${esc(p.name || p.id)}</option>`).join('') : '');
+      schedulePeer.value = cfg.send_peer_id || '';
+    }
+    const chosen = peers.find(p => p.id === peerSel.value);
+    const copies = ((chosen && chosen.snapshots) || []).map(s => s.id).filter(Boolean);
+    $('snap-peer-copies').textContent = chosen
+      ? `Already stored on ${chosen.name || chosen.id}: ${copies.length ? copies.join(', ') : 'none'}`
+      : 'Choose a fleet machine to see copies already stored there.';
+    const localSelected = !!(snapSelected && (d.snapshots||[]).some(s => s.id === snapSelected && !s.received_from));
+    $('snap-send-btn').disabled = busy || !peerSel.value || !localSelected;
+    $('snap-send-inc-btn').disabled = busy || !peerSel.value || !localSelected;
+    const renderSnap = (s)=>{
+      const checksum = s.checksum_ok ? 'checksum ok' : (s.checksum_detail || 'checksum failed');
+      const home = s.home ? 'root+home' : 'root';
+      const structures = s.firmware ? 'boot structures saved' : 'boot files only';
+      const rawNote = (s.firmware && !s.raw_image_saved && s.raw_image_note) ? `<div class="small muted">${esc(s.raw_image_note)}</div>` : '';
+      const received = s.received_from ? `<div class="small">Received from ${esc(s.received_from)}${s.transfer ? ' · ' + esc(s.transfer) : ''}${s.parent_id ? ' · parent ' + esc(s.parent_id) : ''}</div>` : '';
+      const sel = snapSelected === s.id ? ' selected' : '';
+      const pinned = s.pinned ? ' · pinned for rollback' : '';
+      return `<div class="snap-row${sel}" data-id="${esc(s.id)}"><strong>${esc(s.label || s.id)}</strong> <span class="small muted">${esc(s.kind||'')} · ${home} · ${structures} · ${fmtBytes(s.size_bytes)} · ${esc(checksum)}${pinned}</span>${s.comment ? `<div class="small">${esc(s.comment)}</div>` : ''}${received}${rawNote}</div>`;
+    };
+    const localRows = (d.snapshots||[]).filter(s=>!s.received_from).map(renderSnap).join('') || '<div class="muted small">No snapshots from this machine yet.</div>';
+    const receivedRows = (d.snapshots||[]).filter(s=>s.received_from).map(renderSnap).join('') || '<div class="muted small">No copies received from other machines.</div>';
+    $('snap-list').innerHTML = localRows;
+    $('snap-received-list').innerHTML = receivedRows;
+    document.querySelectorAll('#snap-list [data-id], #snap-received-list [data-id]').forEach(el=>el.addEventListener('click', ()=>{
+      snapSelected = el.dataset.id;
+      loadSnapshots();
+    }));
+    if(op.reboot_required){
+      $('snap-meta').textContent = op.summary || 'Restore finished. Reboot to complete.';
+    }
+  }catch(e){
+    $('snap-meta').textContent = 'Error: ' + e.message;
+  }finally{
+    snapLoadInflight = false;
+  }
+}
+$('snap-create-btn').onclick = async ()=>{
+  try{
+    await api('/api/file-api/ops/snapshots', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({comment: $('snap-comment').value || ''})});
+    loadSnapshots();
+  }catch(e){ toast('Create failed: ' + e.message); }
+};
+async function sendSelectedSnapshot(incremental){
+  if(!snapSelected){ toast('Select a snapshot first'); return; }
+  if(!$('snap-list').querySelector('.snap-row.selected')){ toast('Select a snapshot from this machine to send'); return; }
+  const peerId = $('snap-peer').value;
+  if(!peerId){ toast('No fleet peer can receive snapshots'); return; }
+  try{
+    await api('/api/file-api/ops/snapshots/' + encodeURIComponent(snapSelected) + '/send', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({peer_id: peerId, incremental: !!incremental}),
+    });
+    toast('Snapshot send started');
+    loadSnapshots();
+  }catch(e){ toast('Send failed: ' + e.message); }
+}
+$('snap-send-btn').onclick = ()=> sendSelectedSnapshot(false);
+$('snap-send-inc-btn').onclick = ()=> sendSelectedSnapshot(true);
+$('snap-prune-btn').onclick = async ()=>{
+  try{
+    await api('/api/file-api/ops/snapshots/prune', {method:'POST'});
+    loadSnapshots();
+  }catch(e){ toast('Prune failed: ' + e.message); }
+};
+$('snap-save-btn').onclick = async ()=>{
+  try{
+    await api('/api/file-api/ops/snapshots/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
+      schedule_enabled: $('snap-enabled').checked,
+      schedule: $('snap-schedule').value,
+      hour: Number($('snap-hour').value),
+      keep: Number($('snap-keep').value),
+      keep_received: Number($('snap-keep-received').value),
+      space_cap_percent: Number($('snap-cap').value),
+      send_peer_id: $('snap-send-enabled').checked ? ($('snap-schedule-peer').value || '') : '',
+      send_mode: $('snap-send-mode').value || 'auto',
+    })});
+    toast('Snapshot schedule saved');
+    loadSnapshots();
+  }catch(e){ toast('Save failed: ' + e.message); }
+};
+$('snap-delete-btn').onclick = async ()=>{
+  if(!snapSelected){ toast('Select a snapshot first'); return; }
+  try{
+    await api('/api/file-api/ops/snapshots/' + encodeURIComponent(snapSelected), {method:'DELETE'});
+    snapSelected = null;
+    loadSnapshots();
+  }catch(e){ toast('Delete failed: ' + e.message); }
+};
+$('snap-restore-btn').onclick = async ()=>{
+  if(!snapSelected){ toast('Select a snapshot first'); return; }
+  const snapLabel = ((document.querySelector('#snap-list .snap-row.selected strong, #snap-received-list .snap-row.selected strong') || {}).textContent) || snapSelected;
+  if(!confirm('Restore ' + snapLabel + '? This replaces root and /home for the next boot, restores /boot and EFI, and requires a reboot. A safety snapshot is taken first. The partition table and firmware boot entries are checked and left unchanged; snapshot rescue repairs those if the disk no longer matches the saved copy.')) return;
+  try{
+    await api('/api/file-api/ops/snapshots/' + encodeURIComponent(snapSelected) + '/restore', {method:'POST'});
+    toast('Restore started. Reboot when the dialog says it is ready.');
+    loadSnapshots();
+  }catch(e){ toast('Restore failed: ' + e.message); }
+};
+let snapBrowse = {id:null, path:'/', parent:null, selected:null};
+function setSnapBrowseVisible(on){
+  $('snap-browse').classList.toggle('hidden', !on);
+  for (const id of ['snap-list','snap-received-list','snap-local-heading','snap-received-heading','snap-delete-btn','snap-browse-btn','snap-restore-btn','snap-peer','snap-send-btn','snap-send-inc-btn','snap-peer-copies']) {
+    const el = $(id);
+    if(el) el.classList.toggle('hidden', on);
+  }
+}
+async function loadSnapBrowse(path){
+  if(!snapBrowse.id) return;
+  snapBrowse.path = path || '/';
+  snapBrowse.selected = null;
+  $('snap-browse-restore-btn').disabled = true;
+  $('snap-browse-restore-copy-btn').disabled = true;
+  $('snap-browse-status').textContent = 'Loading…';
+  try{
+    const d = await api('/api/file-api/ops/snapshots/' + encodeURIComponent(snapBrowse.id) + '/browse?path=' + encodeURIComponent(snapBrowse.path));
+    snapBrowse.path = d.path || snapBrowse.path;
+    snapBrowse.parent = d.parent || null;
+    $('snap-browse-path').textContent = snapBrowse.path;
+    $('snap-browse-up-btn').disabled = !snapBrowse.parent;
+    const entries = d.entries || [];
+    $('snap-browse-list').innerHTML = entries.map(item=>{
+      const extra = item.kind === 'symlink' && item.target ? ' → ' + item.target : (item.kind === 'file' ? ' · ' + fmtBytes(item.size_bytes) : '');
+      return `<div class="snap-row" data-path="${esc(item.path)}" data-kind="${esc(item.kind)}" data-restorable="${item.restorable ? '1' : '0'}"><strong>${esc(item.name)}</strong> <span class="small muted">${esc(item.kind)}${esc(extra)}</span></div>`;
+    }).join('') || '<div class="muted small">Empty folder.</div>';
+    $('snap-browse-status').textContent = entries.length + ' item(s). Open a folder, or select a file or folder to restore.';
+    $('snap-browse-list').querySelectorAll('[data-path]').forEach(el=>el.addEventListener('click', ()=>{
+      $('snap-browse-list').querySelectorAll('.snap-row').forEach(row=>row.classList.remove('selected'));
+      el.classList.add('selected');
+      snapBrowse.selected = {path: el.dataset.path, kind: el.dataset.kind, restorable: el.dataset.restorable === '1'};
+      $('snap-browse-restore-btn').disabled = !snapBrowse.selected.restorable;
+      $('snap-browse-restore-copy-btn').disabled = !snapBrowse.selected.restorable;
+    }));
+    $('snap-browse-list').querySelectorAll('[data-path]').forEach(el=>el.addEventListener('dblclick', ()=>{
+      if(el.dataset.kind === 'dir') loadSnapBrowse(el.dataset.path);
+    }));
+  }catch(e){
+    $('snap-browse-status').textContent = 'Error: ' + e.message;
+  }
+}
+function snapSuggestedDest(path){
+  const trimmed = String(path || '').replace(/\/+$/, '') || '/';
+  const idx = trimmed.lastIndexOf('/');
+  const parent = idx <= 0 ? '' : trimmed.slice(0, idx);
+  const name = trimmed.slice(idx + 1);
+  const renamed = name + '.from-' + snapBrowse.id;
+  return parent ? parent + '/' + renamed : '/' + renamed;
+}
+async function restoreSnapFile(dest, overwrite){
+  if(!snapBrowse.id || !snapBrowse.selected || !snapBrowse.selected.restorable) return;
+  const path = snapBrowse.selected.path;
+  const target = dest || path;
+  try{
+    const d = await api('/api/file-api/ops/snapshots/' + encodeURIComponent(snapBrowse.id) + '/restore-file', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({path, dest: target, overwrite: !!overwrite})
+    });
+    toast('Restored ' + (d.dest || target));
+    $('snap-browse-status').textContent = 'Restored ' + (d.dest || target);
+  }catch(e){
+    if(!overwrite && String(e.message||'').includes('already exists')){
+      if(confirm(target + ' already exists on this system. Replace it with the copy from snapshot ' + snapBrowse.id + '?')){
+        await restoreSnapFile(target, true);
+      }
+      return;
+    }
+    toast('Restore failed: ' + e.message);
+  }
+}
+$('snap-browse-btn').onclick = ()=>{
+  if(!snapSelected){ toast('Select a snapshot first'); return; }
+  snapBrowse = {id: snapSelected, path:'/', parent:null, selected:null};
+  setSnapBrowseVisible(true);
+  loadSnapBrowse('/');
+};
+$('snap-browse-back-btn').onclick = ()=>{
+  setSnapBrowseVisible(false);
+  snapBrowse = {id:null, path:'/', parent:null, selected:null};
+};
+$('snap-browse-up-btn').onclick = ()=>{
+  if(snapBrowse.parent) loadSnapBrowse(snapBrowse.parent);
+};
+$('snap-browse-restore-btn').onclick = async ()=>{
+  if(!snapBrowse.selected || !snapBrowse.selected.restorable){ toast('Select a file or folder first'); return; }
+  const dest = prompt('Restore to path. Change the name to keep the original.', snapBrowse.selected.path);
+  if(!dest) return;
+  await restoreSnapFile(dest, false);
+};
+$('snap-browse-restore-copy-btn').onclick = async ()=>{
+  if(!snapBrowse.selected || !snapBrowse.selected.restorable){ toast('Select a file or folder first'); return; }
+  const dest = prompt('Restore as a new path so the original stays in place.', snapSuggestedDest(snapBrowse.selected.path));
+  if(!dest) return;
+  await restoreSnapFile(dest, false);
+};
+
 async function runRebuild(mode){
   try{
     await api('/api/file-api/ops/rebuild', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode})});
@@ -2138,6 +3166,328 @@ async function runRebuild(mode){
   }catch(e){ toast('Rebuild failed: ' + e.message); }
 }
 
+const visionState = {view:'people', offset:0, total:0, selected:new Set()};
+function visionNamed(){ return ($('vision-named') && $('vision-named').value) || 'all'; }
+function visionShowNamedGroups(){
+  const sel = $('vision-named');
+  if(sel && sel.value !== 'all') sel.value = 'all';
+  loadVision();
+}
+function visionSyncMerge(){
+  const btn = $('vision-merge');
+  if(!btn) return;
+  const people = visionState.view === 'people';
+  btn.classList.toggle('hidden', !people);
+  btn.disabled = !people || visionState.selected.size < 2;
+}
+const visionReview = {entityId:'', selected:new Set()};
+function visionReviewSync(){
+  const btn = $('vision-review-split');
+  if(btn) btn.disabled = visionReview.selected.size < 1;
+}
+async function visionOpenReview(body){
+  const ids = (body && body.entity_ids) || [];
+  const entityId = (body && body.entity_id) || ids.find(id=>String(id).startsWith('person_')) || ids[0] || '';
+  if(!entityId){ toast('No cluster selected'); return; }
+  visionReview.entityId = entityId;
+  visionReview.selected = new Set();
+  visionReviewSync();
+  $('vision-review-title').textContent = entityId;
+  $('vision-review-status').textContent = 'Loading photos…';
+  $('vision-review-grid').innerHTML = '';
+  openModal('modal-vision-review');
+  try{
+    const data = await api('/api/file-api/vision/clusters/' + encodeURIComponent(entityId));
+    const detections = data.detections || [];
+    $('vision-review-title').textContent = data.label || data.entity_id || entityId;
+    $('vision-review-status').textContent = detections.length + ' photos · ' + (data.entity_id || entityId) + '. Check any that do not belong. Right-click a photo to open the identity, the photo, or its folder.';
+    detections.forEach(det=>{
+      const card = document.createElement('div');
+      card.className = 'vision-review-card';
+      const img = document.createElement('img');
+      img.alt = det.filename || det.path || 'crop';
+      img.src = '/api/file-api/vision/crops/' + encodeURIComponent(det.detection_id);
+      img.title = 'Right-click to open the identity, the photo, or its folder';
+      bindVisionSourceMenu(img, det.path || '', {entity_id: data.entity_id || entityId});
+      const label = document.createElement('label');
+      label.className = 'small';
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.addEventListener('change', ()=>{
+        if(check.checked) visionReview.selected.add(Number(det.detection_id));
+        else visionReview.selected.delete(Number(det.detection_id));
+        visionReviewSync();
+      });
+      label.append(check, document.createTextNode(' Mismatch'));
+      const name = document.createElement('div');
+      name.className = 'small muted';
+      name.textContent = det.filename || '';
+      card.append(img, label, name);
+      $('vision-review-grid').append(card);
+    });
+  }catch(e){
+    $('vision-review-status').textContent = e.message;
+  }
+}
+function hideVisionMenu(){
+  const menu = $('vision-ctx');
+  if(menu) menu.classList.add('hidden');
+}
+async function openVisionPhoto(path){
+  if(!path){ toast('No path available for this photo'); return; }
+  try{
+    const r = await api('/api/file-api/open', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path})});
+    toast('Opened ' + ((r && r.path) || path));
+  }catch{
+    window.open('/api/open-by-path?path=' + encodeURIComponent(path), '_blank');
+  }
+}
+function bindVisionSourceMenu(el, path, identity){
+  const body = identity || {};
+  const entityId = body.entity_id || '';
+  const entityIds = body.entity_ids || [];
+  if(!el || (!path && !entityId && !entityIds.length)) return;
+  el.addEventListener('contextmenu', ev=>{
+    ev.preventDefault();
+    ev.stopPropagation();
+    const menu = $('vision-ctx');
+    const openBtn = $('vision-ctx-open');
+    const folderBtn = $('vision-ctx-folder');
+    const identityBtn = $('vision-ctx-identity');
+    if(!menu || !openBtn || !folderBtn || !identityBtn) return;
+    openBtn.onclick = ()=>{
+      hideVisionMenu();
+      openVisionPhoto(path);
+    };
+    folderBtn.onclick = ()=>{
+      hideVisionMenu();
+      revealWorkerLocation(path);
+    };
+    identityBtn.onclick = ()=>{
+      hideVisionMenu();
+      visionOpenReview(body);
+    };
+    menu.style.left = Math.min(ev.clientX, window.innerWidth - 200) + 'px';
+    menu.style.top = Math.min(ev.clientY, window.innerHeight - 140) + 'px';
+    menu.classList.remove('hidden');
+  });
+}
+function visionThumb(detectionId, path, folderBody){
+  const img = document.createElement('img');
+  img.alt = path || 'crop';
+  img.src = '/api/file-api/vision/crops/' + encodeURIComponent(detectionId);
+  img.title = 'Review every photo for this ID. Right-click to open the identity, the photo, or its folder.';
+  img.addEventListener('click', ()=>visionOpenReview(folderBody || {}));
+  bindVisionSourceMenu(img, path || '', folderBody || {});
+  return img;
+}
+function visionNameRow(entityId, current){
+  const box = document.createElement('div');
+  box.className = 'vision-name';
+  const row = document.createElement('div');
+  row.className = 'vision-name-row';
+  const input = document.createElement('input');
+  input.placeholder = 'name one, name two, etc.';
+  input.title = 'Separate several names with commas, then click Save';
+  input.value = current || '';
+  const save = document.createElement('button');
+  save.className = 'primary';
+  save.type = 'button';
+  save.textContent = 'Click Save';
+  save.title = 'Save this name';
+  const hint = document.createElement('div');
+  hint.className = 'small muted vision-save-hint';
+  hint.textContent = 'Click Save to keep this name';
+  const syncHint = ()=>{
+    const typed = input.value.trim();
+    hint.hidden = !typed || typed === (current || '');
+  };
+  const runSave = async ()=>{
+    const name = input.value.trim();
+    if(!name){ toast('Enter a name first'); return; }
+    try{
+      await api('/api/file-api/vision/clusters/' + encodeURIComponent(entityId) + '/name', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name})
+      });
+      toast('Saved ' + name);
+      visionShowNamedGroups();
+    }catch(e){ toast(e.message); }
+  };
+  save.onclick = runSave;
+  input.addEventListener('keydown', e=>{ if(e.key==='Enter') runSave(); });
+  input.addEventListener('input', syncHint);
+  row.append(input, save);
+  if(current){
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.textContent = 'Clear';
+    clear.onclick = async ()=>{
+      try{
+        await api('/api/file-api/vision/clusters/' + encodeURIComponent(entityId) + '/name', {method:'DELETE'});
+        toast('Name cleared');
+        visionShowNamedGroups();
+      }catch(e){ toast(e.message); }
+    };
+    row.append(clear);
+  }
+  box.append(row, hint);
+  syncHint();
+  return box;
+}
+function renderVisionCluster(item){
+  const card = document.createElement('div');
+  card.className = 'vision-card';
+  const head = document.createElement('div');
+  head.className = 'vision-head';
+  if(item.kind === 'person'){
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.checked = visionState.selected.has(item.entity_id);
+    check.title = 'Select this ID';
+    check.addEventListener('change', ()=>{
+      if(check.checked) visionState.selected.add(item.entity_id);
+      else visionState.selected.delete(item.entity_id);
+      visionSyncMerge();
+    });
+    head.append(check);
+  }
+  const title = document.createElement('strong');
+  title.textContent = item.label || item.entity_id;
+  head.append(title);
+  card.append(head);
+  const meta = document.createElement('div');
+  meta.className = 'small muted';
+  meta.textContent = String(item.count || 0) + ' photos · ' + (item.entity_id || '');
+  card.append(meta);
+  const thumbs = document.createElement('div');
+  thumbs.className = 'vision-thumbs';
+  const shown = (item.thumbs && item.thumbs.length) ? item.thumbs : [{detection_id:item.detection_id, path:item.path}];
+  shown.slice(0,4).forEach(thumb=>thumbs.append(visionThumb(thumb.detection_id, thumb.path, {entity_id:item.entity_id})));
+  card.append(thumbs);
+  card.append(visionNameRow(item.entity_id, item.name || ''));
+  const trash = document.createElement('button');
+  trash.type = 'button';
+  trash.className = 'danger';
+  trash.textContent = 'Delete these photos';
+  trash.onclick = ()=>visionTrashCluster(item.entity_id, item.label || item.entity_id, item.count || 0);
+  card.append(trash);
+  return card;
+}
+async function visionTrashCluster(entityId, label, count){
+  if(!entityId){ toast('No cluster selected'); return; }
+  if(!confirm('Move ' + count + ' photos for ' + (label || entityId) + ' to Trash? Photos that also show other people or objects move too.')) return;
+  try{
+    const data = await api('/api/file-api/vision/clusters/' + encodeURIComponent(entityId) + '/trash', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'
+    });
+    const moved = Number((data && data.trashed) || 0);
+    const failed = ((data && data.failed) || []).length;
+    toast(failed ? ('Moved ' + moved + ' photos to Trash. ' + failed + ' could not be moved.') : ('Moved ' + moved + ' photos to Trash'));
+    closeModal('modal-vision-review');
+    loadVision();
+  }catch(e){ toast(e.message); }
+}
+function renderVisionOverlap(item){
+  const card = document.createElement('div');
+  card.className = 'vision-card';
+  card.innerHTML = '<strong>' + esc(item.label || 'Overlap') + '</strong>'
+    + '<div class="small muted">' + esc(String(item.count || 0)) + ' photos together</div>';
+  const thumbs = document.createElement('div');
+  thumbs.className = 'vision-thumbs';
+  (item.photos || []).slice(0,4).forEach(photo=>thumbs.append(visionThumb(photo.detection_id, photo.path, {entity_ids:item.entity_ids || []})));
+  card.append(thumbs);
+  (item.members || []).forEach(member=>{
+    const line = document.createElement('div');
+    line.className = 'small muted';
+    line.textContent = (member.kind || '') + ': ' + (member.label || member.entity_id);
+    card.append(line);
+    card.append(visionNameRow(member.entity_id, member.name || ''));
+  });
+  return card;
+}
+async function loadVision(more){
+  if(!$('view-vision')) return;
+  if(more) visionState.offset += 60;
+  else visionState.offset = 0;
+  const grid = $('vision-grid');
+  if(!more) grid.innerHTML = '';
+  visionSyncMerge();
+  $('vision-status').textContent = 'Loading clusters…';
+  const named = visionNamed();
+  try{
+    let data;
+    if(visionState.view === 'overlaps'){
+      data = await api('/api/file-api/vision/overlaps?named=' + encodeURIComponent(named) + '&limit=60&offset=' + visionState.offset);
+      (data.overlaps || []).forEach(item=>grid.append(renderVisionOverlap(item)));
+    }else{
+      const kind = visionState.view === 'objects' ? 'object' : 'person';
+      data = await api('/api/file-api/vision/clusters?kind=' + kind + '&named=' + encodeURIComponent(named) + '&limit=60&offset=' + visionState.offset);
+      (data.clusters || []).forEach(item=>grid.append(renderVisionCluster(item)));
+    }
+    visionState.total = Number(data.total || 0);
+    const shown = visionState.offset + ((visionState.view === 'overlaps' ? data.overlaps : data.clusters) || []).length;
+    $('vision-status').textContent = visionState.total ? (shown + ' of ' + visionState.total) : 'No clusters in this view yet.';
+    $('vision-more').classList.toggle('hidden', shown >= visionState.total);
+  }catch(e){
+    $('vision-status').textContent = e.message;
+  }
+}
+document.querySelectorAll('[data-vision-view]').forEach(btn=>{
+  btn.addEventListener('click', ()=>{
+    visionState.view = btn.dataset.visionView;
+    visionState.selected.clear();
+    document.querySelectorAll('[data-vision-view]').forEach(other=>other.classList.toggle('active', other===btn));
+    loadVision();
+  });
+});
+if($('vision-named')) $('vision-named').addEventListener('change', ()=>{
+  visionState.selected.clear();
+  loadVision();
+});
+if($('vision-refresh')) $('vision-refresh').onclick = ()=>loadVision();
+if($('vision-more')) $('vision-more').onclick = ()=>loadVision(true);
+if($('vision-review-trash')) $('vision-review-trash').onclick = ()=>{
+  const title = ($('vision-review-title') && $('vision-review-title').textContent) || visionReview.entityId;
+  const status = ($('vision-review-status') && $('vision-review-status').textContent) || '';
+  const count = parseInt(status, 10) || 0;
+  visionTrashCluster(visionReview.entityId, title, count);
+};
+if($('vision-review-split')) $('vision-review-split').onclick = async ()=>{
+  const ids = Array.from(visionReview.selected);
+  if(!ids.length){ toast('Check at least one mismatch'); return; }
+  if(!confirm('Take ' + ids.length + ' checked photos off this ID?')) return;
+  try{
+    const data = await api('/api/file-api/vision/clusters/' + encodeURIComponent(visionReview.entityId) + '/split', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({detection_ids:ids})
+    });
+    toast('Removed ' + ((data && data.moved) || ids).length + ' mismatches');
+    closeModal('modal-vision-review');
+    loadVision();
+  }catch(e){ toast(e.message); }
+};
+if($('vision-merge')) $('vision-merge').onclick = async ()=>{
+  const ids = Array.from(visionState.selected);
+  if(ids.length < 2){ toast('Check at least two people first'); return; }
+  if(!confirm('Treat these ' + ids.length + ' IDs as one identity?')) return;
+  const btn = $('vision-merge');
+  if(btn) btn.disabled = true;
+  if($('vision-status')) $('vision-status').textContent = 'Merging…';
+  try{
+    const data = await api('/api/file-api/vision/merge', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({entity_ids:ids})
+    });
+    visionState.selected.clear();
+    toast(data && data.entity_id ? ('Merged into ' + data.entity_id) : 'Merged');
+    loadVision();
+  }catch(e){
+    toast(e.message);
+    loadVision();
+  }
+};
+
+document.addEventListener('click', hideVisionMenu);
+document.addEventListener('scroll', hideVisionMenu, true);
+document.addEventListener('keydown', ev=>{ if(ev.key==='Escape') hideVisionMenu(); });
 checkAuth();
 </script>
 </body>

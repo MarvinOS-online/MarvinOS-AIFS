@@ -12,6 +12,7 @@ PAM_PROMPT_ECHO_ON = 2
 PAM_ERROR_MSG = 3
 PAM_TEXT_INFO = 4
 PAM_SUCCESS = 0
+PAM_USER = 2
 
 
 class _PamMessage(ctypes.Structure):
@@ -60,6 +61,13 @@ _libpam.pam_authenticate.restype = ctypes.c_int
 _libpam.pam_acct_mgmt.argtypes = [ctypes.c_void_p, ctypes.c_int]
 _libpam.pam_acct_mgmt.restype = ctypes.c_int
 
+_libpam.pam_get_item.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_void_p),
+]
+_libpam.pam_get_item.restype = ctypes.c_int
+
 _libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
 _libpam.pam_end.restype = ctypes.c_int
 
@@ -72,16 +80,31 @@ class AuthenticatedUser:
     home: str
 
 
+def _pam_username(handle: ctypes.c_void_p, fallback: str) -> str:
+    item = ctypes.c_void_p()
+    rc = _libpam.pam_get_item(handle, PAM_USER, ctypes.byref(item))
+    if rc != PAM_SUCCESS or not item.value:
+        return fallback
+    raw = ctypes.cast(item.value, ctypes.c_char_p).value
+    if not raw:
+        return fallback
+    try:
+        name = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return fallback
+    return name.strip() or fallback
+
+
 def authenticate_pam(
     username: str, password: str, *, service: str = "login"
 ) -> AuthenticatedUser | None:
-    """Verify username+password against Linux PAM and return passwd info on success."""
+    """Verify username+password against Linux PAM and return NSS passwd info.
+
+    PAM runs first so a directory stack can canonicalize the login name. The
+    account is then resolved through NSS, including names such as ``user@domain``.
+    """
     user = (username or "").strip()
     if not user or not password or "\x00" in user or "\x00" in password:
-        return None
-    try:
-        pw = pwd.getpwnam(user)
-    except KeyError:
         return None
 
     pw_bytes = password.encode("utf-8")
@@ -123,6 +146,14 @@ def authenticate_pam(
         rc = _libpam.pam_acct_mgmt(handle, 0)
         if rc != PAM_SUCCESS:
             return None
+        canonical = _pam_username(handle, user)
+        try:
+            pw = pwd.getpwnam(canonical)
+        except KeyError:
+            try:
+                pw = pwd.getpwnam(user)
+            except KeyError:
+                return None
         return AuthenticatedUser(
             username=pw.pw_name,
             uid=int(pw.pw_uid),

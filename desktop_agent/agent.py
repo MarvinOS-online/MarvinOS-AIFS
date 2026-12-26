@@ -11,6 +11,8 @@ import os
 import pwd
 import shutil
 import subprocess
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -255,7 +257,9 @@ def resolve_desktop_session() -> dict[str, str]:
     except KeyError:
         gid = int(env_gid) if env_gid.isdigit() and int(env_gid) > 0 else uid
         username = username or str(uid)
-        home = env_home if env_home and env_home not in {"/home", "/root"} else f"/home/{username}"
+        home = env_home if env_home and env_home not in {"/home", "/root"} else (
+            f"/home/{username}" if username else "/tmp"
+        )
 
     xdg_runtime = f"/run/user/{uid}"
     if not Path(xdg_runtime).is_dir():
@@ -653,9 +657,16 @@ class Handler(BaseHTTPRequestHandler):
             env_user = (os.environ.get("HOST_USER") or "").strip()
             if env_user:
                 username = env_user
-            for group in grp.getgrall():
-                if username in group.gr_mem:
-                    gids.add(group.gr_gid)
+            try:
+                primary = pwd.getpwuid(uid).pw_gid
+            except Exception:
+                primary = uid
+            try:
+                gids.update(int(g) for g in os.getgrouplist(username, int(primary)))
+            except (AttributeError, KeyError, OSError, TypeError):
+                for group in grp.getgrall():
+                    if username in group.gr_mem:
+                        gids.add(group.gr_gid)
             if uid == os.getuid():
                 gids.update(os.getgroups())
             # Private user group is common on Debian/Ubuntu even when passwd is thin in-container.
@@ -674,6 +685,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if not self._require_local_token(path):
+            return
+        if path == "/launch-chat":
+            self._launch_chat()
             return
         if path != "/open":
             self._send(404, {"detail": "not found"})
@@ -697,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
         if not is_allowed(file_path, self.allowed_roots):
             self._send(403, {"detail": "path not under allowed roots"})
             return
-        if not file_path.exists() or not file_path.is_file():
+        if not file_path.exists() or not (file_path.is_file() or file_path.is_dir()):
             self._send(404, {"detail": "file not found"})
             return
         try:
@@ -717,8 +731,159 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"detail": f"xdg-open failed: {exc}"})
             return
 
+    def _launch_chat(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError:
+            self._send(400, {"detail": "invalid JSON"})
+            return
+        if not isinstance(data, dict):
+            self._send(400, {"detail": "invalid JSON"})
+            return
+        session = resolve_desktop_session()
+        if not session:
+            self._send(503, {"detail": "no graphical desktop session"})
+            return
+        want_uid = data.get("uid")
+        try:
+            want_uid_i = int(want_uid)
+        except (TypeError, ValueError):
+            self._send(400, {"detail": "uid required"})
+            return
+        if int(session.get("uid") or -1) != want_uid_i:
+            self._send(403, {"detail": "Chat launch is limited to the logged-in desktop user"})
+            return
+        args = ["marvinos-chat"]
+        ask_path = str(data.get("ask_path") or "").strip()
+        diagnose = str(data.get("diagnose_unit") or "").strip()
+        question = str(data.get("question") or "").strip()
+        for label, value in (("ask_path", ask_path), ("diagnose_unit", diagnose), ("question", question)):
+            if any(ch in value for ch in ("\x00", "\n", "\r")):
+                self._send(400, {"detail": f"invalid {label}"})
+                return
+        if ask_path:
+            args.extend(["--ask-path", ask_path])
+        if diagnose:
+            args.extend(["--diagnose", diagnose])
+        if data.get("train_voice"):
+            args.append("--train-voice")
+        if question:
+            args.extend(["--ask", question])
+        chat_bin = shutil.which("marvinos-chat") or "/usr/bin/marvinos-chat"
+        args[0] = chat_bin
+        try:
+            _run_as_desktop(args)
+        except OSError as exc:
+            self._send(500, {"detail": f"marvinos-chat launch failed: {exc}"})
+            return
+        self._send(200, {"status": "launched", "command": "marvinos-chat"})
+
     def log_message(self, fmt: str, *args) -> None:
         print(f"[desktop-agent] {self.address_string()} {fmt % args}")
+
+
+_SEEN_FAILED: set[str] = set()
+
+
+def _failed_marvinos_units() -> list[str]:
+    try:
+        proc = subprocess.run(
+            ["systemctl", "list-units", "--failed", "--no-legend", "--plain", "--no-pager"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        name = line.split()[0] if line.split() else ""
+        if name.startswith("marvinos-") or name in {"ollama.service", "qdrant.service"}:
+            found.append(name)
+    return found
+
+
+def _run_as_desktop(args: list[str]) -> None:
+    session = resolve_desktop_session()
+    env_prefix = [
+        "env",
+        f"HOME={session['home']}",
+        f"USER={session['user']}",
+        f"DISPLAY={session['display']}",
+        f"XDG_RUNTIME_DIR={session['xdg_runtime_dir']}",
+        f"DBUS_SESSION_BUS_ADDRESS={session['dbus']}",
+        *args,
+    ]
+    cmd = env_prefix
+    if os.getuid() == 0 and shutil.which("setpriv"):
+        cmd = [
+            "setpriv",
+            f"--reuid={session['uid']}",
+            f"--regid={session['gid']}",
+            "--init-groups",
+            "--",
+            *env_prefix,
+        ]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _watch_failed_units() -> None:
+    time.sleep(8)
+    while True:
+        try:
+            current = set(_failed_marvinos_units())
+            new = sorted(current - _SEEN_FAILED)
+            _SEEN_FAILED.clear()
+            _SEEN_FAILED.update(current)
+            for unit in new:
+                _notify_failed_unit(unit)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[desktop-agent] failure watch: {exc}")
+        time.sleep(20)
+
+
+def _notify_failed_unit(unit: str) -> None:
+    notify = shutil.which("notify-send")
+    if notify:
+        try:
+            proc = subprocess.run(
+                [
+                    "setpriv",
+                    f"--reuid={resolve_desktop_session()['uid']}",
+                    f"--regid={resolve_desktop_session()['gid']}",
+                    "--init-groups",
+                    "--",
+                    "env",
+                    f"DISPLAY={resolve_desktop_session()['display']}",
+                    f"DBUS_SESSION_BUS_ADDRESS={resolve_desktop_session()['dbus']}",
+                    f"XDG_RUNTIME_DIR={resolve_desktop_session()['xdg_runtime_dir']}",
+                    notify,
+                    "--app-name=MarvinOS",
+                    "--action=ask=Ask Chat",
+                    "MarvinOS service failed",
+                    f"{unit} entered the failed state.",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if "ask" in (proc.stdout or ""):
+                _run_as_desktop(["marvinos-chat", "--diagnose", unit])
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    _run_as_desktop(
+        [
+            "notify-send",
+            "--app-name=MarvinOS",
+            "MarvinOS service failed",
+            f"{unit} failed. Ask Chat with: marvinos-chat --diagnose {unit}",
+        ]
+    )
 
 
 def main() -> None:
@@ -728,6 +893,7 @@ def main() -> None:
     parser.add_argument("--allow-root", action="append", default=[])
     args = parser.parse_args()
     Handler.allowed_roots = load_allowed_roots(args.allow_root)
+    threading.Thread(target=_watch_failed_units, name="marvinos-failure-watch", daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(
         f"MarvinOS desktop agent listening on http://{args.host}:{args.port} "

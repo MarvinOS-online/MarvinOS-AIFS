@@ -60,6 +60,10 @@ def load() -> dict:
         search_limit = DEFAULT_SEARCH_RESULT_LIMIT
     data["search_result_limit"] = max(1, min(ALL_RESULTS_LIMIT, search_limit))
     data.setdefault("wake_listen", True)
+    # Chat Ask diagnosis (mode/source/context counts and packed context) stays hidden.
+    data["chat_show_diagnosis"] = bool(data.get("chat_show_diagnosis", False))
+    # Ask and Search stay collapsed until the header gear opens them.
+    data["chat_show_ask"] = bool(data.get("chat_show_ask", False))
     # Speak every answer aloud (menu / Speak checkbox). Voice requests always speak.
     data["speak_replies"] = bool(data.get("speak_replies", False))
     # RAG/search working bed. Empty path means the shipped working.mp3.

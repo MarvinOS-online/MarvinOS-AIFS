@@ -46,7 +46,7 @@ def test_schema_v8_sync_seq_triggers_and_replica_apply(tmp_path):
 
     src = FSIRepository(src_db)
     src.init_db()
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION == 11
 
     _insert_file(src, "/home/test/a.txt", "a.txt", "quantum propulsion notes")
     _insert_file(src, "/home/test/b.txt", "b.txt", "budget spreadsheet 2026")

@@ -1,7 +1,8 @@
 """MarvinOS Web Console — public HTTPS Chat + Files UI with Linux PAM auth.
 
 Runs on every MarvinOS host (both full/provider and thin client).
-Users sign in with the same Linux username/password used for console/SSH (PAM).
+Users sign in with the same Linux username/password used for console/SSH (PAM),
+including NSS names such as user@domain when the host identity stack provides them.
 Every API request is proxied to local marvinos-file-api with the authenticated
 user's real Linux UID and username (`X-MarvinOS-Uid`, `X-MarvinOS-User`), so
 search results, Ask context, and file downloads enforce the exact same POSIX
@@ -36,7 +37,6 @@ _COMMON_ROOT = Path(__file__).resolve().parents[1] / "common"
 if _COMMON_ROOT.is_dir() and str(_COMMON_ROOT) not in sys.path:
     sys.path.insert(0, str(_COMMON_ROOT))
 
-from marvinos_common import fleet_roster, fleet_router  # noqa: E402
 from marvinos_common.access import AccessPrincipal, principal_is_admin  # noqa: E402
 from marvinos_common.local_auth import load_local_api_token  # noqa: E402
 from marvinos_common.peercred import file_api_sock_path  # noqa: E402
@@ -48,8 +48,6 @@ PAM_SERVICE = os.environ.get("MARVINOS_PAM_SERVICE", "login")
 FILE_API_SOCK = (os.environ.get("MARVINOS_FILE_API_SOCK") or file_api_sock_path()).strip()
 # Logical HTTP origin; transport is the Unix socket when FILE_API_SOCK exists.
 FILE_API_URL = os.environ.get("FILE_API_URL", "http://localhost").rstrip("/")
-WHISPER_URL = os.environ.get("MARVINOS_WHISPER_URL", "http://127.0.0.1:9000").rstrip("/")
-TTS_URL = os.environ.get("MARVINOS_TTS_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
 def _file_api_client(timeout: float) -> httpx.AsyncClient:
@@ -58,21 +56,8 @@ def _file_api_client(timeout: float) -> httpx.AsyncClient:
         transport = httpx.AsyncHTTPTransport(uds=FILE_API_SOCK)
         return httpx.AsyncClient(transport=transport, timeout=timeout)
     return httpx.AsyncClient(timeout=timeout)
-def _resolve_peer_token() -> str:
-    try:
-        from marvinos_common import secrets_store
-
-        return secrets_store.resolve_token(
-            inline=os.environ.get("MARVINOS_PEER_TOKEN"),
-            token_file=os.environ.get("MARVINOS_PEER_TOKEN_FILE"),
-            secret_name="peer-primary.token",
-        )
-    except Exception:
-        return os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
 
 
-PEER_TOKEN = _resolve_peer_token()
-PEER_URL = os.environ.get("MARVINOS_PEER_URL", "").strip().rstrip("/")
 HOST_MODE = os.environ.get("MARVINOS_MODE", "full").strip() or "full"
 _LOCAL_API_TOKEN = load_local_api_token()
 
@@ -273,7 +258,7 @@ async def _proxy_to(
     subpath: str,
     *,
     extra_headers: dict[str, str] | None = None,
-    timeout: float = 600.0,
+    timeout: float = 900.0,
     verify_tls: bool | str | ssl.SSLContext = True,
 ) -> Response:
     url = f"{upstream_base}/{subpath.lstrip('/')}"
@@ -368,7 +353,7 @@ async def proxy_file_api(subpath: str, request: Request) -> Response:
         FILE_API_URL,
         subpath,
         extra_headers=_file_api_identity_headers(sess),
-        timeout=600.0,
+        timeout=900.0,
     )
 
 
@@ -395,94 +380,30 @@ async def open_by_path(
     return RedirectResponse(url=f"/api/file-api/files/{quote(str(fid))}/content")
 
 
-def _peer_auth_headers(base_url: str) -> tuple[dict[str, str], bool | str | ssl.SSLContext]:
-    headers: dict[str, str] = {}
-    verify: bool | str | ssl.SSLContext = True
-    if base_url.lower().startswith("https://"):
-        verify = fleet_roster.peer_ssl_verify(base_url)
-    if PEER_TOKEN and (
-        "/peer/" in base_url or (PEER_URL and base_url.startswith(PEER_URL))
-    ):
-        headers["Authorization"] = f"Bearer {PEER_TOKEN}"
-    return headers, verify
-
-
-async def _proxy_ranked_service(
-    service: str,
-    local_url: str,
-    subpath: str,
-    request: Request,
-    *,
-    timeout: float,
-) -> Response:
-    body = await request.body()
-    base_headers = {
-        k: v
-        for k, v in request.headers.items()
-        if k.lower() not in _HOP_BY_HOP
-        and not k.lower().startswith("x-marvinos-")
-        and k.lower() != "authorization"
-    }
-    targets = fleet_router.rank_endpoints(service, local_url=local_url)
-    if not targets:
-        hdrs, verify = _peer_auth_headers(local_url)
-        return await _proxy_to(
-            request, local_url, subpath, extra_headers=hdrs, timeout=timeout, verify_tls=verify
-        )
-
-    last_exc: Exception | None = None
-    for ep in targets:
-        url = f"{ep.url.rstrip('/')}/{subpath.lstrip('/')}"
-        if request.url.query:
-            url = f"{url}?{request.url.query}"
-        headers = {**base_headers, **ep.headers}
-        client = httpx.AsyncClient(timeout=timeout, verify=ep.verify_tls)
-        req = client.build_request(request.method, url, headers=headers, content=body)
-        try:
-            upstream = await client.send(req, stream=True)
-        except httpx.HTTPError as exc:
-            await client.aclose()
-            fleet_router.mark_failed(ep.url)
-            last_exc = exc
-            continue
-        if upstream.status_code >= 502:
-            await upstream.aclose()
-            await client.aclose()
-            fleet_router.mark_failed(ep.url)
-            last_exc = RuntimeError(f"{ep.name}: HTTP {upstream.status_code}")
-            continue
-        fleet_router.mark_healthy(ep.url)
-        resp_headers = {
-            k: v for k, v in upstream.headers.items() if k.lower() not in _HOP_BY_HOP
-        }
-
-        async def _stream(up=upstream, cl=client):
-            try:
-                async for chunk in up.aiter_bytes():
-                    yield chunk
-            finally:
-                await up.aclose()
-                await cl.aclose()
-
-        return StreamingResponse(
-            _stream(),
-            status_code=upstream.status_code,
-            headers=resp_headers,
-            media_type=upstream.headers.get("content-type"),
-        )
-    raise HTTPException(status_code=502, detail=f"All {service} providers unavailable: {last_exc}")
-
-
 @app.api_route("/api/whisper/{subpath:path}", methods=["GET", "POST"])
 async def proxy_whisper(subpath: str, request: Request) -> Response:
-    _require_session(request)
-    return await _proxy_ranked_service("whisper", WHISPER_URL, subpath, request, timeout=300.0)
+    """PAM-authenticated compatibility path; ranking lives on File API."""
+    sess = _require_session(request)
+    return await _proxy_to(
+        request,
+        FILE_API_URL,
+        f"whisper/{subpath.lstrip('/')}",
+        extra_headers=_file_api_identity_headers(sess),
+        timeout=300.0,
+    )
 
 
 @app.api_route("/api/tts/{subpath:path}", methods=["GET", "POST"])
 async def proxy_tts(subpath: str, request: Request) -> Response:
-    _require_session(request)
-    return await _proxy_ranked_service("tts", TTS_URL, subpath, request, timeout=120.0)
+    """PAM-authenticated compatibility path; ranking lives on File API."""
+    sess = _require_session(request)
+    return await _proxy_to(
+        request,
+        FILE_API_URL,
+        f"tts/{subpath.lstrip('/')}",
+        extra_headers=_file_api_identity_headers(sess),
+        timeout=120.0,
+    )
 
 
 class _TokenQueryRedactor(logging.Filter):

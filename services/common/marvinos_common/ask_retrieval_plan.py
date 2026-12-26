@@ -159,6 +159,8 @@ class RetrievalPlan:
     acknowledgment: str = ""
     rationale: str = ""
     source: str = "llm"  # llm | fallback
+    search_target: str = "rag"  # rag | web | both
+    search_target_unsure: bool = False
 
     def as_status(self) -> dict[str, Any]:
         return asdict(self)
@@ -193,6 +195,8 @@ def plan_from_mapping(data: dict[str, Any] | None) -> RetrievalPlan | None:
         acknowledgment=str(data.get("acknowledgment") or "").strip()[:240],
         rationale=str(data.get("rationale") or "").strip()[:320],
         source=str(data.get("source") or "llm").strip() or "llm",
+        search_target=_normalize_search_target(data.get("search_target")),
+        search_target_unsure=_truthy(data.get("search_target_unsure")),
     )
 
 
@@ -284,7 +288,167 @@ def plan_ask_retrieval_fallback(
         acknowledgment="",
         rationale="Fallback: model plan unavailable; search subject tokens only.",
         source="fallback",
+        search_target="rag",
+        search_target_unsure=False,
     )
+
+
+WEB_RAG_CLARIFY = "Do you wish me to search local files, the internet, or both?"
+WEB_RAG_CLARIFY_PREVIOUS = "Do you want me to do a web search, a RAG search, or both?"
+
+
+def is_search_choice_clarify(text: str) -> bool:
+    """True when the assistant just asked where to search."""
+    answer = str(text or "")
+    return WEB_RAG_CLARIFY in answer or WEB_RAG_CLARIFY_PREVIOUS in answer
+
+_SEARCH_TARGETS = frozenset({"rag", "web", "both"})
+
+
+def _normalize_search_target(value: Any) -> str:
+    text = str(value or "").strip().lower().replace("_", "-")
+    aliases = {
+        "files": "rag",
+        "file": "rag",
+        "rag-search": "rag",
+        "web-search": "web",
+        "internet": "web",
+        "rag+web": "both",
+        "web+rag": "both",
+        "rag-web": "both",
+    }
+    text = aliases.get(text, text)
+    return text if text in _SEARCH_TARGETS else "rag"
+
+
+def parse_search_choice(text: str) -> str | None:
+    """Read a follow-up answer to the web/RAG/both clarifying question."""
+    words = set(_norm_words(text))
+    if not words:
+        return None
+    if "both" in words:
+        return "both"
+    web = bool(words & {"web", "internet", "online", "website", "websites"})
+    rag = bool(words & {"rag", "files", "file", "documents", "document", "local"})
+    if web and rag:
+        return "both"
+    if web:
+        return "web"
+    if rag:
+        return "rag"
+    return None
+
+
+_WEB_TARGET_WORDS = frozenset(
+    {
+        "news",
+        "weather",
+        "today",
+        "latest",
+        "current",
+        "online",
+        "internet",
+        "website",
+        "web",
+        "price",
+        "prices",
+        "stock",
+        "wikipedia",
+        "adoption",
+        "adopted",
+        "adopters",
+        "popularity",
+        "statistics",
+        "statistic",
+        "census",
+    }
+)
+_RAG_TARGET_WORDS = frozenset(
+    {
+        "file",
+        "files",
+        "invoice",
+        "invoices",
+        "resume",
+        "document",
+        "documents",
+        "folder",
+        "computer",
+    }
+)
+_PERSON_NAME_RE = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
+_PUBLIC_WEB_PHRASE_RE = re.compile(
+    r"\b(?:history\s+of|adoption\s+of|market\s+share|how\s+popular)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_person_ask(question: str) -> bool:
+    text = question or ""
+    if _PERSON_NAME_RE.search(text):
+        return True
+    return bool(re.search(r"\b(?:who\s+is|who's|resume|cv)\b", text, re.IGNORECASE))
+
+
+def _looks_like_public_web_ask(question: str) -> bool:
+    text = question or ""
+    words = set(_norm_words(text))
+    if words & {
+        "adoption",
+        "adopted",
+        "adopters",
+        "popularity",
+        "statistics",
+        "statistic",
+        "census",
+    }:
+        return True
+    return bool(_PUBLIC_WEB_PHRASE_RE.search(text))
+
+
+def heuristic_search_target(question: str) -> tuple[str, bool]:
+    """Guess web vs RAG when the planner omitted a target."""
+    words = set(_norm_words(question))
+    web = bool(words & _WEB_TARGET_WORDS) or _looks_like_public_web_ask(question)
+    rag = bool(words & _RAG_TARGET_WORDS) or "my" in words
+    if web and rag:
+        return "both", False
+    if web:
+        return "web", False
+    if rag:
+        return "rag", False
+    if _looks_like_public_web_ask(question) and not _looks_like_person_ask(question):
+        return "web", False
+    return "rag", True
+
+
+def web_research_query(
+    question: str,
+    *,
+    subject_tokens: list[str] | None = None,
+    semantic_query: str = "",
+) -> str:
+    """Build the public web query from the asked question.
+
+    File-planner semantic queries are for local embeddings. They can replace an
+    asked facet such as adoption with a neighboring topic such as history.
+    """
+    asked = (question or "").strip()
+    subjects = flatten_subject_tokens(subject_tokens)
+    asked_words = _norm_words(asked)
+    content = [
+        word
+        for word in asked_words
+        if word not in _FALLBACK_STOP and word not in _FTS_SOFT
+    ]
+    entities = question_entity_tokens(asked)
+    if asked and (entities or len(content) >= 2):
+        return asked
+    missing = [token for token in subjects if token not in asked_words]
+    if missing:
+        return f"{' '.join(missing)} {asked}".strip()
+    planned = (semantic_query or "").strip()
+    return planned or asked or " ".join(subjects)
 
 
 def spoken_acknowledgment(question: str, plan: RetrievalPlan | None = None) -> str:
@@ -297,6 +461,11 @@ def spoken_acknowledgment(question: str, plan: RetrievalPlan | None = None) -> s
     cleaned = re.sub(r"\s+", " ", (question or "").strip()).rstrip(".?!")
     if not cleaned:
         return "What should I look up?"
+    target = plan.search_target if plan is not None else "rag"
+    if target == "web":
+        return f"I'll search the web for {cleaned}."
+    if target == "both":
+        return f"I'll search your files and the web for {cleaned}."
     return f"I'll look through your files for {cleaned}."
 
 
@@ -462,6 +631,8 @@ def _parse_llm_plan(raw: str, fallback: RetrievalPlan) -> RetrievalPlan | None:
                 data.get("rationale") or "Need a clearer target before searching."
             ).strip()[:320],
             source="llm",
+            search_target=_normalize_search_target(data.get("search_target")),
+            search_target_unsure=_truthy(data.get("search_target_unsure")),
         )
     # Model asked to clarify but we have a subject — search instead.
     needs = False
@@ -497,6 +668,9 @@ def _parse_llm_plan(raw: str, fallback: RetrievalPlan) -> RetrievalPlan | None:
         acknowledgment=str(data.get("acknowledgment") or data.get("ack") or "").strip()[:240],
         rationale=rationale[:320],
         source="llm",
+        search_target=_normalize_search_target(data.get("search_target")),
+        search_target_unsure=_truthy(data.get("search_target_unsure"))
+        or not str(data.get("search_target") or "").strip(),
     )
 
 

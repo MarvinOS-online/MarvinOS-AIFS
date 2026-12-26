@@ -32,7 +32,10 @@ mode automatically when CUDA/VRAM are insufficient; override with
 
 - Local LLM inference (Ollama; no cloud required)
 - GPU acceleration when NVIDIA is available
-- GNOME Chat + Files desktop clients + Web Console
+- GNOME Chat + Files desktop clients + MarvinOS Settings + Fleet Controls + Web Console
+- `marvinos` command center (`health`, `snapshot`, `peer`, `update`, `disk`, `diagnose`, `setup`)
+- Snapshot before system updates (`sudo marvinos update`)
+- Files **Disk space** and **Update**, plus Chat host diagnosis for a failed service
 - Files **Check file system health**: ext4 and newer filesystem checks, plus a `/home` RAG catch-up
 - Whisper ASR and Piper / espeak-ng TTS
 - RAG over indexed files (Qdrant + FTS)
@@ -149,6 +152,8 @@ sudo MARVINOS_MODE=thin marvinos-setup
 After setup:
 
 - Desktop: **MarvinOS Chat** / **MarvinOS Files** (or `marvinos-chat` / `marvinos-files`)
+- Command center: `marvinos health`, `marvinos disk`, `marvinos snapshot list`, `marvinos diagnose`
+- Updates: `sudo marvinos update` takes a snapshot, then installs package updates
 - Web Console: `https://<this-host>:8444/` (PAM login). Port `8443` is the peer gateway.
 - Stack units: `systemctl status marvinos.target`
 
@@ -179,19 +184,38 @@ To change models: edit `native/env/ollama-models.txt` and matching variables in
 | Service | Address |
 |---|---|
 | File API | `unix:///run/marvinos/file-api.sock` |
-| Whisper | `http://127.0.0.1:9000` |
-| TTS | `http://127.0.0.1:8000` |
-| Ollama | `http://127.0.0.1:11434` |
+| Whisper | `http://127.0.0.1:9000` (apps use File API `/whisper`) |
+| TTS | `http://127.0.0.1:8000` (apps use File API `/tts`) |
+| Ollama | `http://127.0.0.1:11434` (apps use File API `/llm`) |
 | Desktop agent | `http://127.0.0.1:8765` |
 
 ```bash
 curl --unix-socket /run/marvinos/file-api.sock http://localhost/health
 ```
 
-## Peer / fleet GPU offload
+Local apps should call File API for search, Ask, Chat sessions, models, vision, and speech.
+See [`docs/file-api.md`](docs/file-api.md) for the route families, then
+[`docs/file-api-local-integration.md`](docs/file-api-local-integration.md),
+[`docs/file-api-chat.md`](docs/file-api-chat.md), and
+[`docs/file-api-capability.md`](docs/file-api-capability.md). Remote
+browsers use the Web Console on 8444 after PAM login.
 
-On a **provider**: `sudo marvinos-peer allow --name <client>`
-On a **thin client**: `sudo marvinos-peer join https://<provider>:8443 --code <CODE>`
+## Fleet Group GPU offload
+
+On a **thick host**: start a Fleet Group, then invite the other machine from Fleet Controls or:
+
+```bash
+sudo marvinos-peer fleet init
+sudo marvinos-peer fleet invite --name <client>
+```
+
+On the **joining host**:
+
+```bash
+sudo marvinos-peer fleet join https://<thick-host>:8443 --code <CODE>
+```
+
+The joining host reports thin or thick from its own mode.
 
 Remote worker images (optional): see `Docker Extras/LLMWorker/README.md`.
 There is **no** local Docker Compose bring-up for the primary stack.

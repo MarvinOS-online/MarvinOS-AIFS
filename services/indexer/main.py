@@ -14,7 +14,10 @@ from marvinos_common.db import FSIRepository, utc_now
 from marvinos_common.ollama_config_watch import OllamaConfigWatcher
 from marvinos_common.prompts import PromptLoader
 from marvinos_common.sidecar import (
+    companion_path_for_sidecar,
+    drop_sidecar,
     find_matching_sidecar,
+    path_is_index_supported,
     sha256_lock,
     sidecar_path_for,
     write_sidecar,
@@ -398,6 +401,15 @@ class IndexerService:
                             log=self.log,
                             force=force,
                         )
+                        if not job_path.exists():
+                            self.repo.mark_deleted(str(job_path))
+                            self.log.info("dropped missing path after index path=%s", job_path)
+                    except Exception:
+                        if not job_path.exists():
+                            self.repo.mark_deleted(str(job_path))
+                            self.log.info("dropped missing path after index error path=%s", job_path)
+                        else:
+                            raise
                     finally:
                         if show_text_busy:
                             try:
@@ -492,7 +504,17 @@ class IndexerService:
             if found is not None:
                 src_sidecar_path, data = found
                 target_sidecar = sidecar_path_for(path)
-                if target_sidecar != src_sidecar_path or not target_sidecar.is_file():
+                indexed_here = path_is_index_supported(
+                    path,
+                    self.settings.resolved_scan_roots(),
+                    exclusions=self.settings.resolved_exclusions(),
+                    exclude_hidden=self.settings.exclude_hidden,
+                    path_prefixes=self.settings.resolved_exclusion_paths(),
+                )
+                if (
+                    not indexed_here
+                    and (target_sidecar != src_sidecar_path or not target_sidecar.is_file())
+                ):
                     try:
                         self.repo.mark_self_write(str(target_sidecar), ttl_seconds=60.0)
                         write_sidecar(
@@ -529,12 +551,158 @@ class IndexerService:
             payload["write_sidecar"] = True
             return payload
 
+    def _export_roots(self) -> list[Path]:
+        roots: list[Path] = []
+        scan = []
+        for root in self.settings.resolved_scan_roots():
+            try:
+                scan.append(root.resolve())
+            except OSError:
+                scan.append(root)
+        candidates = [Path("/media"), Path("/mnt"), Path("/run/media")]
+        try:
+            mounts = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            mounts = []
+        for line in mounts:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            target = Path(parts[1].replace("\\040", " "))
+            fstype = parts[2]
+            # tmpfs mounts such as /tmp are scratch space, not copy-out destinations.
+            if fstype in {"tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "securityfs", "pstore", "bpf", "tracefs", "debugfs", "fusectl", "configfs", "efivarfs", "mqueue", "hugetlbfs"}:
+                if not (str(target) == "/media" or str(target).startswith("/media/") or str(target) == "/mnt" or str(target).startswith("/mnt/") or str(target).startswith("/run/media")):
+                    continue
+            candidates.append(target)
+        seen: set[str] = set()
+        for cand in candidates:
+            try:
+                if not cand.is_dir():
+                    continue
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            key = str(resolved)
+            if key in seen or key in {"/", "/home", "/boot", "/usr", "/var", "/opt", "/run", "/tmp", "/var/tmp"}:
+                continue
+            if any(str(resolved) == str(root) or str(resolved).startswith(str(root) + "/") for root in scan):
+                continue
+            if key.startswith("/run/") and not (key == "/run/media" or key.startswith("/run/media/")):
+                continue
+            if any(key.startswith(str(existing) + "/") for existing in roots):
+                continue
+            if any(key == p or key.startswith(p + "/") for p in ("/proc", "/sys", "/dev", "/snap", "/boot", "/usr", "/opt/marvinos", "/var/lib", "/var/log")):
+                continue
+            seen.add(key)
+            roots.append(resolved)
+        for pref in self.settings.resolved_exclusion_paths():
+            path = Path(pref)
+            if path.is_dir():
+                roots.append(path)
+        return roots
+
+    def _start_export_monitor(self) -> None:
+        roots = self._export_roots()
+        if not roots:
+            return
+        self.export_monitor = FilesystemMonitor(
+            roots,
+            self.on_export_event,
+            self.log,
+            exclusions=set(),
+            exclude_hidden=True,
+            path_prefixes=[],
+            prefer_periodic=self.settings.is_thin_mode(),
+        )
+        self.export_monitor.start()
+        self.log.info("sidecar export monitor roots=%s", roots)
+
+    def _sidecar_maintenance(self) -> None:
+        removed = 0
+        for root in self.settings.resolved_scan_roots():
+            if not root.exists():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames[:] = [
+                    name
+                    for name in dirnames
+                    if not name.startswith(".") and name not in self.settings.resolved_exclusions()
+                ]
+                for name in filenames:
+                    sidecar = Path(dirpath) / name
+                    companion = companion_path_for_sidecar(sidecar)
+                    if companion is None:
+                        continue
+                    if companion.exists() and not self._index_supported(companion):
+                        continue
+                    if not companion.exists() and not self._index_supported(Path(dirpath)):
+                        continue
+                    rec = self.repo.get_by_path(str(companion)) if companion.exists() else None
+                    if companion.exists() and rec is None:
+                        continue
+                    if rec is not None:
+                        rag_status = str(getattr(rec, "rag_status", "") or "")
+                        proc = str(getattr(rec, "processing_status", "") or "")
+                        if rag_status not in {"indexed", "skipped"}:
+                            continue
+                        if proc in {"pending_vision", "processing_vision"}:
+                            continue
+                    try:
+                        sidecar.unlink()
+                        removed += 1
+                    except OSError:
+                        continue
+        if removed:
+            self.log.info("removed indexed sidecars count=%s", removed)
+
+    def _index_supported(self, path: Path) -> bool:
+        return path_is_index_supported(
+            path,
+            self.settings.resolved_scan_roots(),
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+        )
+
+    def on_export_event(self, event_type: str, src: str, dest: str | None = None) -> None:
+        """Queue a sidecar export when an indexed file is copied outside the index."""
+        if event_type == "delete":
+            return
+        path = Path(dest or src)
+        if path.name.startswith(".") or not path.is_file():
+            return
+        if self._index_supported(path):
+            return
+        if self.repo.is_self_write(str(path)):
+            return
+        if not is_indexable(path, self.settings.resolved_indexable_types()):
+            return
+        self.repo.enqueue_job("export_sidecar", str(path), {"reason": event_type})
+
+    def _drop_missing_path(self, path: str, *, directory: bool = False) -> None:
+        """Remove a deleted file or folder from the index immediately."""
+        if directory:
+            dropped = self.repo.mark_deleted_under_prefix(path)
+            cancelled = self.repo.cancel_jobs_under_prefix(path)
+            self.log.info(
+                "deleted folder path=%s rows=%s cancelled_jobs=%s",
+                path,
+                dropped,
+                cancelled,
+            )
+            return
+        self.repo.enqueue_job("delete", path, {})
+
     def on_fs_event(self, event_type: str, src: str, dest: str | None = None) -> None:
         path = Path(src)
         exclusions = self.settings.resolved_exclusions()
         path_prefixes = self.settings.resolved_exclusion_paths()
         exclude_hidden = self.settings.exclude_hidden
         indexable = self.settings.resolved_indexable_types()
+        if event_type in {"delete", "delete_dir"}:
+            self._drop_missing_path(src, directory=event_type == "delete_dir")
+            return
         if should_exclude(
             path,
             exclusions,
@@ -543,7 +711,11 @@ class IndexerService:
         ):
             return
         # Ignore filesystem echoes from our own metadata writes (vision exiftool, etc.)
-        if self.repo.is_self_write(src) or (dest and self.repo.is_self_write(dest)):
+        # A real delete is never an echo: if the path is gone, drop it even when
+        # vision just wrote metadata.
+        if event_type not in {"delete", "delete_dir"} and (
+            self.repo.is_self_write(src) or (dest and self.repo.is_self_write(dest))
+        ):
             self.log.info(
                 f"self-write skip event={event_type} path={src}"
                 + (f" dest={dest}" if dest else "")
@@ -557,9 +729,11 @@ class IndexerService:
         ):
             if event_type == "move":
                 self.repo.enqueue_job("delete", src, {})
+            elif event_type == "move_dir":
+                self._drop_missing_path(src, directory=True)
             return
-        if event_type == "delete":
-            self.repo.enqueue_job("delete", src, {})
+        if event_type == "move_dir" and dest:
+            self._drop_missing_path(src, directory=True)
             return
         if event_type == "move" and dest:
             if not is_indexable(Path(dest), indexable):
@@ -684,6 +858,11 @@ class IndexerService:
             daemon=True,
             name="indexer-debouncer",
         ).start()
+        threading.Thread(
+            target=self._sidecar_maintenance,
+            daemon=True,
+            name="indexer-sidecar-maintenance",
+        ).start()
         roots = [r for r in self.settings.resolved_scan_roots() if r.exists()]
         self.monitor = FilesystemMonitor(
             roots,
@@ -696,6 +875,7 @@ class IndexerService:
             prefer_periodic=self.settings.is_thin_mode(),
         )
         self.monitor.start()
+        self._start_export_monitor()
         self.repo.set_state("monitor_status", f"running:{self.monitor.mode}")
         self.log.info("indexer running (monitor=%s)", self.monitor.mode)
         with self._scan_lock:

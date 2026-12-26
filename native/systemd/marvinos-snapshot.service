@@ -1,0 +1,13 @@
+[Unit]
+Description=MarvinOS scheduled btrfs snapshot
+After=local-fs.target network-online.target marvinos-peer-gateway.service
+Wants=network-online.target
+ConditionPathExists=/usr/bin/btrfs
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/marvinos/system.env
+User=root
+Group=root
+ExecStart=/opt/marvinos/native/bin/run-snapshot.sh
+Nice=10

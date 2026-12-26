@@ -307,28 +307,17 @@ class OllamaClient:
                         _lan_https_ctx_by_netloc.pop(key, None)
         verify = self._verify(refresh_tls=refresh_tls)
         headers: dict[str, str] = {}
-        # Each linked gateway has its own bearer token (peer-links.json); the single
-        # MARVINOS_PEER_TOKEN env remains the fallback for a legacy pairing.
+        # Each Fleet Group gateway uses this host's fleet token.
         from marvinos_common.peer_links import token_for_url
 
         peer_token = token_for_url(self.base_url)
-        if not peer_token:
+        if not peer_token and "/peer/" in self.base_url:
             try:
-                from marvinos_common import secrets_store
+                from marvinos_common import fleet_roster
 
-                env_token = secrets_store.resolve_token(
-                    inline=os.environ.get("MARVINOS_PEER_TOKEN"),
-                    token_file=os.environ.get("MARVINOS_PEER_TOKEN_FILE"),
-                    secret_name="peer-primary.token",
-                )
+                peer_token = fleet_roster.my_fleet_token()
             except Exception:
-                env_token = os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
-            peer_url = os.environ.get("MARVINOS_PEER_URL", "").strip().rstrip("/")
-            if env_token and (
-                "/peer/ollama" in self.base_url
-                or (peer_url and self.base_url.startswith(peer_url))
-            ):
-                peer_token = env_token
+                peer_token = ""
         if peer_token:
             headers["Authorization"] = f"Bearer {peer_token}"
         use_role = (role or self.role or "").strip().lower()
@@ -531,6 +520,9 @@ class OllamaClient:
             "context": [],
             # Indexing should not pin large models in VRAM and shove chat onto CPU.
             "keep_alive": "45s" if isolate else "15m",
+            # Thinking models otherwise spend the token budget in "thinking"
+            # and leave "response" empty.
+            "think": False,
         }
         if isolate:
             payload["system"] = system or _INDEX_SYSTEM
@@ -546,7 +538,68 @@ class OllamaClient:
         )
         self._raise_for_status(resp)
         data = resp.json()
-        return str(data.get("response", "")).strip()
+        text = str(data.get("response", "") or "").strip()
+        if not text:
+            text = str(data.get("thinking", "") or "").strip()
+        return text
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any] | None = None,
+        *,
+        keep_alive: str = "15m",
+        role: str | None = None,
+        priority: str | None = None,
+    ) -> dict[str, Any]:
+        """Multi-turn chat. Returns the engine JSON body."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            # Thinking models otherwise return empty content with reasoning in "thinking".
+            "think": False,
+            "keep_alive": keep_alive or "15m",
+            "options": merge_inference_options(options),
+        }
+        resp = self._request(
+            "post",
+            "/api/chat",
+            json=payload,
+            role=role or self.role or "text",
+            priority=priority or self.priority,
+        )
+        self._raise_for_status(resp)
+        data = resp.json()
+        if not isinstance(data, dict):
+            return {}
+        msg = data.get("message")
+        if isinstance(msg, dict):
+            content = str(msg.get("content") or "").strip()
+            if not content:
+                content = str(msg.get("thinking") or data.get("response") or "").strip()
+                if content:
+                    filled = dict(msg)
+                    filled["content"] = content
+                    data = dict(data)
+                    data["message"] = filled
+        return data
+
+    def list_models(self) -> list[str]:
+        try:
+            resp = self._request("get", "/api/tags", timeout=5.0)
+            self._raise_for_status(resp)
+            data = resp.json()
+        except Exception:
+            return []
+        names: list[str] = []
+        for item in data.get("models") or []:
+            if isinstance(item, dict):
+                name = str(item.get("name") or item.get("model") or "").strip()
+                if name:
+                    names.append(name)
+        return names
 
     def chat_with_images(
         self,

@@ -14,6 +14,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("MARVINOS_PEER_LINKS", str(tmp_path / "peer-links.json"))
     monkeypatch.setenv("MARVINOS_PEER_ENV", str(tmp_path / "peer.env"))
     monkeypatch.setenv("MARVINOS_PEER_CA_FILE", str(tmp_path / "peer-ca.pem"))
+    monkeypatch.setenv("MARVINOS_SECRETS_DIR", str(tmp_path / "secrets"))
     monkeypatch.setenv("MARVINOS_MODE", "thin")
     monkeypatch.delenv("MARVINOS_PEER_URL", raising=False)
     monkeypatch.delenv("MARVINOS_PEER_TOKEN", raising=False)
@@ -27,8 +28,22 @@ def isolated(tmp_path, monkeypatch):
 
 
 def _setup_two_thick_peers(monkeypatch, statuses):
-    peer_links.upsert_link(url="https://heavy:8443", token="tok-h", name="heavy")
-    peer_links.upsert_link(url="https://light:8443", token="tok-l", name="light")
+    fleet_roster.init_fleet(name="local", url="https://local:8443")
+    fleet_roster.add_or_update_member(
+        node_id="heavy01",
+        name="heavy",
+        role="thick",
+        url="https://heavy:8443",
+        token_sha256=fleet_roster.hash_token("tok-h"),
+    )
+    fleet_roster.add_or_update_member(
+        node_id="light01",
+        name="light",
+        role="thick",
+        url="https://light:8443",
+        token_sha256=fleet_roster.hash_token("tok-l"),
+    )
+    peer_links._CACHE = None
 
     def fake_status(ollama_url, timeout=3.0):
         for host, st in statuses.items():
@@ -61,8 +76,9 @@ def test_qdrant_picks_lightest_healthy_and_fails_over(monkeypatch):
     )
     ranked = fleet_router.rank_endpoints("qdrant")
     assert [r.name for r in ranked] == ["light", "heavy"]
-    assert ranked[0].headers["Authorization"] == "Bearer tok-l"
-    assert ranked[0].headers["api-key"] == "tok-l"
+    my_tok = fleet_roster.my_fleet_token()
+    assert ranked[0].headers["Authorization"] == f"Bearer {my_tok}"
+    assert ranked[0].headers["api-key"] == my_tok
 
     # Simulate failure on light -> heavy immediately becomes #1
     fleet_router.mark_failed(ranked[0].url)

@@ -98,13 +98,14 @@ class ExcludePrefsWidgets:
 
 
 def append_exclude_path_prefs(form: Gtk.Box) -> ExcludePrefsWidgets:
-    heading = Gtk.Label(label="Directories to exclude from indexing", xalign=0)
+    heading = Gtk.Label(label="Files and folders to exclude from indexing", xalign=0)
     heading.add_css_class("heading")
     form.append(heading)
     hint = Gtk.Label(
         label=(
-            "One absolute path per line. Those trees are skipped by the filesystem "
-            "indexer and dequeued from vision/RAG when you save (indexers restart). "
+            "One absolute path per line. Files and folders listed here are skipped "
+            "by the filesystem indexer and dequeued from vision/RAG when you save. "
+            "In GNOME Files, right-click a file or folder and choose Excluded in AIFS services. "
             f"Saved under {exclusions_path()}."
         ),
         xalign=0,

@@ -42,3 +42,6 @@ def test_file_api_stays_root_for_dac():
     assert "run-file-api.sh" in text
     assert "CAP_SYS_ADMIN" in text
     assert "CAP_SYS_MODULE" in text
+    assert "CAP_CHOWN" in text
+    assert "CAP_FOWNER" in text
+    assert "CAP_MKNOD" in text

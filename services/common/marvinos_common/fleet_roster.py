@@ -832,7 +832,15 @@ def init_fleet(
             "created_at": now,
         }
 
-        _atomic_write(ca_key_file(), priv_pem, 0o600)
+        _atomic_write(ca_key_file(), priv_pem, 0o660)
+        try:
+            import grp
+
+            gid = grp.getgrnam("marvinos").gr_gid
+            os.chown(fleet_dir(), 0, gid)
+            os.chmod(fleet_dir(), 0o2770)
+        except OSError:
+            pass
         _atomic_write(ca_pub_file(), pub_pem, 0o644)
         node = _persist_node(node)
         _atomic_write(roster_file(), json.dumps(signed, indent=2, sort_keys=True) + "\n", 0o640)
@@ -1038,7 +1046,7 @@ def unlock_root_key(key_path: Path) -> Path:
     if "PRIVATE KEY" not in pem:
         raise FleetRosterError("File does not look like a private key PEM")
     dest = fleet_dir() / "ca.key"
-    _atomic_write(dest, pem, 0o600)
+    _atomic_write(dest, pem, 0o660)
     _invalidate_caches()
     return dest
 

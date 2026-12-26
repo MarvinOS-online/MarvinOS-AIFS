@@ -1,0 +1,5 @@
+// Take a MarvinOS snapshot before system or MarvinOS package updates.
+// A single unrelated package install does not snapshot. The hook runs before
+// dpkg unpacks packages; a failed snapshot aborts the apt transaction.
+DPkg::Pre-Install-Pkgs {"/usr/lib/marvinos/pre-update-snapshot";};
+DPkg::Pre-Invoke {"/usr/lib/marvinos/pre-update-snapshot --pre-invoke";};

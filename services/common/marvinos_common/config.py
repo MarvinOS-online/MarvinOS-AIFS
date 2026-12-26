@@ -476,8 +476,7 @@ class Settings(BaseSettings):
             elif self.ollama_extra_urls.strip():
                 ordered = [part.strip() for part in self.ollama_extra_urls.split(",")]
 
-        # Fleet offload: every enabled link (peer-links.json, plus a legacy peer.env
-        # pairing) whose GPUs we may use. Each link keeps its own bearer token.
+        # Fleet offload: every enabled Fleet Group GPU link.
         try:
             from marvinos_common.peer_links import enabled_gpu_links, ollama_url_for
 
@@ -507,7 +506,7 @@ class Settings(BaseSettings):
                 break
         return out
 
-    def resolved_ollama_urls(self, role: str | None = None) -> list[str]:
+    def resolved_ollama_urls(self, role: str | None = None, *, rank: bool = True) -> list[str]:
         """Local Ollama first, then extras, fleet-ranked. Optional role filter."""
         from marvinos_common.ollama_client import dedupe_ollama_urls, normalize_ollama_url
 
@@ -522,7 +521,7 @@ class Settings(BaseSettings):
         # Never leave a role with zero workers — fall back to local.
         if role and not urls:
             urls = [local]
-        if len(urls) > 1:
+        if rank and len(urls) > 1:
             try:
                 from marvinos_common.fleet import rank_ollama_urls
 

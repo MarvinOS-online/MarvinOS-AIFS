@@ -1,6 +1,6 @@
 [Unit]
 Description=MarvinOS Web Console (HTTPS Chat & Files with PAM login)
-After=network-online.target marvinos-file-api.service
+After=network-online.target marvinos-file-api.service sssd.service
 Wants=marvinos-file-api.service
 
 [Service]

@@ -44,17 +44,33 @@ install -m 0644 \
   "${APP_SRC}/failed_queue_dialog.py" \
   "${APP_SRC}/drive_health_dialog.py" \
   "${APP_SRC}/fs_health_dialog.py" \
+  "${APP_SRC}/snapshots_dialog.py" \
+  "${APP_SRC}/disk_space_dialog.py" \
+  "${APP_SRC}/update_dialog.py" \
   "${APP_SRC}/peer_prefs.py" \
   "${APP_SRC}/ollama_prefs.py" \
+  "${APP_SRC}/model_prefs.py" \
   "${APP_SRC}/exclude_prefs.py" \
+  "${APP_SRC}/nautilus_rag_exclude.py" \
   "${APP_SRC}/net.py" \
   "${APP_SRC}/markdown.py" \
   "${APP_SRC}/wake_audio.py" \
+  "${APP_SRC}/dictation_flag.py" \
+  "${APP_SRC}/conversation_end.py" \
+  "${APP_SRC}/barge_in.py" \
   "${APP_SRC}/voice_tts.py" \
   "${APP_SRC}/voice_prefs.py" \
+  "${APP_SRC}/sound_prefs.py" \
+  "${APP_SRC}/wake_prefs.py" \
+  "${APP_SRC}/settings_app.py" \
+  "${APP_SRC}/fleet_app.py" \
+  "${APP_SRC}/vision_app.py" \
   "${LIB_DIR}/"
 
-chmod 0755 "${LIB_DIR}/chat_app.py" "${LIB_DIR}/files_app.py"
+chmod 0755 "${LIB_DIR}/chat_app.py" "${LIB_DIR}/files_app.py" "${LIB_DIR}/settings_app.py" "${LIB_DIR}/fleet_app.py" "${LIB_DIR}/vision_app.py"
+NAUTILUS_EXT_DIR="${STAGE}/usr/share/nautilus-python/extensions"
+mkdir -p "${NAUTILUS_EXT_DIR}"
+install -m 0644 "${APP_SRC}/nautilus_rag_exclude.py" "${NAUTILUS_EXT_DIR}/marvinos_rag_exclude.py"
 install -m 0644 "${APP_SRC}/working.mp3" "${LIB_DIR}/working.mp3"
 
 cat > "${BIN_DIR}/marvinos-chat" <<'EOF'
@@ -67,11 +83,49 @@ cat > "${BIN_DIR}/marvinos-files" <<'EOF'
 exec python3 /usr/lib/marvinos-desktop/files_app.py "$@"
 EOF
 
+cat > "${BIN_DIR}/marvinos-settings" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /usr/lib/marvinos-desktop/settings_app.py "$@"
+EOF
+
+cat > "${BIN_DIR}/marvinos-fleet-controls" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /usr/lib/marvinos-desktop/fleet_app.py "$@"
+EOF
+
+cat > "${BIN_DIR}/marvinos-vision" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /usr/lib/marvinos-desktop/vision_app.py "$@"
+EOF
+
 cat > "${BIN_DIR}/marvinos-peer" <<'EOF'
 #!/usr/bin/env bash
 exec /opt/marvinos/native/.venv/bin/python /opt/marvinos/services/peer_gateway/cli.py "$@"
 EOF
-chmod 0755 "${BIN_DIR}/marvinos-chat" "${BIN_DIR}/marvinos-files" "${BIN_DIR}/marvinos-peer"
+cat > "${BIN_DIR}/marvinos-snapshot-rescue" <<'EOF'
+#!/usr/bin/env bash
+# Live-media / offline snapshot restore. Uses system python3: the live ISO
+# does not have the marvinos-setup virtualenv.
+set -euo pipefail
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Run as root: sudo marvinos-snapshot-rescue" >&2
+  exit 1
+fi
+export PYTHONPATH="/opt/marvinos/services/common${PYTHONPATH:+:${PYTHONPATH}}"
+exec python3 -m marvinos_common.snapshot_rescue "$@"
+EOF
+cat > "${BIN_DIR}/marvinos" <<'EOF'
+#!/usr/bin/env bash
+# MarvinOS command center. Existing marvinos-* commands remain aliases.
+set -euo pipefail
+export PYTHONPATH="/opt/marvinos/services/common${PYTHONPATH:+:${PYTHONPATH}}"
+PY="/opt/marvinos/native/.venv/bin/python"
+if [ ! -x "${PY}" ]; then
+  PY="$(command -v python3)"
+fi
+exec "${PY}" -m marvinos_common.cli "$@"
+EOF
+chmod 0755 "${BIN_DIR}/marvinos-chat" "${BIN_DIR}/marvinos-files" "${BIN_DIR}/marvinos-settings" "${BIN_DIR}/marvinos-fleet-controls" "${BIN_DIR}/marvinos-vision" "${BIN_DIR}/marvinos-peer" "${BIN_DIR}/marvinos-snapshot-rescue" "${BIN_DIR}/marvinos"
 
 cat > "${APP_DIR}/com.marvinos.Chat.desktop" <<'EOF'
 [Desktop Entry]
@@ -91,14 +145,53 @@ cat > "${APP_DIR}/com.marvinos.Files.desktop" <<'EOF'
 Name=MarvinOS Files
 Comment=Search, ask, and manage MarvinOS indexed files
 Exec=marvinos-files
-Icon=system-search
+Icon=folder
 Terminal=false
 Type=Application
 Categories=Utility;FileTools;
 StartupNotify=true
 StartupWMClass=com.marvinos.Files
 EOF
-chmod 0644 "${APP_DIR}/com.marvinos.Chat.desktop" "${APP_DIR}/com.marvinos.Files.desktop"
+cat > "${APP_DIR}/com.marvinos.Settings.desktop" <<'EOF'
+[Desktop Entry]
+Name=MarvinOS Settings
+Comment=Voice, wake word, GPUs, models, indexing, and snapshot schedule
+Exec=marvinos-settings
+Icon=marvinos-logo
+Terminal=false
+Type=Application
+Categories=Settings;
+Keywords=marvinos;voice;wake word;gpu;models;ollama;fleet;snapshot;indexing;search;
+StartupNotify=true
+StartupWMClass=com.marvinos.Settings
+EOF
+cat > "${APP_DIR}/com.marvinos.FleetControls.desktop" <<'EOF'
+[Desktop Entry]
+Name=Fleet Controls
+Comment=Start, join, invite, and manage a MarvinOS Fleet Group
+Exec=marvinos-fleet-controls
+Icon=marvinos-logo
+Terminal=false
+Type=Application
+Categories=Settings;Network;
+Keywords=marvinos;fleet;gpu;invite;join;
+StartupNotify=true
+StartupWMClass=com.marvinos.FleetControls
+EOF
+cat > "${APP_DIR}/com.marvinos.Vision.desktop" <<'EOF'
+[Desktop Entry]
+Name=MarvinOS Vision
+Comment=Name unknown people and objects from photo clusters
+Exec=marvinos-vision
+Icon=camera-photo
+Terminal=false
+Type=Application
+Categories=Graphics;Photography;
+Keywords=marvinos;vision;people;faces;objects;
+StartupNotify=true
+StartupWMClass=com.marvinos.Vision
+EOF
+chmod 0644 "${APP_DIR}/com.marvinos.Chat.desktop" "${APP_DIR}/com.marvinos.Files.desktop" "${APP_DIR}/com.marvinos.Settings.desktop" "${APP_DIR}/com.marvinos.FleetControls.desktop" "${APP_DIR}/com.marvinos.Vision.desktop"
 
 # --- Full stack under /opt/marvinos (native systemd) ---
 copy_tree() {
@@ -144,6 +237,8 @@ install -m 0644 "${ROOT}/readme.MD" "${OPT_DIR}/"
 
 install -m 0755 "${ROOT}/setup.sh" "${OPT_DIR}/setup.sh"
 install -m 0755 "${ROOT}/purge-index.sh" "${OPT_DIR}/purge-index.sh"
+# Snapshot units are installed by marvinos-setup. Force setup on upgrade only
+# when those units are still missing; lived-in hosts already have them.
 
 mkdir -p "${STAGE}/opt/MarvinOS_Data"
 cat > "${STAGE}/opt/MarvinOS_Data/README" <<'EOF'
@@ -196,6 +291,11 @@ chmod 0755 "${BIN_DIR}/marvinos-restore-nvidia-driver"
 chmod 0755 "${OPT_DIR}/native/bin/restore-nvidia-driver.sh" 2>/dev/null || true
 chmod 0755 "${OPT_DIR}/native/bin/ensure-nvidia-driver.sh" 2>/dev/null || true
 chmod 0755 "${OPT_DIR}/native/bin/grant-desktop-on-login.sh" 2>/dev/null || true
+chmod 0755 "${OPT_DIR}/native/bin/run-snapshot.sh" 2>/dev/null || true
+chmod 0755 "${OPT_DIR}/native/bin/marvinos-snapshot-rescue" 2>/dev/null || true
+chmod 0755 "${OPT_DIR}/native/bin/pre-update-snapshot" 2>/dev/null || true
+install -d -m 0755 "${STAGE}/usr/lib/marvinos"
+install -m 0755 "${ROOT}/native/bin/pre-update-snapshot" "${STAGE}/usr/lib/marvinos/pre-update-snapshot"
 # PAM profile: grant File API access on interactive login (new users included).
 install -d -m 0755 "${STAGE}/usr/share/pam-configs"
 install -m 0644 "${ROOT}/packaging/marvinos-desktop/pam-configs/marvinos-desktop" \
@@ -211,6 +311,8 @@ install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/sources.list.d/marvinos-
 install -d -m 0755 "${STAGE}/etc/apt/apt.conf.d"
 install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/apt.conf.d/51marvinos-aifs" \
   "${STAGE}/etc/apt/apt.conf.d/51marvinos-aifs"
+install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/apt.conf.d/52marvinos-pre-update" \
+  "${STAGE}/etc/apt/apt.conf.d/52marvinos-pre-update"
 install -d -m 0755 "${STAGE}/etc/apt/preferences.d"
 install -m 0644 "${ROOT}/packaging/marvinos-desktop/apt/preferences.d/marvinos-aifs" \
   "${STAGE}/etc/apt/preferences.d/marvinos-aifs"
@@ -329,7 +431,7 @@ Force a mode:
   sudo MARVINOS_FORCE_DEVICE=cpu marvinos-setup
   sudo MARVINOS_FORCE_DEVICE=gpu marvinos-setup
 
-Desktop apps: marvinos-chat, marvinos-files (localhost multi-port APIs).
+Desktop apps: marvinos-chat, marvinos-files, marvinos-settings, marvinos-fleet-controls (localhost multi-port APIs).
 
 Debug helpers:
 
@@ -360,8 +462,8 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: MarvinOS Lab <marvinos@localhost>
 Installed-Size: ${INSTALLED_SIZE}
-Depends: acl, python3, python3-gi, python3-numpy, python3-venv, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, wireplumber, pulseaudio-utils, mpv, ffmpeg, espeak-ng, imagemagick, rsync, curl, ca-certificates, openssl, zstd, sudo, pciutils, iproute2, psmisc, kmod, libpam0g, procps, smartmontools, antiword, libimage-exiftool-perl, mokutil
-Recommends: gnome-shell, dkms, build-essential
+Depends: acl, python3, python3-gi, python3-numpy, python3-venv, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, wireplumber, pulseaudio-utils, mpv, ffmpeg, espeak-ng, imagemagick, rsync, curl, ca-certificates, openssl, zstd, btrfs-progs, sudo, pciutils, iproute2, psmisc, kmod, libpam0g, procps, smartmontools, antiword, libimage-exiftool-perl, mokutil, util-linux, cryptsetup, efibootmgr
+Recommends: gnome-shell, python3-nautilus, dkms, build-essential, libnotify-bin
 Suggests: nvidia-driver, ollama
 Description: MarvinOS Chat/Files clients and native stack
  Installs GNOME desktop clients plus MarvinOS sources under /opt/marvinos.
@@ -373,6 +475,7 @@ EOF
 cat > "${DEBIAN_DIR}/conffiles" <<'EOF'
 /etc/apt/sources.list.d/marvinos-aifs.list
 /etc/apt/apt.conf.d/51marvinos-aifs
+/etc/apt/apt.conf.d/52marvinos-pre-update
 /etc/apt/preferences.d/marvinos-aifs
 EOF
 
@@ -414,10 +517,27 @@ if [ -x /opt/marvinos/native/bin/check-luks.sh ]; then
   /bin/bash /opt/marvinos/native/bin/check-luks.sh || true
 fi
 
+# Gateway runs as marvinos and must write indexer SQLite/WAL files. Re-apply the
+# root:marvinos modes plus the marvinos write ACL on every install/upgrade.
+if [ -x /opt/marvinos/native/bin/migrate-db-to-varlib.sh ] && [ -d /var/lib/marvinos/indexer ]; then
+  /bin/bash /opt/marvinos/native/bin/migrate-db-to-varlib.sh --perms-only || \
+    echo "marvinos-desktop: indexer database permission refresh failed" >&2
+fi
+
 # Enable interactive-login desktop grants (users created after setup).
 if [ -f /usr/share/pam-configs/marvinos-desktop ] && command -v pam-auth-update >/dev/null 2>&1; then
   pam-auth-update --package --force marvinos-desktop >/dev/null 2>&1 || \
     pam-auth-update --package marvinos-desktop >/dev/null 2>&1 || true
+fi
+
+# Drop leftover pairwise pairing records and GPU links. Fleet Group membership stays.
+if [ -x /opt/marvinos/native/.venv/bin/python ]; then
+  /opt/marvinos/native/.venv/bin/python - <<'PY' >/dev/null 2>&1 || true
+import sys
+sys.path.insert(0, "/opt/marvinos/services/common")
+from marvinos_common.peer_links import purge_pairwise_leftovers
+purge_pairwise_leftovers()
+PY
 fi
 
 # $2 is set on upgrade (previous version). Reload already-running stack units so
@@ -427,6 +547,17 @@ fi
 # fully configured without that ISO marker. Restart the services themselves;
 # try-restart of marvinos.target does not restart WantedBy units that lack PartOf=.
 if [ -n "${2:-}" ]; then
+  # Refresh units that setup already installed so capability and service
+  # contract changes take effect on upgrade without a full setup pass.
+  if [ -d /opt/marvinos/native/systemd ] && [ -d /etc/systemd/system ]; then
+    for unit in /opt/marvinos/native/systemd/*.service /opt/marvinos/native/systemd/*.timer /opt/marvinos/native/systemd/*.target; do
+      [ -f "$unit" ] || continue
+      base=$(basename "$unit")
+      if [ -f "/etc/systemd/system/$base" ]; then
+        cp -a --remove-destination "$unit" "/etc/systemd/system/$base" || true
+      fi
+    done
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl try-restart \
@@ -439,7 +570,14 @@ if [ -n "${2:-}" ]; then
   fi
   # Maintainers: touch /var/lib/marvinos/needs-setup-after-upgrade or ship
   # /opt/marvinos/NEED_SETUP_ON_UPGRADE to force marvinos-setup after apt upgrade.
+  need_setup=0
   if [ -f /var/lib/marvinos/needs-setup-after-upgrade ] || [ -f /opt/marvinos/NEED_SETUP_ON_UPGRADE ]; then
+    need_setup=1
+  fi
+  if [ ! -f /etc/systemd/system/marvinos-snapshot.timer ] || [ ! -f /etc/systemd/system/marvinos-snapshot.service ]; then
+    need_setup=1
+  fi
+  if [ "${need_setup}" = "1" ]; then
     echo "marvinos-desktop: setup required after upgrade — running marvinos-setup -y" >&2
     if [ -x /usr/bin/marvinos-setup ]; then
       /usr/bin/marvinos-setup -y || echo "marvinos-desktop: marvinos-setup exited $? (see logs)" >&2
@@ -451,7 +589,7 @@ fi
 if [ -z "${2:-}" ]; then
 cat <<'MSG'
 
-MarvinOS desktop clients are installed (marvinos-chat, marvinos-files).
+MarvinOS desktop clients are installed (marvinos-chat, marvinos-files, marvinos-settings, marvinos-fleet-controls).
 
 To configure and start the native File Intelligence stack (GPU-aware Whisper):
 

@@ -1,6 +1,6 @@
 """MarvinOS Peer Gateway — authenticated HTTPS proxy with fair-share GPU admission.
 
-Paired thin clients authenticate with a revocable per-peer bearer token and get:
+Fleet Group members authenticate with a revocable host bearer token and get:
   - /peer/status      -> GPU load, loaded models, slot/fair-share view
   - /peer/ollama/*    -> local Ollama (admission-controlled for generate/chat/embed)
   - /peer/qdrant/*    -> local Qdrant, restricted to the peer's collection
@@ -50,6 +50,8 @@ from marvinos_common.local_auth import (  # noqa: E402
     load_local_api_token,
     token_matches,
 )
+from marvinos_common.access import path_is_foreign_home  # noqa: E402
+from marvinos_common.peercred import file_api_sock_path  # noqa: E402
 
 PEERS_FILE = Path(os.environ.get("MARVINOS_PEERS_FILE", "/etc/marvinos/peers.json"))
 TLS_CERT_FILE = Path(os.environ.get("MARVINOS_PEER_TLS_CERT", "/etc/marvinos/peer-tls/cert.pem"))
@@ -176,7 +178,13 @@ def _save_state(data: dict[str, Any]) -> None:
     PEERS_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = PEERS_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
+    os.chmod(tmp, 0o660)
+    try:
+        import grp
+
+        os.chown(tmp, 0, grp.getgrnam("marvinos").gr_gid)
+    except Exception:
+        pass
     tmp.replace(PEERS_FILE)
 
 
@@ -193,29 +201,25 @@ def _extract_token(request: Request) -> str:
 
 def _authenticate_peer(request: Request) -> dict[str, Any]:
     token = _extract_token(request)
+    if _is_loopback_client(request):
+        expected = load_local_api_token()
+        provided = (request.headers.get(TOKEN_HEADER) or "").strip() or token
+        if expected and token_matches(provided, expected):
+            node = fleet_roster.load_node() or {}
+            return {
+                "peer_id": str(node.get("node_id") or _local_node_key()),
+                "node_id": str(node.get("node_id") or _local_node_key()),
+                "name": str(node.get("name") or socket.gethostname()),
+                "role": str(node.get("role") or "thick"),
+                "collection": str(node.get("collection") or ""),
+                "fleet_auth": True,
+            }
     if not token:
         raise HTTPException(status_code=401, detail="Missing peer credentials")
-    # 1. Fast path: verify against the locally signed Fleet Roster (active members).
     fleet_member = fleet_roster.authenticate_fleet_token(token)
     if fleet_member is not None:
         return fleet_member
-    # 2. Backward-compatible fallback: pairwise peers.json.
-    digest = _hash_token(token)
-    with _LOCK:
-        state = _load_state()
-        for peer_id, rec in (state.get("peers") or {}).items():
-            if not isinstance(rec, dict) or rec.get("revoked"):
-                continue
-            if secrets.compare_digest(str(rec.get("token_sha256") or ""), digest):
-                rec["last_seen"] = _utc_now()
-                try:
-                    _save_state(state)
-                except OSError:
-                    pass
-                out = dict(rec)
-                out["peer_id"] = peer_id
-                return out
-    raise HTTPException(status_code=403, detail="Invalid or revoked peer token")
+    raise HTTPException(status_code=403, detail="Fleet host token required")
 
 
 def _normalize_role(raw: str | None) -> str:
@@ -257,27 +261,8 @@ class FairShareAccountant:
             self._last_active[peer_id] = time.time()
 
     def _active_peer_ids_unlocked(self, now: float) -> list[str]:
-        state = _load_state()
         active: list[str] = []
-        # Pairwise peers.json admissions.
-        for peer_id, rec in (state.get("peers") or {}).items():
-            if not isinstance(rec, dict) or rec.get("revoked"):
-                continue
-            last = self._last_active.get(peer_id)
-            if last is None:
-                # fall back to peers.json last_seen
-                try:
-                    ts = str(rec.get("last_seen") or "")
-                    if ts:
-                        last = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
-                except Exception:
-                    last = None
-            if last is not None and (now - last) <= ACTIVE_PEER_WINDOW_SEC:
-                active.append(peer_id)
-            elif peer_id in self._in_flight and any(self._in_flight[peer_id].values()):
-                active.append(peer_id)
         # Fleet roster members (thick + thin) that recently touched this gateway.
-        # Without this, fair-share denominators under-count fleet-only clients.
         try:
             for m in fleet_roster.load_members(active_only=True):
                 peer_id = str(m.get("node_id") or "").strip()
@@ -450,11 +435,6 @@ def _ollama_loaded_models() -> list[dict[str, Any]]:
             }
         )
     return models
-
-
-class PairRequest(BaseModel):
-    code: str
-    client_hostname: str | None = None
 
 
 class FleetJoinRequest(BaseModel):
@@ -653,6 +633,12 @@ app = FastAPI(title="MarvinOS Peer Gateway")
 
 @app.on_event("startup")
 def _on_startup() -> None:
+    try:
+        from marvinos_common.peer_links import purge_pairwise_leftovers
+
+        purge_pairwise_leftovers()
+    except Exception:
+        pass
     _ensure_roster_sync_thread()
 
 
@@ -721,6 +707,138 @@ def peer_admin_status(request: Request) -> dict[str, Any]:
         "rag_concurrency": _local_rag_concurrency(),
         **_host_telemetry(),
     }
+
+
+def _require_fleet_snapshot_peer(request: Request) -> dict[str, Any]:
+    if not fleet_roster.is_fleet_member():
+        raise HTTPException(status_code=403, detail="Snapshot transfer requires Fleet Group membership")
+    token = _extract_token(request)
+    member = fleet_roster.authenticate_fleet_token(token) if token else None
+    if member is None:
+        raise HTTPException(status_code=403, detail="Snapshot transfer requires a Fleet Group member token")
+    return member
+
+
+def _file_api_request(method: str, path: str, *, timeout: float, json_body: dict[str, Any] | None = None) -> httpx.Response:
+    token = load_local_api_token()
+    if not token:
+        raise HTTPException(status_code=503, detail="Local API token is not configured")
+    transport = httpx.HTTPTransport(uds=file_api_sock_path())
+    with httpx.Client(transport=transport, timeout=timeout) as client:
+        return client.request(
+            method,
+            f"http://localhost{path}",
+            headers={TOKEN_HEADER: token},
+            json=json_body,
+        )
+
+
+@app.get("/peer/models")
+def peer_models(request: Request) -> dict[str, Any]:
+    _require_fleet_snapshot_peer(request)
+    response = _file_api_request("GET", "/ops/models/receive-status", timeout=30.0)
+    if response.status_code != 200:
+        raise HTTPException(status_code=502, detail=response.text or "Model list failed")
+    return response.json()
+
+
+@app.post("/peer/models/pull")
+async def peer_models_pull(request: Request) -> dict[str, Any]:
+    _require_fleet_snapshot_peer(request)
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Model pull needs a JSON body") from exc
+    response = _file_api_request(
+        "POST",
+        "/ops/models/receive-pull",
+        timeout=900.0,
+        json_body=body if isinstance(body, dict) else {},
+    )
+    if response.status_code != 200:
+        raise HTTPException(status_code=response.status_code, detail=response.text or "Model pull failed")
+    return response.json()
+
+
+@app.post("/peer/models/apply")
+async def peer_models_apply(request: Request) -> dict[str, Any]:
+    _require_fleet_snapshot_peer(request)
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Model apply needs a JSON body") from exc
+    response = _file_api_request(
+        "POST",
+        "/ops/models/receive-apply",
+        timeout=900.0,
+        json_body=body if isinstance(body, dict) else {},
+    )
+    if response.status_code != 200:
+        raise HTTPException(status_code=response.status_code, detail=response.text or "Model apply failed")
+    return response.json()
+
+
+@app.get("/peer/snapshots/capability")
+def peer_snapshot_capability(request: Request) -> dict[str, Any]:
+    _require_fleet_snapshot_peer(request)
+    response = _file_api_request("GET", "/ops/snapshots/receive-capability", timeout=30.0)
+    if response.status_code != 200:
+        raise HTTPException(status_code=502, detail=response.text or "Snapshot capability check failed")
+    payload = response.json()
+    from marvinos_common.snapshot_transfer import require_pq_transport
+    from marvinos_common.snapshots import SnapshotError
+
+    try:
+        require_pq_transport()
+    except SnapshotError as exc:
+        payload["can_receive"] = False
+        payload["reason"] = str(exc)
+    return payload
+
+
+@app.post("/peer/snapshots/receive")
+async def peer_snapshot_receive(request: Request) -> dict[str, Any]:
+    _require_fleet_snapshot_peer(request)
+    from marvinos_common.snapshot_transfer import INCOMING_DIR, require_pq_transport
+    from marvinos_common.snapshots import SnapshotError
+
+    try:
+        require_pq_transport()
+    except SnapshotError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    capability = _file_api_request("GET", "/ops/snapshots/receive-capability", timeout=30.0)
+    if capability.status_code != 200:
+        raise HTTPException(status_code=502, detail="Snapshot capability check failed")
+    cap = capability.json()
+    if not cap.get("can_receive"):
+        raise HTTPException(status_code=403, detail=cap.get("reason") or "This host cannot receive snapshots")
+    INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(INCOMING_DIR, 0o770)
+    except OSError:
+        pass
+    dest = INCOMING_DIR / f"recv-{secrets.token_hex(8)}.tar"
+    try:
+        with dest.open("wb") as fh:
+            async for chunk in request.stream():
+                fh.write(chunk)
+        applied = _file_api_request(
+            "POST",
+            "/ops/snapshots/receive-apply",
+            timeout=24 * 3600,
+            json_body={"path": str(dest)},
+        )
+    finally:
+        if dest.exists():
+            dest.unlink(missing_ok=True)
+    if applied.status_code != 200:
+        detail = applied.text
+        try:
+            detail = applied.json().get("detail") or detail
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail=detail or "Snapshot receive failed")
+    return applied.json()
 
 
 @app.get("/peer/status")
@@ -835,13 +953,13 @@ def fleet_join(req: FleetJoinRequest, request: Request) -> dict[str, Any]:
                 codes.pop(k, None)
         entry = codes.pop(code, None)
         _save_state(state)
-    if not entry:
+    if not entry or not entry.get("fleet_invite"):
         _record_join_failure(client_key)
         raise HTTPException(status_code=403, detail="Invalid or expired invite code")
 
-    pinned_role = str(entry.get("role") or "").strip().lower()
+    # Invite codes are not pinned to a role. The joining host reports thin or thick.
     req_role = (req.role or "thin").strip().lower()
-    role = pinned_role if pinned_role in {"thick", "thin"} else (req_role if req_role in {"thick", "thin"} else "thin")
+    role = req_role if req_role in {"thick", "thin"} else "thin"
     if role == "thick" and not (req.url or "").strip():
         raise HTTPException(status_code=400, detail="Thick node join requires gateway URL")
 
@@ -1000,26 +1118,30 @@ def peer_hash_lookup(sha256: str, request: Request, parts: str = "text,rag,visio
                     result["found"] = True
 
             if "vision" in want and "vision" not in result:
-                row = conn.execute(
+                rows = conn.execute(
                     """
                     SELECT image_description, summary, tags, fact_card, vision_prompt_version
                     FROM files
                     WHERE deleted = 0 AND parent_id IS NULL AND sha256 = ?
                       AND image_description IS NOT NULL AND image_description != ''
                     ORDER BY COALESCE(hidden_duplicate, 0) ASC, updated_at DESC, id ASC
-                    LIMIT 1
+                    LIMIT 20
                     """,
                     (digest,),
-                ).fetchone()
-                if row:
-                    result["vision"] = {
-                        "image_description": row["image_description"],
-                        "summary": row["summary"],
-                        "tags": row["tags"],
-                        "fact_card": row["fact_card"],
-                        "vision_prompt_version": row["vision_prompt_version"],
-                    }
-                    result["found"] = True
+                ).fetchall()
+                from marvinos_common.vision_text import is_real_vision_description
+
+                for row in rows:
+                    if is_real_vision_description(row["image_description"]):
+                        result["vision"] = {
+                            "image_description": row["image_description"],
+                            "summary": row["summary"],
+                            "tags": row["tags"],
+                            "fact_card": row["fact_card"],
+                            "vision_prompt_version": row["vision_prompt_version"],
+                        }
+                        result["found"] = True
+                        break
 
             if "rag" in want and "rag" not in result and db_path == LOCAL_FSI_DB:
                 rag_payload = _lookup_local_rag_vectors(conn, digest)
@@ -1130,58 +1252,6 @@ def _lookup_local_rag_vectors(conn: Any, digest: str) -> dict[str, Any] | None:
     except Exception:
         pass
     return None
-
-
-@app.post("/peer/pair")
-def pair_peer(req: PairRequest, request: Request) -> dict[str, Any]:
-    client_key = _join_client_key(request)
-    if _join_rate_limited(client_key):
-        raise HTTPException(
-            status_code=429,
-            detail="Too many failed pairing attempts; try again later",
-        )
-    code = (req.code or "").strip().upper()
-    if not code:
-        _record_join_failure(client_key)
-        raise HTTPException(status_code=400, detail="Pairing code required")
-    now_ts = time.time()
-    with _LOCK:
-        state = _load_state()
-        codes = state.get("pair_codes") or {}
-        for k in list(codes.keys()):
-            if float((codes.get(k) or {}).get("expires_ts") or 0) < now_ts:
-                codes.pop(k, None)
-        entry = codes.pop(code, None)
-        if not entry:
-            _save_state(state)
-            _record_join_failure(client_key)
-            raise HTTPException(status_code=403, detail="Invalid or expired pairing code")
-
-        peer_id = str(entry.get("peer_id") or secrets.token_hex(6))
-        name = str(entry.get("name") or req.client_hostname or peer_id)
-        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", peer_id)[:32]
-        collection = f"marvinos_files_{safe_id}"
-        token = secrets.token_urlsafe(32)
-        state.setdefault("peers", {})[peer_id] = {
-            "name": name,
-            "client_hostname": (req.client_hostname or "").strip(),
-            "token_sha256": _hash_token(token),
-            "collection": collection,
-            "created_at": _utc_now(),
-            "last_seen": _utc_now(),
-            "revoked": False,
-        }
-        _save_state(state)
-
-    return {
-        "peer_id": peer_id,
-        "name": name,
-        "token": token,
-        "collection": collection,
-        "provider_hostname": socket.gethostname(),
-        "cert_sha256": _cert_fingerprint(),
-        "slot_limits": SLOT_LIMITS,
-    }
 
 
 async def _proxy(
@@ -1371,14 +1441,64 @@ async def proxy_qdrant(subpath: str, request: Request) -> Response:
 # ---------------------------------------------------------------------------
 
 
-def _require_thick_peer(request: Request) -> dict[str, Any]:
+def _require_fleet_sync_peer(request: Request) -> dict[str, Any]:
+    """Fleet host token only. Pairwise peers.json is not accepted on sync routes."""
     if _is_loopback_client(request):
         _require_local_api_token(request)
-        return {"peer_id": _local_node_key(), "role": "thick", "fleet_auth": True}
-    peer = _authenticate_peer(request)
-    if peer.get("fleet_auth") and str(peer.get("role") or "") != "thick":
+        return {
+            "peer_id": _local_node_key(),
+            "node_id": _local_node_key(),
+            "role": "thick",
+            "fleet_auth": True,
+        }
+    token = _extract_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing peer credentials")
+    member = fleet_roster.authenticate_fleet_token(token)
+    if member is None:
+        raise HTTPException(status_code=403, detail="Fleet host token required")
+    return member
+
+
+def _require_thick_fleet_sync_peer(request: Request) -> dict[str, Any]:
+    peer = _require_fleet_sync_peer(request)
+    if str(peer.get("role") or "") != "thick":
         raise HTTPException(status_code=403, detail="Thick fleet member required")
     return peer
+
+
+def _sync_caller_node_id(peer: dict[str, Any]) -> str:
+    return fleet_sync_state.safe_id(str(peer.get("node_id") or peer.get("peer_id") or ""))
+
+
+def _sql_cursor_for_node(node_id: str) -> dict[str, int]:
+    sid = fleet_sync_state.safe_id(node_id)
+    if not sid:
+        return {"seq": 0, "after_id": 0}
+    db_path = _resolve_db_for_node(sid)
+    if db_path is None:
+        return {"seq": 0, "after_id": 0}
+    seq, after_id, _rows = _db_cursor_and_rows(db_path)
+    return {"seq": seq, "after_id": after_id}
+
+
+def _full_sql_watermark_map() -> dict[str, dict[str, int]]:
+    me = _local_node_key()
+    sql_map: dict[str, dict[str, int]] = {}
+    mseq, mid, rows_cnt = _db_cursor_and_rows(LOCAL_FSI_DB)
+    try:
+        local_sz = LOCAL_FSI_DB.stat().st_size if LOCAL_FSI_DB.is_file() else 0
+    except OSError:
+        local_sz = 0
+    sql_map[me] = {"seq": mseq, "after_id": mid, "rows": rows_cnt, "size_bytes": local_sz}
+    for nid, rpath in fleet_sync_state.list_replica_dbs():
+        s, i, c = _db_cursor_and_rows(rpath)
+        try:
+            rsz = rpath.stat().st_size if rpath.is_file() else 0
+        except OSError:
+            rsz = 0
+        sql_map[nid] = {"seq": s, "after_id": i, "rows": c, "size_bytes": rsz}
+    return sql_map
 
 
 def _resolve_db_for_node(node_id: str) -> Path | None:
@@ -1427,29 +1547,20 @@ def _qdrant_collections_info() -> dict[str, dict[str, Any]]:
 
 @app.get("/peer/sync/watermarks")
 def peer_sync_watermarks(request: Request) -> dict[str, Any]:
-    if _is_loopback_client(request):
-        _require_local_api_token(request)
-    else:
-        _authenticate_peer(request)
+    peer = _require_fleet_sync_peer(request)
     me = _local_node_key()
-    sql_map: dict[str, dict[str, int]] = {}
-    mseq, mid, rows_cnt = _db_cursor_and_rows(LOCAL_FSI_DB)
-    try:
-        local_sz = LOCAL_FSI_DB.stat().st_size if LOCAL_FSI_DB.is_file() else 0
-    except OSError:
-        local_sz = 0
-    sql_map[me] = {"seq": mseq, "after_id": mid, "rows": rows_cnt, "size_bytes": local_sz}
-    for nid, rpath in fleet_sync_state.list_replica_dbs():
-        s, i, c = _db_cursor_and_rows(rpath)
-        try:
-            rsz = rpath.stat().st_size if rpath.is_file() else 0
-        except OSError:
-            rsz = 0
-        sql_map[nid] = {"seq": s, "after_id": i, "rows": c, "size_bytes": rsz}
+    if str(peer.get("role") or "") != "thick":
+        caller_nid = _sync_caller_node_id(peer)
+        sql_map = {caller_nid: _sql_cursor_for_node(caller_nid)} if caller_nid else {}
+        return {
+            "node_id": me,
+            "sql": sql_map,
+            "time": _utc_now(),
+        }
     return {
         "node_id": me,
         "hostname": socket.gethostname(),
-        "sql": sql_map,
+        "sql": _full_sql_watermark_map(),
         "rag": _qdrant_collections_info(),
         "time": _utc_now(),
     }
@@ -1463,7 +1574,7 @@ def peer_sync_sql_delta(
     after_id: int = 0,
     limit: int = 200,
 ) -> dict[str, Any]:
-    _require_thick_peer(request)
+    _require_thick_fleet_sync_peer(request)
     db_path = _resolve_db_for_node(node_id)
     if db_path is None:
         raise HTTPException(status_code=404, detail=f"No SQL database for node '{node_id}'")
@@ -1490,7 +1601,7 @@ def peer_sync_sql_snapshot(node_id: str, request: Request) -> Response:
     import sqlite3
     import tempfile
 
-    _require_thick_peer(request)
+    _require_thick_fleet_sync_peer(request)
     db_path = _resolve_db_for_node(node_id)
     if db_path is None:
         raise HTTPException(status_code=404, detail=f"No SQL database for node '{node_id}'")
@@ -1561,13 +1672,15 @@ class SqlPushRequest(BaseModel):
 @app.post("/peer/sync/sql/push")
 def peer_sync_sql_push(req: SqlPushRequest, request: Request) -> dict[str, Any]:
     """Accept bounded SQLite delta rows from a thin client into its thick replica."""
-    peer = _authenticate_peer(request)
+    peer = _require_fleet_sync_peer(request)
     target_nid = fleet_sync_state.safe_id(req.node_id)
     if not target_nid:
         raise HTTPException(status_code=400, detail="Valid node_id required")
-    caller_role = str(peer.get("role") or "thin")
-    caller_nid = fleet_sync_state.safe_id(str(peer.get("peer_id") or ""))
-    if caller_role != "thick" and caller_nid and target_nid != caller_nid:
+    caller_role = str(peer.get("role") or "")
+    caller_nid = _sync_caller_node_id(peer)
+    if caller_role != "thin":
+        raise HTTPException(status_code=403, detail="Only a thin fleet member may push SQL replica rows")
+    if not caller_nid or target_nid != caller_nid:
         raise HTTPException(status_code=403, detail="Thin node may only push its own SQL replica")
     if len(req.rows) > 500:
         raise HTTPException(status_code=400, detail="Batch exceeds 500-row limit")
@@ -1592,7 +1705,7 @@ def peer_sync_rag_deltas(
     limit: int = 50,
 ) -> dict[str, Any]:
     """Return RAG oplog changes since ``since_seq`` along with current vectors for upserts."""
-    _require_thick_peer(request)
+    _require_thick_fleet_sync_peer(request)
     col = (collection or "").strip()
     if not col.startswith("marvinos_"):
         raise HTTPException(status_code=400, detail="Only marvinos_* collections may sync")
@@ -1659,7 +1772,7 @@ def peer_sync_rag_scroll(
     limit: int = 64,
 ) -> dict[str, Any]:
     """Paginated Qdrant scroll for non-destructive additive merge and large-collection bootstrap."""
-    _require_thick_peer(request)
+    _require_thick_fleet_sync_peer(request)
     col = (collection or "").strip()
     if not col.startswith("marvinos_"):
         raise HTTPException(status_code=400, detail="Only marvinos_* collections may sync")
@@ -1697,7 +1810,7 @@ def peer_sync_rag_scroll(
 @app.get("/peer/sync/rag/{collection}/snapshot")
 async def peer_sync_rag_snapshot(collection: str, request: Request) -> Response:
     """Create and stream a native Qdrant collection snapshot, then delete the temp snapshot."""
-    _require_thick_peer(request)
+    _require_thick_fleet_sync_peer(request)
     col = (collection or "").strip()
     if not col.startswith("marvinos_"):
         raise HTTPException(status_code=400, detail="Only marvinos_* collections may sync")
@@ -1775,7 +1888,6 @@ def peer_fleet_search(
     lim = max(1, min(int(limit), 200))
     excl = fleet_sync_state.safe_id(exclude_node_id)
     user_clean = (user or "").strip()
-    user_prefix = f"/home/{user_clean}/" if user_clean else ""
 
     names_by_id: dict[str, str] = {}
     for m in fleet_roster.load_members(active_only=False):
@@ -1796,7 +1908,7 @@ def peer_fleet_search(
         try:
             r = FSIRepository(dbp)
             for rec, score in r.search_fts(query, limit=lim):
-                if user_prefix and rec.path.startswith("/home/") and not rec.path.startswith(user_prefix):
+                if user_clean and path_is_foreign_home(rec.path, user_clean):
                     continue
                 hits.append(
                     {

@@ -3,7 +3,11 @@
 How a **local application on the same MarvinOS host** can do what the MarvinOS
 Files app does: search, Ask, file detail, drive health, filesystem health,
 pause indexing, ops insights, failed queue, rebuilds, duplicates, directory
-setup, and Connection / GPU / peers.
+setup, Connection / GPU / peers, Chat sessions and Chat launch in
+[`file-api-chat.md`](file-api-chat.md), the model / vision / speech
+capability routes in [`file-api-capability.md`](file-api-capability.md),
+and people/object naming in [`file-api-vision.md`](file-api-vision.md).
+The full File API document list is in [`file-api.md`](file-api.md).
 
 Files (`desktop/gnome/files_app.py`) and the Web Console are clients of the
 File API (`services/file_api/main.py`). Apps should call that API. Do not scrape
@@ -29,7 +33,9 @@ Use the Unix socket:
 The calling OS user must be able to open the socket. Setup grants group
 `marvinos` plus POSIX ACLs on the socket and token to desktop users.
 Interactive logins refresh those grants through PAM via
-`native/bin/grant-desktop-on-login.sh`.
+`native/bin/grant-desktop-on-login.sh`. Users are resolved through NSS, so a
+directory account published by the host identity stack can receive the same
+grant after login.
 
 The native File API process binds the Unix socket only
 (`native/bin/run-file-api.sh`). Treat that socket as the application contract.
@@ -53,7 +59,7 @@ Query parameter `marvinos_token` is accepted **only** on:
 
 - `GET /files/{id}/content`
 - `GET /files/{id}/text`
-- `GET /files/by-path` (declared; see the shadowing note below)
+- `GET /files/by-path`
 
 Those exist so `<img>` / media tags can load bytes. Mutations and `/ops/*`
 reject query tokens.
@@ -229,7 +235,7 @@ the Unix-socket request. A direct socket client uses the File API paths below
 | Tier | Who | What |
 |---|---|---|
 | Public | Anyone who can open the socket | `/health`, `/config/public` |
-| Token | `marvinos` group + token | Status, load, workers; search/Ask/file reads for that OS user |
+| Token | `marvinos` group + token | Status, load, workers; search/Ask/Chat/file reads, `/chat/*`, `/llm/*`, `/web/*`, `/sanitize/*`, `/whisper/*`, and `/tts/*` for that OS user |
 | Admin | Token + admin group + token ACL | Pause, rebuild, failed queue, drive health, ops, exclusions, GPUs, peers |
 
 Search, Ask, open, and file reads stay scoped to files the calling user can
@@ -246,13 +252,23 @@ duplicate groups from the database without the per-path filter used by search.
 | Search | `GET /search` | Token + identity |
 | Ask prepare / clarify | `POST /ask/prepare` | Token + identity |
 | Ask | `POST /ask` or `POST /ask/stream` | Token + identity |
+| Chat health | `GET /chat/health` | Token + identity |
+| Chat session | `GET /chat/sessions`, `POST /chat/sessions`, `GET /chat/sessions/{id}`, `POST /chat/sessions/{id}/clear`, `DELETE /chat/sessions/{id}` | Token + identity |
+| Chat prepare / ask / stream | `/chat/sessions/{id}/prepare`, `/ask`, `/ask/stream` | Token + identity |
+| Chat one-shot ask | `POST /chat/ask` or `POST /chat/ask/stream` | Token + identity |
+| Chat search | `POST /chat/search` | Token + identity |
+| Launch Chat window | `POST /chat/launch` | Token + identity |
 | File metadata | `GET /files/{id}` | Token + identity + path ACL |
 | Thumbnail / bytes | `GET /files/{id}/content` | Token + identity + path ACL |
-| Lookup by path | `GET /files/by-path?path=` (currently shadowed; see note) | Token + identity + path ACL |
+| Lookup by path | `GET /files/by-path?path=` | Token + identity + path ACL |
 | Extracted text | `GET /files/{id}/text` | Token + identity + path ACL |
 | Similar files | `GET /files/{id}/similar-entities` | Token + identity + path ACL |
 | Open on host | `POST /open` | Token + identity + path ACL |
+| Show containing folder | `POST /reveal` | Token + identity + path ACL |
 | Reprocess one file | `POST /ops/reprocess` | Admin |
+| List Ollama models and role assignments | `GET /ops/models` | Admin |
+| Pull an Ollama model here and on the fleet | `POST /ops/models/pull` | Admin |
+| Assign a model to chat, RAG, vision, summary, or ranking | `POST /ops/models/apply` | Admin |
 | Pause / resume indexing | `POST /ops/indexing` | Admin |
 | Failed queue | `GET /ops/failed-queue` | Admin |
 | Failed queue retry | `POST /ops/failed-queue/reprocess` | Admin |
@@ -261,6 +277,12 @@ duplicate groups from the database without the per-path filter used by search.
 | Drive health | `GET /system/drive-health` | Admin |
 | Filesystem health scan status | `GET /ops/fs-health-scan` | Admin |
 | Start filesystem health scan | `POST /ops/fs-health-scan` | Admin |
+| Snapshot overview | `GET /ops/snapshots` | Admin |
+| Create snapshot | `POST /ops/snapshots` | Admin |
+| Delete snapshot | `DELETE /ops/snapshots/{id}` | Admin |
+| Prune snapshots | `POST /ops/snapshots/prune` | Admin |
+| Snapshot schedule | `GET/POST /ops/snapshots/config` | Admin |
+| Restore snapshot | `POST /ops/snapshots/{id}/restore` | Admin |
 | Silence one warning | `POST /system/drive-health/silence` | Admin |
 | Silence all warnings | `POST /system/drive-health/silence-all` | Admin |
 | Ops insights | `GET /system/ops-insights` | Admin |
@@ -275,7 +297,14 @@ duplicate groups from the database without the per-path filter used by search.
 | Local GPUs | `GET/POST /ops/ollama-gpus` | Admin |
 | Ollama endpoints | `GET/POST /ops/ollama-endpoints` | Admin |
 | Peer / fleet | `/ops/peer/*`, `/ops/fleet/*` | Admin |
-| Voice prefs | Local desktop / TTS config, not File API | — |
+| Voice prefs | Local desktop config (`desktop.json`); speech HTTP goes through File API | Token + identity |
+| Model health | `GET /llm/health` | Token + identity |
+| Chat / generate / embed | `POST /llm/chat`, `/llm/generate`, `/llm/embed` | Token + identity |
+| Vision / look at a file | `POST /llm/vision`, `POST /llm/look` | Token + identity; look also path ACL |
+| Transcribe | `POST /whisper/asr` | Token + identity |
+| Speak | `GET /tts/v1/voices`, `POST /tts/v1/audio/speech` | Token + identity |
+| Web research | `GET /web/health`, `POST /web/research` | Token + identity |
+| Sanitize text | `GET /sanitize/health`, `POST /sanitize` | Token + identity |
 | Similar by path or id | `POST /search/by-entities` | Token + identity + path ACL |
 
 Desktop Directory setup currently writes `exclusions.json` in the indexer
@@ -402,6 +431,38 @@ Useful body fields: `question`, `mode` (default `both`), `limit` (1–40,
 default 12), `reuse_paths`, `reuse_context`, `history` (`[{role, content}]`),
 `search_again`, `assistant_name`, `scope`.
 
+Files Ask uses `/ask`. Chat, the Web Console Chat view, and other apps that
+want conversation state use `/chat/*`. Those routes keep history and reused
+sources on File API, so the GTK Chat window does not need to be running.
+
+### Chat
+
+Create a session, prepare, then ask. Chat and the Web Console use the stream:
+
+```bash
+curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"both","scope":"local"}' \
+  'http://localhost/chat/sessions'
+
+curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"What invoices mention Acme?"}' \
+  'http://localhost/chat/sessions/<session-id>/prepare'
+
+curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"What invoices mention Acme?"}' \
+  'http://localhost/chat/sessions/<session-id>/ask/stream'
+```
+
+One-shot apps can call `POST /chat/ask` without a session. `POST /chat/search`
+is Chat search. `POST /chat/launch` starts or presents `marvinos-chat`.
+Request and response bodies, session lifetime, curl, and the desktop `Client`
+helpers are in [`file-api-chat.md`](file-api-chat.md).
+
+Remote browsers use the Web Console PAM session and `/api/file-api/chat/...`.
+
 ### File detail
 
 ```bash
@@ -428,11 +489,10 @@ curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
 token `marvinos_token` is allowed on `GET /files/{id}/content`,
 `GET /files/{id}/text`, and `GET /files/by-path`.
 
-`GET /files/by-path` is declared in File API, but FastAPI currently matches
-`GET /files/{file_id}` first, so `/files/by-path` returns `422` (`file_id`
-cannot parse `by-path`). Until that route order is fixed, look the file up
-with `GET /search` and then call `GET /files/{id}`. Files itself uses the
-numeric id from search results.
+`GET /files/by-path?path=` returns the enriched index record for that path.
+Pass `include_deleted=true` to include a record that was removed from the
+active index, and `include_text=true` to include extracted text
+(`max_chars` defaults to 20000).
 
 `GET /files/{id}/similar-entities` also accepts `kind=person|object`.
 `POST /search/by-entities` is the same lookup with JSON
@@ -558,6 +618,24 @@ On first indexer start, MarvinOS also scans `/home` once so newly planted
 help files enter RAG. Later boots rely on inotify. The marker is
 `/var/lib/marvinos/home-initial-scan.done`.
 
+### Local btrfs snapshots
+
+`GET /ops/snapshots` returns capability, schedule, space, generations, and
+the current create/restore operation. `POST /ops/snapshots` starts a
+generation: `/boot` and ESP archives, partition table, boot sectors, EFI boot
+variables, disk identity, and a LUKS header backup, then read-only snapshots of
+`@` and `@home`. Restore verifies checksums, takes a safety snapshot, and returns
+`reboot_required`. Non-btrfs roots report `capability.supported = false`.
+
+Live-media rescue does not use File API. Run `sudo marvinos-snapshot-rescue`
+from the ISO (or another rescue environment). It discovers the installed LUKS
+or btrfs disk, prompts for the passphrase on the live desktop when a graphical
+session is available, lists `@marvinos-snapshots/<id>/`, and restores the chosen
+generation onto the installed `@`, `@home`, `/boot`, and ESP. The passphrase is
+sent to `cryptsetup` exactly as typed, without a trailing newline.
+`--list --json`, `--restore ID --yes`, and `--device` are available
+for automation. Rescue never writes the live `/boot`.
+
 ### Drive health
 
 Disks that expose no SMART data (typical USB flash sticks) are omitted.
@@ -597,7 +675,8 @@ curl -sS --unix-socket "$SOCK" -H "x-marvinos-token: $TOKEN" \
 ```
 
 Only non-critical warning counters can be silenced. Failing assessments stay
-visible.
+visible. A runtime-bad-block count is a warning while SMART still passes, so
+it can be cleared until that counter rises.
 
 ### Ops insights
 
@@ -675,19 +754,37 @@ Peer / fleet (admin):
 | Action | Path |
 |---|---|
 | Status | `GET /ops/peer/status` |
-| Allow join | `POST /ops/peer/allow` `{name, host, ttl, port}` |
-| Join provider | `POST /ops/peer/join` `{provider, code, gpu_only, fingerprint, trust_first_use}` |
-| Use linked GPU | `POST /ops/peer/link/use` `{target, use_gpu}` |
-| Unlink | `POST /ops/peer/unlink` `{target}` |
-| Revoke | `POST /ops/peer/revoke` `{target}` |
+| Use fleet GPU | `POST /ops/peer/link/use` `{target, use_gpu}` |
+| Stop using fleet GPU | `POST /ops/peer/unlink` `{target}` |
 | Fleet init | `POST /ops/fleet/init` `{name, host, url, port, force}` |
-| Fleet invite | `POST /ops/fleet/invite` `{name, role, host, port, ttl}` |
-| Fleet join | `POST /ops/fleet/join` `{provider, code, role, url, name, fingerprint, trust_first_use}` |
+| Fleet invite | `POST /ops/fleet/invite` `{name, host, port, ttl}` |
+| Fleet join preview | `POST /ops/fleet/join/preview` `{provider}` |
+| Fleet join | `POST /ops/fleet/join` `{provider, code, fingerprint, trust_first_use}` |
 | Fleet revoke | `POST /ops/fleet/revoke` `{target}` |
 | Fleet sync | `POST /ops/fleet/sync` (empty body) |
 
 `GET /ops/llmworker/deploy.zip` downloads the remote LLMWorker bundle.
-`POST /ops/peer/allow` `ttl` is clamped to 60–3600 seconds.
+
+Join preview reads the other host’s `/peer/health` and returns `hostname`, `fqdn`, and `cert_sha256`. Join reports thin or thick from this host’s mode and fills a thick host’s own gateway URL automatically.
+
+### Models, vision, and speech
+
+Local apps call File API for the token engine and for Whisper/TTS. Do not open
+Ollama, `:9000`, or `:8000` from the app. Request and response bodies, curl,
+and the desktop `Client` helpers are in
+[`file-api-capability.md`](file-api-capability.md).
+
+Remote browsers use the Web Console PAM session and `/api/file-api/llm/...`,
+`/api/file-api/whisper/...`, `/api/file-api/tts/...`, `/api/file-api/web/...`,
+`/api/file-api/sanitize/...`, and `/api/file-api/chat/...`. The Web Console
+adds the local token and PAM identity. File API stays on the Unix socket.
+
+`/ask` is still the grounded file-question API. Chat, the Web Console Chat
+view, and other apps that want conversation state use `/chat/*`. Those routes
+work while the GTK Chat window is closed. `/chat/launch` starts or presents
+that window. How to call them: [`file-api-chat.md`](file-api-chat.md).
+`/llm/chat` is the shared model API for apps such as Voice Grammar.
+`/llm/look` describes one readable indexed file.
 
 ## Errors and retries
 
@@ -697,9 +794,7 @@ Peer / fleet (admin):
 - `403` on `/ops` or drive health means the OS user is not an authorized admin
   or is not granted the token ACL.
 - `403` on file routes means that user cannot read the path.
-- `422` on `GET /files/by-path` is the current FastAPI route-order shadowing
-  described above, not a missing file.
-- Drive health, Ask, search with ranking, and indexer stop/start need long
+- `404` on `GET /files/by-path` means that path has no matching index record.- Drive health, Ask, search with ranking, and indexer stop/start need long
   timeouts (60s–900s).
 - `GET /status` is cached for about 10 seconds.
 - Drive health without `refresh` may be cached for up to 90 seconds.
@@ -713,10 +808,18 @@ Peer / fleet (admin):
 - Put the token in query strings except the three media GET paths
 - Write indexer config files when an `/ops` route already exists
 - Call File API from another machine; this document covers local processes only
+- Open Ollama, Whisper, or TTS from an app when a File API capability route exists
+- Call `/llm/*`, `/whisper/*`, or `/tts/*` without the local token and desktop identity
 
 ## Source files
 
 - File API routes and auth middleware: `services/file_api/main.py`
+- Capability routes: `services/file_api/capability_api.py`
+- Chat routes: `services/file_api/chat_api.py`
+- Chat how-to: `docs/file-api-chat.md`
+- Token engine adapter: `services/common/marvinos_common/token_engine.py`
+- Capability how-to: `docs/file-api-capability.md`
+- File API document list: `docs/file-api.md`
 - Token helpers: `services/common/marvinos_common/local_auth.py`
 - Admin / path ACL: `services/common/marvinos_common/access.py`
 - Socket peercred: `services/common/marvinos_common/peercred.py`

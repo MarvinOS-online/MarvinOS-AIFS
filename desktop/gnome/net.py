@@ -176,14 +176,13 @@ class Client:
             return self.file_api_url, raw[len("/file-api") :]
         if raw == "/file-api":
             return self.file_api_url, "/"
-        if raw.startswith("/whisper/"):
-            return self.whisper_url, raw[len("/whisper") :]
-        if raw == "/whisper":
-            return self.whisper_url, "/"
+        if raw.startswith("/whisper/") or raw == "/whisper":
+            # Speech now goes through File API so fleet ranking and auth stay in one place.
+            return self.file_api_url, raw
         if raw.startswith("/speech/"):
-            return self.speech_url, raw[len("/speech") :]
+            return self.file_api_url, "/tts" + raw[len("/speech") :]
         if raw == "/speech":
-            return self.speech_url, "/"
+            return self.file_api_url, "/tts"
         # Bare file-api routes (callers may omit prefix).
         return self.file_api_url, raw
 
@@ -304,6 +303,44 @@ class Client:
         )
         return raw.decode("utf-8", "replace").strip()
 
+    def _whisper_audio(self, path: str, audio: bytes, filename: str = "speech.wav", fields: dict | None = None) -> dict:
+        boundary = "marvinos" + uuid.uuid4().hex
+        parts = []
+        for key, value in (fields or {}).items():
+            parts.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+                    f"{value}\r\n"
+                ).encode()
+            )
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="audio_file"; filename="{filename}"\r\n'
+                "Content-Type: audio/wav\r\n\r\n"
+            ).encode()
+            + audio
+            + b"\r\n"
+        )
+        body = b"".join(parts) + f"--{boundary}--\r\n".encode()
+        raw, _ctype = self.raw(
+            "POST",
+            path,
+            body,
+            f"multipart/form-data; boundary={boundary}",
+            timeout=60,
+            accept="application/json",
+        )
+        data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        return data if isinstance(data, dict) else {}
+
+    def identify_speaker(self, audio: bytes, filename: str = "speech.wav") -> dict:
+        return self._whisper_audio("/whisper/speaker/identify", audio, filename)
+
+    def enroll_speaker(self, name: str, audio: bytes, filename: str = "speech.wav") -> dict:
+        return self._whisper_audio("/whisper/speaker/enroll", audio, filename, fields={"name": name})
+
     def list_voices(self) -> dict:
         """Installed TTS voices: {"voices": [{id, label, engine, available}], "default": id}."""
         return self.request("GET", "/speech/v1/voices", timeout=15) or {}
@@ -344,12 +381,344 @@ class Client:
         )
         return raw
 
+    def chat_health(self) -> dict:
+        return self.request("GET", "/file-api/chat/health", timeout=10) or {}
+
+    def chat_session_create(
+        self,
+        *,
+        restrict_path: str | None = None,
+        assistant_name: str | None = None,
+        mode: str = "auto",
+        scope: str = "local",
+    ) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/chat/sessions",
+            json_body={
+                "restrict_path": restrict_path,
+                "assistant_name": assistant_name,
+                "mode": mode,
+                "scope": scope,
+            },
+            timeout=15,
+        ) or {}
+
+    def chat_session_list(self) -> dict:
+        return self.request("GET", "/file-api/chat/sessions", timeout=15) or {}
+
+    def chat_session_get(self, session_id: str) -> dict:
+        return self.request(
+            "GET",
+            f"/file-api/chat/sessions/{session_id}",
+            timeout=15,
+        ) or {}
+
+    def chat_session_utterance(self, session_id: str, content: str) -> dict:
+        return self.request(
+            "POST",
+            f"/file-api/chat/sessions/{session_id}/utterance",
+            json_body={"content": content},
+            timeout=15,
+        ) or {}
+
+    def chat_session_clear(self, session_id: str) -> dict:
+        return self.request(
+            "POST",
+            f"/file-api/chat/sessions/{session_id}/clear",
+            json_body={},
+            timeout=10,
+        ) or {}
+
+    def chat_session_delete(self, session_id: str) -> dict:
+        return self.request(
+            "DELETE",
+            f"/file-api/chat/sessions/{session_id}",
+            timeout=10,
+        ) or {}
+
+    def chat_launch(
+        self,
+        *,
+        ask_path: str | None = None,
+        diagnose_unit: str | None = None,
+        train_voice: bool = False,
+        question: str | None = None,
+    ) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/chat/launch",
+            json_body={
+                "ask_path": ask_path,
+                "diagnose_unit": diagnose_unit,
+                "train_voice": train_voice,
+                "question": question,
+            },
+            timeout=15,
+        ) or {}
+
+    def chat_search(
+        self,
+        query: str,
+        *,
+        mode: str = "both",
+        scope: str = "local",
+        limit: int = 25,
+        rank: bool = True,
+        restrict_path: str | None = None,
+        session_id: str | None = None,
+        timeout: float = 90,
+    ) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/chat/search",
+            json_body={
+                "query": query,
+                "mode": mode,
+                "scope": scope,
+                "limit": limit,
+                "rank": rank,
+                "build_context": True,
+                "restrict_path": restrict_path,
+                "session_id": session_id,
+            },
+            timeout=timeout,
+        ) or {}
+
+    def web_health(self) -> dict:
+        return self.request("GET", "/file-api/web/health", timeout=10) or {}
+
+    def web_research(self, query: str, *, max_pages: int = 3, timeout: float = 900) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/web/research",
+            json_body={"query": query, "max_pages": max_pages},
+            timeout=timeout,
+        ) or {}
+
+    def sanitize_health(self) -> dict:
+        return self.request("GET", "/file-api/sanitize/health", timeout=10) or {}
+
+    def sanitize(self, text: str = "", *, blob: str | None = None, timeout: float = 900) -> dict:
+        body: dict[str, str] = {}
+        if text or blob is None:
+            body["text"] = text
+        if blob is not None:
+            body["blob"] = blob
+        return self.request(
+            "POST",
+            "/file-api/sanitize",
+            json_body=body,
+            timeout=timeout,
+        ) or {}
+
+    def vision_clusters(
+        self,
+        kind: str,
+        *,
+        named: str = "unknown",
+        limit: int = 80,
+        offset: int = 0,
+    ) -> dict:
+        return self.request(
+            "GET",
+            "/file-api/vision/clusters",
+            query={"kind": kind, "named": named, "limit": limit, "offset": offset},
+            timeout=30,
+        ) or {}
+
+    def vision_cluster(self, entity_id: str) -> dict:
+        from urllib.parse import quote
+
+        return self.request(
+            "GET",
+            f"/file-api/vision/clusters/{quote(entity_id, safe='')}",
+            timeout=30,
+        ) or {}
+
+    def vision_overlaps(
+        self,
+        *,
+        named: str = "all",
+        limit: int = 80,
+        offset: int = 0,
+    ) -> dict:
+        return self.request(
+            "GET",
+            "/file-api/vision/overlaps",
+            query={"named": named, "limit": limit, "offset": offset},
+            timeout=30,
+        ) or {}
+
+    def vision_crop(self, detection_id: int, *, timeout: float = 20) -> bytes:
+        data, _ctype = self.bytes(
+            f"/file-api/vision/crops/{int(detection_id)}",
+            timeout=timeout,
+        )
+        return data
+
+    def vision_name(self, entity_id: str, name: str) -> dict:
+        from urllib.parse import quote
+
+        return self.request(
+            "POST",
+            f"/file-api/vision/clusters/{quote(entity_id, safe='')}/name",
+            json_body={"name": name},
+            timeout=60,
+        ) or {}
+
+    def vision_clear_name(self, entity_id: str) -> dict:
+        from urllib.parse import quote
+
+        return self.request(
+            "DELETE",
+            f"/file-api/vision/clusters/{quote(entity_id, safe='')}/name",
+            timeout=60,
+        ) or {}
+
+    def vision_folder(
+        self,
+        *,
+        entity_id: str = "",
+        entity_ids: list[str] | None = None,
+        open_folder: bool = True,
+    ) -> dict:
+        body: dict[str, Any] = {"open": open_folder}
+        if entity_id:
+            body["entity_id"] = entity_id
+        if entity_ids:
+            body["entity_ids"] = entity_ids
+        return self.request(
+            "POST",
+            "/file-api/vision/folder",
+            json_body=body,
+            timeout=60,
+        ) or {}
+
+    def vision_merge(self, entity_ids: list[str]) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/vision/merge",
+            json_body={"entity_ids": entity_ids},
+            timeout=180,
+        ) or {}
+
+    def vision_split(self, entity_id: str, detection_ids: list[int]) -> dict:
+        from urllib.parse import quote
+
+        return self.request(
+            "POST",
+            f"/file-api/vision/clusters/{quote(entity_id, safe='')}/split",
+            json_body={"detection_ids": detection_ids},
+            timeout=120,
+        ) or {}
+
+    def vision_trash(self, entity_id: str) -> dict:
+        from urllib.parse import quote
+
+        return self.request(
+            "POST",
+            f"/file-api/vision/clusters/{quote(entity_id, safe='')}/trash",
+            json_body={},
+            timeout=180,
+        ) or {}
+
+    def llm_health(self, role: str = "text") -> dict:
+        return self.request("GET", "/file-api/llm/health", query={"role": role}, timeout=20) or {}
+
+    def llm_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        role: str = "text",
+        model: str = "",
+        options: dict[str, Any] | None = None,
+        keep_alive: str = "15m",
+        timeout: float = 240,
+    ) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/llm/chat",
+            json_body={
+                "role": role,
+                "priority": "interactive",
+                "model": model,
+                "messages": messages,
+                "stream": False,
+                "keep_alive": keep_alive,
+                "options": options or {},
+            },
+            timeout=timeout,
+        ) or {}
+
+    def llm_generate(
+        self,
+        prompt: str,
+        *,
+        role: str = "text",
+        model: str = "",
+        system: str | None = None,
+        options: dict[str, Any] | None = None,
+        timeout: float = 240,
+    ) -> dict:
+        body: dict[str, Any] = {
+            "role": role,
+            "priority": "interactive",
+            "model": model,
+            "prompt": prompt,
+            "options": options or {},
+        }
+        if system:
+            body["system"] = system
+        return self.request(
+            "POST", "/file-api/llm/generate", json_body=body, timeout=timeout
+        ) or {}
+
+    def llm_embed(self, text: str, *, role: str = "rag", model: str = "", timeout: float = 120) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/llm/embed",
+            json_body={"role": role, "priority": "interactive", "model": model, "input": text},
+            timeout=timeout,
+        ) or {}
+
+    def llm_look(
+        self,
+        *,
+        file_id: int | None = None,
+        path: str | None = None,
+        question: str = "What is this file, and what is in it?",
+        timeout: float = 240,
+    ) -> dict:
+        body: dict[str, Any] = {"question": question}
+        if file_id is not None:
+            body["file_id"] = int(file_id)
+        if path:
+            body["path"] = path
+        return self.request(
+            "POST", "/file-api/llm/look", json_body=body, timeout=timeout
+        ) or {}
+
+    def llm_vision(
+        self,
+        images: list[str],
+        *,
+        question: str = "What is this file, and what is in it?",
+        timeout: float = 240,
+    ) -> dict:
+        return self.request(
+            "POST",
+            "/file-api/llm/vision",
+            json_body={"question": question, "images": images, "priority": "interactive"},
+            timeout=timeout,
+        ) or {}
+
     def request(
         self,
         method: str,
         path: str,
-        *,
         json_body: Any = None,
+        *,
         query: dict[str, Any] | None = None,
         timeout: float | None = 30,
     ) -> Any:

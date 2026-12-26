@@ -12,6 +12,7 @@
 # Nothing is deleted from the old location until the copy has been compared byte for byte.
 #
 #   sudo /opt/marvinos/native/bin/migrate-db-to-varlib.sh
+#   sudo /opt/marvinos/native/bin/migrate-db-to-varlib.sh --perms-only
 #   MARVINOS_DB_MIGRATE_RESTART=0   leave the services stopped (installer restarts them)
 set -euo pipefail
 
@@ -58,10 +59,20 @@ set_kv() {
 }
 
 harden_db_dir() {
+  # Keep the all-user index closed to accounts outside root/marvinos.
+  # Desktop users are often in group marvinos, so group stays read-only.
+  # The peer gateway runs as user marvinos and must write SQLite/WAL files;
+  # grant that one account write with an ACL instead of group write.
   install -d -o root -g marvinos -m 0750 "${NEW_DB_DIR}"
   chown -R root:marvinos "${NEW_DB_DIR}"
   find "${NEW_DB_DIR}" -type d -exec chmod 0750 {} +
   find "${NEW_DB_DIR}" -type f -exec chmod 0640 {} +
+  if ! command -v setfacl >/dev/null 2>&1; then
+    echo "ERROR: setfacl is required so the marvinos gateway can write indexer databases." >&2
+    exit 1
+  fi
+  find "${NEW_DB_DIR}" -type d -exec setfacl -m u:marvinos:rwx,d:u:marvinos:rwx,d:g::r-x,d:m::rwx,d:o::--- {} +
+  find "${NEW_DB_DIR}" -type f -exec setfacl -m u:marvinos:rw,m::rw {} +
 }
 
 update_env_files() {
@@ -73,6 +84,12 @@ update_env_files() {
 
 if ! id marvinos >/dev/null 2>&1; then
   useradd --system --home "${DATA_ROOT}" --shell /usr/sbin/nologin marvinos
+fi
+
+if [ "${1:-}" = "--perms-only" ]; then
+  echo "==> Re-applying indexer database permissions in ${NEW_DB_DIR}"
+  harden_db_dir
+  exit 0
 fi
 
 real_old="$(readlink -f "${OLD_DB_DIR}" 2>/dev/null || echo "${OLD_DB_DIR}")"
@@ -193,7 +210,7 @@ fi
 
 update_env_files
 
-echo "==> Databases now in ${NEW_DB_DIR} (root:marvinos, 0750/0640)"
+echo "==> Databases now in ${NEW_DB_DIR} (root:marvinos, 0750/0640, marvinos write ACL)"
 if [ "${RESTART}" = "1" ]; then
   if [ "${#was_active[@]}" -gt 0 ]; then
     systemctl daemon-reload

@@ -12,6 +12,7 @@ import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -21,8 +22,11 @@ import httpx
 from marvinos_common.ollama_client import is_loopback_url, normalize_ollama_url
 
 _CACHE_LOCK = threading.Lock()
-_STATUS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_CACHE_TTL_SEC = float(os.environ.get("MARVINOS_FLEET_STATUS_TTL", "4"))
+_STATUS_CACHE: dict[str, tuple[float, dict[str, Any], float]] = {}
+_CACHE_TTL_SEC = float(os.environ.get("MARVINOS_FLEET_STATUS_TTL", "15"))
+_FAIL_TTL_SEC = float(os.environ.get("MARVINOS_FLEET_STATUS_FAIL_TTL", "20"))
+_RANK_TIMEOUT_SEC = float(os.environ.get("MARVINOS_FLEET_RANK_TIMEOUT", "0.6"))
+_UNAVAILABLE = {"_marvinos_unavailable": True}
 
 
 def peer_gateway_base(ollama_url: str) -> str | None:
@@ -38,21 +42,17 @@ def is_peer_ollama_url(url: str) -> bool:
 
 
 def _auth_headers(url: str = "") -> dict[str, str]:
-    """Bearer for the gateway that ``url`` belongs to (per-link token, legacy env fallback)."""
+    """Bearer for the Fleet Group gateway that ``url`` belongs to."""
     from marvinos_common.peer_links import token_for_url
 
     token = token_for_url(url) if url else ""
     if not token:
         try:
-            from marvinos_common import secrets_store
+            from marvinos_common import fleet_roster
 
-            token = secrets_store.resolve_token(
-                inline=os.environ.get("MARVINOS_PEER_TOKEN"),
-                token_file=os.environ.get("MARVINOS_PEER_TOKEN_FILE"),
-                secret_name="peer-primary.token",
-            )
+            token = fleet_roster.my_fleet_token()
         except Exception:
-            token = os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
+            token = ""
     if not token:
         return {}
     return {"Authorization": f"Bearer {token}"}
@@ -64,15 +64,19 @@ def _get_cached(key: str) -> dict[str, Any] | None:
         hit = _STATUS_CACHE.get(key)
         if not hit:
             return None
-        ts, data = hit
-        if now - ts > _CACHE_TTL_SEC:
+        ts, data, ttl = hit
+        if now - ts > ttl:
             return None
         return data
 
 
-def _put_cached(key: str, data: dict[str, Any]) -> None:
+def _put_cached(key: str, data: dict[str, Any], *, ttl: float | None = None) -> None:
     with _CACHE_LOCK:
-        _STATUS_CACHE[key] = (time.time(), data)
+        _STATUS_CACHE[key] = (time.time(), data, _CACHE_TTL_SEC if ttl is None else float(ttl))
+
+
+def rank_timeout() -> float:
+    return max(0.2, float(_RANK_TIMEOUT_SEC))
 
 
 def fetch_peer_status(ollama_url: str, *, timeout: float = 3.0) -> dict[str, Any] | None:
@@ -81,6 +85,8 @@ def fetch_peer_status(ollama_url: str, *, timeout: float = 3.0) -> dict[str, Any
         return None
     cached = _get_cached(f"peer:{base}")
     if cached is not None:
+        if cached.get("_marvinos_unavailable"):
+            return None
         return cached
     from marvinos_common import fleet_roster
 
@@ -88,14 +94,37 @@ def fetch_peer_status(ollama_url: str, *, timeout: float = 3.0) -> dict[str, Any
         with httpx.Client(timeout=timeout, verify=fleet_roster.peer_ssl_verify(base)) as client:
             resp = client.get(f"{base}/peer/status", headers=_auth_headers(base))
             if resp.status_code != 200:
+                _put_cached(f"peer:{base}", dict(_UNAVAILABLE), ttl=_FAIL_TTL_SEC)
                 return None
             data = resp.json()
             if isinstance(data, dict):
                 _put_cached(f"peer:{base}", data)
                 return data
     except Exception:
+        _put_cached(f"peer:{base}", dict(_UNAVAILABLE), ttl=_FAIL_TTL_SEC)
         return None
+    _put_cached(f"peer:{base}", dict(_UNAVAILABLE), ttl=_FAIL_TTL_SEC)
     return None
+
+
+def prefetch_peer_statuses(urls: list[str], *, timeout: float | None = None) -> None:
+    """Warm the peer-status cache in parallel so ranking does not probe serially."""
+    timeout = rank_timeout() if timeout is None else float(timeout)
+    pending: list[str] = []
+    seen: set[str] = set()
+    for raw in urls:
+        url = normalize_ollama_url(raw)
+        base = peer_gateway_base(url) if url else None
+        if not base or base in seen:
+            continue
+        seen.add(base)
+        if _get_cached(f"peer:{base}") is None:
+            pending.append(url if "/peer/ollama" in url else f"{base}/peer/ollama")
+    if not pending:
+        return
+    workers = min(8, len(pending))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(lambda item: fetch_peer_status(item, timeout=timeout), pending))
 
 
 def fetch_local_ps(ollama_url: str, *, timeout: float = 2.0) -> list[dict[str, Any]]:
@@ -160,7 +189,7 @@ def score_endpoint(
     if is_loopback_url(url):
         score += 5.0
 
-    status = fetch_peer_status(url)
+    status = fetch_peer_status(url, timeout=rank_timeout())
     loaded: list[dict[str, Any]] = []
     if status is not None:
         caller_limits = ((status.get("caller") or {}).get("limits") or {}).get(role) or {}
@@ -252,6 +281,7 @@ def rank_ollama_urls(
     role: str = "text",
     want_model: str | None = None,
 ) -> list[str]:
+    prefetch_peer_statuses(urls)
     scored = [
         (score_endpoint(u, role=role, want_model=want_model), idx, u)
         for idx, u in enumerate(urls)

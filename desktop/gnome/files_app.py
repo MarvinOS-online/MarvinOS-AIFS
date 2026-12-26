@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -33,14 +34,19 @@ from net import Client
 from exclude_prefs import append_exclude_path_prefs, save_exclude_path_prefs
 from drive_health_dialog import show_drive_health_dialog
 from fs_health_dialog import show_fs_health_dialog
+from snapshots_dialog import show_snapshots_dialog
+from disk_space_dialog import show_disk_space_dialog
+from update_dialog import show_update_dialog
 from failed_queue_dialog import show_failed_queue_dialog
+from model_prefs import append_model_prefs
 from ollama_prefs import (
     append_ollama_server_prefs,
     save_ollama_server_prefs,
     wire_llmworker_deploy_button,
 )
 from ops_dialog import show_ops_dialog
-from peer_prefs import append_peer_sharing_prefs
+from peer_prefs import append_open_fleet_controls
+from dictation_flag import dictation_active
 from voice_prefs import show_voice_prefs
 
 APP_ID = "com.marvinos.Files"
@@ -493,6 +499,7 @@ class FilesWindow(Adw.ApplicationWindow):
         self.results: list[dict] = []
         self.ask_history: list[dict] = []
         self.ask_paths: list[str] = []
+        self.ask_path_scope = ""
         self.ask_context = ""
         self.search_context = ""
         self._last_search_query = ""
@@ -540,6 +547,12 @@ class FilesWindow(Adw.ApplicationWindow):
         )
         self.drives_btn.connect("clicked", lambda *_: self.show_drive_health())
         header.pack_end(self.drives_btn)
+        self.disk_btn = Gtk.Button(label="Disk space")
+        self.disk_btn.set_tooltip_text(
+            "Root and home free space, largest indexed directories, and snapshot-store usage"
+        )
+        self.disk_btn.connect("clicked", lambda *_: self.show_disk_space())
+        header.pack_end(self.disk_btn)
         self.fs_health_btn = Gtk.Button(label="Check file system health")
         self.fs_health_btn.set_tooltip_text(
             "Check ext4 and newer filesystems, then requeue /home files missing from RAG"
@@ -555,10 +568,26 @@ class FilesWindow(Adw.ApplicationWindow):
         self.failed_queue_btn.connect("clicked", lambda *_: self.show_failed_queue())
         header.pack_end(self.failed_queue_btn)
         self._apply_failed_queue_button(0, 0)
+        self.snapshots_btn = Gtk.Button(label="Snapshots")
+        self.snapshots_btn.set_tooltip_text(
+            "Create, delete, restore, and schedule btrfs snapshots of this system"
+        )
+        self.snapshots_btn.connect("clicked", lambda *_: self.show_snapshots())
+        header.pack_end(self.snapshots_btn)
+        self.update_btn = Gtk.Button(label="Update")
+        self.update_btn.set_tooltip_text(
+            "Take a snapshot, then install package updates"
+        )
+        self.update_btn.connect("clicked", lambda *_: self.show_update())
+        header.pack_end(self.update_btn)
+        self._snapshots_supported = True
         menu = Gio.Menu()
         menu.append("Failed queue…", "win.failed_queue")
+        menu.append("Snapshots…", "win.snapshots")
+        menu.append("Update…", "win.update")
         menu.append("Ops insights…", "win.ops_insights")
         menu.append("Drive health…", "win.drive_health")
+        menu.append("Disk space…", "win.disk_space")
         menu.append("Check file system health…", "win.fs_health")
         menu.append("Rebuild filesystem index", "win.rebuild::fsi")
         menu.append("Rebuild RAG embeddings", "win.rebuild::rag")
@@ -566,6 +595,7 @@ class FilesWindow(Adw.ApplicationWindow):
         menu.append("Find duplicates", "win.duplicates")
         menu.append("Directory setup…", "win.directory_setup")
         menu.append("Connection…", "win.prefs")
+        menu.append("Fleet controls…", "win.fleet")
         menu.append("Voice…", "win.voice")
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic")
         menu_btn.set_menu_model(menu)
@@ -688,11 +718,15 @@ class FilesWindow(Adw.ApplicationWindow):
             "duplicates",
             "directory_setup",
             "prefs",
+            "fleet",
             "voice",
             "ops_insights",
             "failed_queue",
             "drive_health",
             "fs_health",
+            "snapshots",
+            "disk_space",
+            "update",
         ):
             action = Gio.SimpleAction.new(
                 name, GLib.VariantType.new("s") if name == "rebuild" else None
@@ -711,8 +745,16 @@ class FilesWindow(Adw.ApplicationWindow):
                 action.connect("activate", lambda *_: self.show_drive_health())
             elif name == "fs_health":
                 action.connect("activate", lambda *_: self.show_fs_health())
+            elif name == "snapshots":
+                action.connect("activate", lambda *_: self.show_snapshots())
+            elif name == "disk_space":
+                action.connect("activate", lambda *_: self.show_disk_space())
+            elif name == "update":
+                action.connect("activate", lambda *_: self.show_update())
             elif name == "voice":
                 action.connect("activate", lambda *_: self.show_voice_prefs())
+            elif name == "fleet":
+                action.connect("activate", lambda *_: self.show_fleet_controls())
             else:
                 action.connect("activate", lambda *_: self.show_prefs())
             self.add_action(action)
@@ -722,7 +764,9 @@ class FilesWindow(Adw.ApplicationWindow):
         GLib.timeout_add_seconds(1, self._poll_workers)
         GLib.timeout_add_seconds(60, self._poll_drive_health)
         GLib.timeout_add_seconds(15 * 60, self._poll_ops_log_health)
+        GLib.timeout_add_seconds(60, self._poll_snapshots_cap)
         self._poll_status()
+        self._poll_snapshots_cap()
         self._poll_load()
         self._poll_workers()
         self._poll_drive_health()
@@ -733,6 +777,16 @@ class FilesWindow(Adw.ApplicationWindow):
         title = Gtk.Label(label="Ask your files", xalign=0)
         title.add_css_class("heading")
         box.append(title)
+        scope_row = Gtk.Box(spacing=8)
+        self.ask_path_label = Gtk.Label(xalign=0, hexpand=True, wrap=True)
+        self.ask_path_label.add_css_class("caption")
+        self.ask_path_clear = Gtk.Button(label="Ask all files")
+        self.ask_path_clear.connect("clicked", lambda *_: self.set_ask_path(""))
+        scope_row.append(self.ask_path_label)
+        scope_row.append(self.ask_path_clear)
+        self.ask_path_row = scope_row
+        box.append(scope_row)
+        self._refresh_ask_path_scope()
         hint = Gtk.Label(
             label="Type or dictate what to find, then Search (natural-language file search).",
             xalign=0,
@@ -1111,13 +1165,13 @@ class FilesWindow(Adw.ApplicationWindow):
                 file_l.set_ellipsize(Pango.EllipsizeMode.END)
                 if job_path:
                     file_l.add_css_class("accent")
-                    file_l.set_tooltip_text(f"Click to open: {job_path}")
+                    file_l.set_tooltip_text(f"Click to show location: {job_path}")
                     file_l.set_cursor(Gdk.Cursor.new_from_name("pointer"))
                     click = Gtk.GestureClick.new()
                     click.set_button(1)
                     click.connect(
                         "pressed",
-                        lambda _g, _n, _x, _y, p=job_path, f=name: self.open_file(
+                        lambda _g, _n, _x, _y, p=job_path, f=name: self.reveal(
                             {"path": p, "filename": f}
                         ),
                     )
@@ -1469,6 +1523,7 @@ class FilesWindow(Adw.ApplicationWindow):
                     "limit": limit,
                     # Context is built on demand via View context (keeps search snappy).
                     "build_context": "false",
+                    "restrict_path": self.ask_path_scope or None,
                 },
                 timeout=900 if limit > 1000 else (180 if limit > 100 else 90),
             )
@@ -1520,6 +1575,7 @@ class FilesWindow(Adw.ApplicationWindow):
                     "rank": str(rank).lower(),
                     "limit": limit,
                     "build_context": "true",
+                    "restrict_path": self.ask_path_scope or None,
                 },
                 timeout=180,
             )
@@ -1800,7 +1856,26 @@ class FilesWindow(Adw.ApplicationWindow):
             button = Gtk.Button(label=label)
             button.connect("clicked", lambda _b, fn=handler: fn())
             actions.append(button)
+        rag_path = str(item.get("host_path") or item.get("path") or "").strip()
+        include_btn = Gtk.Button(label="Included in AIFS services")
+        exclude_btn = Gtk.Button(label="Excluded in AIFS services")
+        include_btn.connect(
+            "clicked",
+            lambda _b, path=rag_path, inc=include_btn, exc=exclude_btn: self.set_rag_exclusion(
+                path, False, inc, exc
+            ),
+        )
+        exclude_btn.connect(
+            "clicked",
+            lambda _b, path=rag_path, inc=include_btn, exc=exclude_btn: self.set_rag_exclusion(
+                path, True, inc, exc
+            ),
+        )
+        actions.append(include_btn)
+        actions.append(exclude_btn)
         self.detail.append(actions)
+        if rag_path:
+            self._refresh_rag_exclusion_buttons(rag_path, include_btn, exclude_btn)
 
     def open_file(self, item: dict) -> None:
         candidates = []
@@ -1968,6 +2043,87 @@ class FilesWindow(Adw.ApplicationWindow):
         self.render_detail(item)
         self.notify("Metadata refreshed")
         return False
+
+    def _apply_rag_membership(
+        self, included: bool, include_btn: Gtk.Button, exclude_btn: Gtk.Button
+    ) -> None:
+        include_btn.set_label("✓ Included in AIFS services" if included else "Included in AIFS services")
+        exclude_btn.set_label("Excluded in AIFS services" if included else "✓ Excluded in AIFS services")
+        include_btn.set_sensitive(not included)
+        exclude_btn.set_sensitive(included)
+
+    def _refresh_rag_exclusion_buttons(
+        self, path: str, include_btn: Gtk.Button, exclude_btn: Gtk.Button
+    ) -> None:
+        def done(data, err) -> bool:
+            if err or not isinstance(data, dict):
+                include_btn.set_sensitive(True)
+                exclude_btn.set_sensitive(True)
+                return False
+            self._apply_rag_membership(bool(data.get("included")), include_btn, exclude_btn)
+            return False
+
+        include_btn.set_sensitive(False)
+        exclude_btn.set_sensitive(False)
+        run_bg(
+            lambda: self.client.request(
+                "GET",
+                "/file-api/ops/exclusions",
+                query={"path": path},
+                timeout=20,
+            ),
+            done,
+        )
+
+    def set_rag_exclusion(
+        self,
+        path: str,
+        exclude: bool,
+        include_btn: Gtk.Button,
+        exclude_btn: Gtk.Button,
+    ) -> None:
+        if not path:
+            self.notify("No path available for this result")
+            return
+        include_btn.set_sensitive(False)
+        exclude_btn.set_sensitive(False)
+
+        def done(data, err) -> bool:
+            if err or not isinstance(data, dict):
+                self.notify(f"RAG exclusion failed: {err or 'no data'}")
+                self._refresh_rag_exclusion_buttons(path, include_btn, exclude_btn)
+                return False
+            blocked = data.get("blocked") or []
+            cover = ""
+            if blocked and isinstance(blocked[0], dict):
+                cover = str(blocked[0].get("covered_by") or "")
+            changed = data.get("changed") or []
+            if exclude:
+                self.notify(
+                    "Excluded from RAG"
+                    + (" · indexing is paused" if data.get("indexing_paused") else "")
+                )
+            elif cover:
+                self.notify(f"Still excluded by {cover}")
+            elif changed:
+                self.notify(
+                    "Included in RAG"
+                    + (" · indexing is paused" if data.get("indexing_paused") else "")
+                )
+            else:
+                self.notify("Already included in RAG")
+            self._refresh_rag_exclusion_buttons(path, include_btn, exclude_btn)
+            return False
+
+        run_bg(
+            lambda: self.client.request(
+                "POST",
+                "/file-api/ops/exclusions/path",
+                json_body={"path": path, "excluded": exclude, "restart_indexers": True},
+                timeout=180,
+            ),
+            done,
+        )
 
     def reprocess(self, item: dict) -> None:
         path = item.get("path")
@@ -2153,6 +2309,7 @@ class FilesWindow(Adw.ApplicationWindow):
             fetch_insights=fetch_insights,
             fetch_log=fetch_log,
             notify=self.notify,
+            ask_chat=self.ask_chat_about_failure,
         )
         focus_health = str(
             (self._ops_log_health or {}).get("assessment") or "ok"
@@ -2284,6 +2441,238 @@ class FilesWindow(Adw.ApplicationWindow):
             run_bg(work, started)
 
         show_fs_health_dialog(self, on_start=start, poll=poll)
+
+    def _apply_snapshots_button(self, supported: bool, reason: str = "") -> None:
+        self._snapshots_supported = bool(supported)
+        self.snapshots_btn.set_sensitive(True)
+        if supported:
+            self.snapshots_btn.set_tooltip_text(
+                "Create, browse, restore, and schedule btrfs snapshots of this system"
+            )
+            self.snapshots_btn.remove_css_class("dim-label")
+        else:
+            self.snapshots_btn.set_tooltip_text(
+                reason or "Snapshots need a btrfs root filesystem."
+            )
+            self.snapshots_btn.add_css_class("dim-label")
+
+    def _poll_snapshots_cap(self) -> bool:
+        def work():
+            return self.client.request("GET", "/file-api/ops/snapshots", timeout=20)
+
+        def done(data, err) -> bool:
+            if isinstance(data, dict):
+                cap = data.get("capability") if isinstance(data.get("capability"), dict) else {}
+                self._apply_snapshots_button(
+                    bool(cap.get("supported")),
+                    str(cap.get("reason") or ""),
+                )
+            return False
+
+        run_bg(work, done)
+        return True
+
+    def ask_chat_about_failure(self, unit: str = "") -> None:
+        cmd = ["marvinos-chat", "--diagnose"]
+        if unit:
+            cmd.append(unit)
+        try:
+            subprocess.Popen(cmd)
+        except OSError as exc:
+            self.notify(f"Could not open Chat: {exc}")
+
+    def show_disk_space(self) -> None:
+        def load(home_only: bool, done) -> None:
+            def work():
+                return self.client.request(
+                    "GET",
+                    "/file-api/ops/disk-space",
+                    query={"home": "1" if home_only else "0"},
+                    timeout=45,
+                )
+
+            def finished(data, err) -> bool:
+                done(data, err)
+                return False
+
+            run_bg(work, finished)
+
+        show_disk_space_dialog(self, load=load, notify=self.notify)
+
+    def show_update(self) -> None:
+        def work():
+            return self.client.request("GET", "/file-api/ops/update/status", timeout=20)
+
+        def done(data, err) -> bool:
+            status = data if isinstance(data, dict) else {}
+            if err:
+                self.notify(f"Update status unavailable: {err}")
+            show_update_dialog(
+                self,
+                status,
+                notify=self.notify,
+                open_snapshots=self.show_snapshots,
+            )
+            return False
+
+        run_bg(work, done)
+
+    def show_snapshots(self) -> None:
+        def load(done) -> None:
+            def work():
+                return self.client.request("GET", "/file-api/ops/snapshots", timeout=30)
+
+            def finished(data, err) -> bool:
+                if isinstance(data, dict):
+                    cap = data.get("capability") if isinstance(data.get("capability"), dict) else {}
+                    self._apply_snapshots_button(
+                        bool(cap.get("supported")),
+                        str(cap.get("reason") or ""),
+                    )
+                done(data, err)
+                return False
+
+            run_bg(work, finished)
+
+        def create(comment: str) -> None:
+            def work():
+                return self.client.request(
+                    "POST",
+                    "/file-api/ops/snapshots",
+                    json_body={"comment": comment},
+                    timeout=30,
+                )
+
+            def started(data, err) -> bool:
+                if err:
+                    self.notify(f"Could not create snapshot: {err}")
+                return False
+
+            run_bg(work, started)
+
+        def delete(snap_id: str) -> None:
+            def work():
+                return self.client.request(
+                    "DELETE",
+                    f"/file-api/ops/snapshots/{snap_id}",
+                    timeout=60,
+                )
+
+            def done(data, err) -> bool:
+                if err:
+                    self.notify(f"Could not delete snapshot: {err}")
+                return False
+
+            run_bg(work, done)
+
+        def prune() -> None:
+            def work():
+                return self.client.request(
+                    "POST", "/file-api/ops/snapshots/prune", timeout=60
+                )
+
+            def done(data, err) -> bool:
+                if err:
+                    self.notify(f"Could not prune snapshots: {err}")
+                return False
+
+            run_bg(work, done)
+
+        def save_config(payload: dict) -> None:
+            def work():
+                return self.client.request(
+                    "POST",
+                    "/file-api/ops/snapshots/config",
+                    json_body=payload,
+                    timeout=30,
+                )
+
+            def done(data, err) -> bool:
+                if err:
+                    self.notify(f"Could not save snapshot schedule: {err}")
+                else:
+                    self.notify("Snapshot schedule saved")
+                return False
+
+            run_bg(work, done)
+
+        def restore(snap_id: str) -> None:
+            def work():
+                return self.client.request(
+                    "POST",
+                    f"/file-api/ops/snapshots/{snap_id}/restore",
+                    timeout=30,
+                )
+
+            def done(data, err) -> bool:
+                if err:
+                    self.notify(f"Could not restore snapshot: {err}")
+                else:
+                    self.notify("Restore started. Reboot when the dialog says it is ready.")
+                return False
+
+            run_bg(work, done)
+
+        def browse(snap_id: str, path: str, done) -> None:
+            def work():
+                return self.client.request(
+                    "GET",
+                    f"/file-api/ops/snapshots/{snap_id}/browse",
+                    query={"path": path},
+                    timeout=30,
+                )
+
+            def finished(data, err) -> bool:
+                done(data, str(err) if err else None)
+                return False
+
+            run_bg(work, finished)
+
+        def restore_file(snap_id: str, path: str, dest: str, overwrite: bool, done) -> None:
+            def work():
+                return self.client.request(
+                    "POST",
+                    f"/file-api/ops/snapshots/{snap_id}/restore-file",
+                    json_body={"path": path, "dest": dest, "overwrite": bool(overwrite)},
+                    timeout=300,
+                )
+
+            def finished(data, err) -> bool:
+                done(data, str(err) if err else None)
+                return False
+
+            run_bg(work, finished)
+
+        def send(snap_id: str, peer_id: str, incremental: bool) -> None:
+            def work():
+                return self.client.request(
+                    "POST",
+                    f"/file-api/ops/snapshots/{snap_id}/send",
+                    json_body={"peer_id": peer_id, "incremental": bool(incremental)},
+                    timeout=30,
+                )
+
+            def done(data, err) -> bool:
+                if err:
+                    self.notify(f"Could not send snapshot: {err}")
+                else:
+                    self.notify("Snapshot send started")
+                return False
+
+            run_bg(work, done)
+
+        show_snapshots_dialog(
+            self,
+            load=load,
+            create=create,
+            delete=delete,
+            prune=prune,
+            save_config=save_config,
+            restore=restore,
+            browse=browse,
+            restore_file=restore_file,
+            send=send,
+        )
 
     def show_drive_health(self) -> None:
         def silence_warning(drive: dict, problem: dict) -> None:
@@ -2677,6 +3066,9 @@ class FilesWindow(Adw.ApplicationWindow):
         window.set_content(box)
         window.present()
 
+    def show_fleet_controls(self) -> None:
+        subprocess.Popen(["marvinos-fleet-controls"], start_new_session=True)
+
     def show_prefs(self) -> None:
         window = Adw.Window(
             transient_for=self,
@@ -2723,12 +3115,13 @@ class FilesWindow(Adw.ApplicationWindow):
         wire_llmworker_deploy_button(
             ollama_entries, parent=self, client=self.client
         )
-        append_peer_sharing_prefs(
+        append_open_fleet_controls(form, launch=self.show_fleet_controls)
+        append_model_prefs(
             form,
+            parent=window,
             client=self.client,
             run_bg=run_bg,
             notify=self.notify,
-            copy_text=self.copy_text,
         )
 
         save = Gtk.Button(label="Save")
@@ -2860,8 +3253,9 @@ class FilesWindow(Adw.ApplicationWindow):
                         "history": history,
                         "search_again": search_again,
                         "assistant_name": str(self.cfg.get("wake_word") or "").strip() or None,
+                        "restrict_path": self.ask_path_scope or None,
                     },
-                    timeout=600,
+                    timeout=900,
                     accept="application/x-ndjson",
                 ):
                     trimmed = line.strip()
@@ -3081,6 +3475,13 @@ class FilesWindow(Adw.ApplicationWindow):
         if self._voice_hold:
             return
         if button.get_active():
+            if dictation_active():
+                self._voice_hold = True
+                button.set_active(False)
+                self._voice_hold = False
+                button.set_label("Voice")
+                self.notify("MarvinOS Voice is dictating")
+                return
             try:
                 self._start_recording()
             except Exception as exc:  # noqa: BLE001 — mic/tool failures stay on screen
@@ -3097,6 +3498,8 @@ class FilesWindow(Adw.ApplicationWindow):
         self._stop_recording()
 
     def _start_recording(self) -> None:
+        if dictation_active():
+            raise RuntimeError("MarvinOS Voice is dictating")
         path = os.path.join(tempfile.gettempdir(), f"marvinos-voice-{uuid.uuid4().hex}.wav")
         proc = subprocess.Popen(
             ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", path],
@@ -3204,22 +3607,55 @@ class FilesWindow(Adw.ApplicationWindow):
         self._fill_results([], "")
         self.notify("Search context cleared")
 
+    def _refresh_ask_path_scope(self) -> None:
+        path = (self.ask_path_scope or "").strip()
+        if path:
+            self.ask_path_label.set_text(f"Questions are limited to {path}")
+            self.ask_path_row.set_visible(True)
+        else:
+            self.ask_path_label.set_text("")
+            self.ask_path_row.set_visible(False)
+
+    def set_ask_path(self, path: str) -> None:
+        self.ask_path_scope = (path or "").strip()
+        self.ask_paths = []
+        self.ask_context = ""
+        self._refresh_ask_path_scope()
+
 
 class FilesApp(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
         self.connect("activate", self.on_activate)
+        self._pending_connection = False
+        self._pending_snapshots = False
+
+    def do_command_line(self, command_line):
+        args = list(command_line.get_arguments() or [])
+        self._pending_connection = "--connection" in args
+        self._pending_snapshots = "--snapshots" in args
+        self.activate()
+        return 0
 
     def on_activate(self, _app):
         win = self.props.active_window
         if not win:
             win = FilesWindow(self)
         win.present()
+        if self._pending_connection:
+            self._pending_connection = False
+            GLib.idle_add(win.show_prefs)
+        if self._pending_snapshots:
+            self._pending_snapshots = False
+            GLib.idle_add(win.show_snapshots)
 
 
 def main() -> None:
     Adw.init()
-    raise SystemExit(FilesApp().run(None))
+    raise SystemExit(FilesApp().run(sys.argv))
 
 
 if __name__ == "__main__":

@@ -98,7 +98,9 @@ def _candidate_gateways() -> list[dict[str, str]]:
 
 
 def _peer_status_for_gateway(gateway_base: str) -> dict[str, Any] | None:
-    return fleet.fetch_peer_status(f"{gateway_base}/peer/ollama")
+    return fleet.fetch_peer_status(
+        f"{gateway_base}/peer/ollama", timeout=fleet.rank_timeout()
+    )
 
 
 def _cpu_ram_penalty(status: dict[str, Any]) -> float:
@@ -233,7 +235,11 @@ def rank_endpoints(
             seen_urls.add(loc)
 
     # 2. All active remote thick gateways in the Fleet Group / peer_links
-    for gw in _candidate_gateways():
+    gateways = _candidate_gateways()
+    fleet.prefetch_peer_statuses(
+        [f"{gw['gateway_base']}/peer/ollama" for gw in gateways]
+    )
+    for gw in gateways:
         base = gw["gateway_base"]
         ep_url = f"{base}/peer/{svc}" if svc != "sql" else f"{base}/peer"
         if ep_url in seen_urls:
@@ -266,15 +272,9 @@ def rank_endpoints(
         tok = peer_links.token_for_url(loc)
         if not tok:
             try:
-                from marvinos_common import secrets_store
-
-                tok = secrets_store.resolve_token(
-                    inline=os.environ.get("MARVINOS_PEER_TOKEN"),
-                    token_file=os.environ.get("MARVINOS_PEER_TOKEN_FILE"),
-                    secret_name="peer-primary.token",
-                )
+                tok = fleet_roster.my_fleet_token()
             except Exception:
-                tok = os.environ.get("MARVINOS_PEER_TOKEN", "").strip()
+                tok = ""
         gw_base = peer_links.gateway_base(loc) if "/peer/" in loc else ""
         sc = (
             _score_peer_for_service(

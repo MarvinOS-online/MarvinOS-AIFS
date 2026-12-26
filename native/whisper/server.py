@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import wave
 from pathlib import Path
 
@@ -15,8 +16,11 @@ import numpy as np
 from fastapi import FastAPI, File, Form, Query, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-app = FastAPI(title="MarvinOS Whisper", version="0.1.2")
+import speaker_id
+
+app = FastAPI(title="MarvinOS Whisper", version="0.2.0")
 _model = None
+_asr_lock = threading.Lock()
 _effective = {"device": None, "compute": None, "note": ""}
 
 # Best-first preference per device. The configured value is tried first, then these.
@@ -136,12 +140,41 @@ def _wav_to_float32(path: Path) -> np.ndarray:
 
 
 @app.on_event("startup")
+def _ensure_speaker_model() -> None:
+    if speaker_id.model_ready():
+        speaker_id.status()
+        return
+    script = Path(__file__).resolve().parents[1] / "bin" / "fetch-speaker-model.sh"
+    if not script.is_file():
+        print("speaker model fetch script missing", flush=True)
+        return
+    try:
+        subprocess.run(["bash", str(script)], check=False, timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        print(f"speaker model fetch failed: {exc}", flush=True)
+    speaker_id.status()
+
+
 def _warmup() -> None:
     # Load weights at boot so the first wake-word ASR isn't a multi-second stall.
     try:
         _load_model()
     except Exception as exc:  # noqa: BLE001
         print(f"whisper warmup failed: {exc}", flush=True)
+    try:
+        _ensure_speaker_model()
+    except Exception as exc:  # noqa: BLE001
+        print(f"speaker model warmup failed: {exc}", flush=True)
+
+
+def _decode_upload(audio_file_bytes: bytes, filename: str) -> np.ndarray:
+    suffix = Path(filename or "audio.wav").suffix or ".wav"
+    with tempfile.TemporaryDirectory(prefix="marvinos-speaker-") as tmp:
+        raw_path = Path(tmp) / f"in{suffix}"
+        wav_path = Path(tmp) / "in16k.wav"
+        raw_path.write_bytes(audio_file_bytes)
+        _ffmpeg_to_pcm16_mono(raw_path, wav_path)
+        return _wav_to_float32(wav_path)
 
 
 @app.get("/health")
@@ -154,7 +187,51 @@ def health() -> dict:
         "compute": _effective["compute"] or os.environ.get("MARVINOS_WHISPER_COMPUTE", "int8"),
         "note": _effective["note"],
         "loaded": _model is not None,
+        "speaker": speaker_id.status(),
     }
+
+
+@app.get("/speaker/status")
+def speaker_status() -> dict:
+    return speaker_id.status()
+
+
+@app.post("/speaker/identify")
+async def speaker_identify(audio_file: UploadFile = File(...)):
+    try:
+        samples = _decode_upload(await audio_file.read(), audio_file.filename or "speech.wav")
+    except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
+        return JSONResponse({"detail": f"audio decode failed: {exc}"}, status_code=400)
+    result = speaker_id.identify_samples(samples)
+    print(
+        "speaker identify "
+        f"known={result.get('known')} name={result.get('name')!r} "
+        f"score={result.get('score')} reason={result.get('reason')!r}",
+        flush=True,
+    )
+    return result
+
+
+@app.post("/speaker/enroll")
+async def speaker_enroll(
+    audio_file: UploadFile = File(...),
+    name: str = Form(...),
+    extra_file: UploadFile | None = File(None),
+):
+    try:
+        samples = _decode_upload(await audio_file.read(), audio_file.filename or "speech.wav")
+        extra = None
+        if extra_file is not None:
+            extra_bytes = await extra_file.read()
+            if extra_bytes:
+                extra = _decode_upload(extra_bytes, extra_file.filename or "extra.wav")
+    except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
+        return JSONResponse({"detail": f"audio decode failed: {exc}"}, status_code=400)
+    try:
+        saved = speaker_id.enroll_samples(name, samples, extra)
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+    return saved
 
 
 @app.post("/asr")
@@ -185,30 +262,32 @@ async def asr(
         except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
             return JSONResponse({"detail": f"audio decode failed: {exc}"}, status_code=400)
 
-        segments, info = model.transcribe(
-            audio,
-            task=task,
-            language=language or None,
-        )
-        segs = []
-        texts = []
-        for i, seg in enumerate(segments, start=1):
-            text = (seg.text or "").strip()
-            texts.append(text)
-            segs.append(
-                {
-                    "id": i,
-                    "start": float(seg.start or 0),
-                    "end": float(seg.end or 0),
-                    "text": f" {text}" if text else "",
-                }
+        with _asr_lock:
+            segments, info = model.transcribe(
+                audio,
+                task=task,
+                language=language or None,
             )
-        full = " ".join(t for t in texts if t).strip()
+            segs = []
+            texts = []
+            for i, seg in enumerate(segments, start=1):
+                text = (seg.text or "").strip()
+                texts.append(text)
+                segs.append(
+                    {
+                        "id": i,
+                        "start": float(seg.start or 0),
+                        "end": float(seg.end or 0),
+                        "text": f" {text}" if text else "",
+                    }
+                )
+            full = " ".join(t for t in texts if t).strip()
+            language_out = getattr(info, "language", language or "en")
         if output.lower() in {"txt", "text", "plain"}:
             return PlainTextResponse(full)
         return JSONResponse(
             {
-                "language": getattr(info, "language", language or "en"),
+                "language": language_out,
                 "text": f" {full}" if full else "",
                 "segments": segs,
             }

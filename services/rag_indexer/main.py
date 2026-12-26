@@ -24,11 +24,14 @@ from marvinos_common.db import FSIRepository
 from marvinos_common.ollama_config_watch import OllamaConfigWatcher
 from marvinos_common.fleet_sync_state import safe_record_rag_op
 from marvinos_common.sidecar import (
+    drop_sidecar,
     find_matching_sidecar,
+    path_is_index_supported,
     sha256_lock,
     sidecar_path_for,
     write_sidecar,
 )
+from marvinos_common.sidecar import write_vision_sidecar
 from marvinos_common.util import setup_logging
 from marvinos_common.worker_activity import EndpointExclusiveLock, WorkerActivityStore
 
@@ -650,6 +653,14 @@ class RagIndexer:
         file_path = Path(record.path)
         if not file_path.parent.is_dir():
             return
+        if path_is_index_supported(
+            file_path,
+            self.settings.resolved_scan_roots(),
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+        ):
+            return
         sidecar_chunks = [
             {"chunk_index": i, "text": ch, "vector": emb}
             for i, (ch, emb) in enumerate(zip(chunks, embeddings))
@@ -704,6 +715,7 @@ class RagIndexer:
             digest,
             known_sidecar_paths=known_sidecars,
             sibling_file_paths=sibling_paths,
+            expected_model=self.settings.embedding_model,
         )
         if found is None:
             return False
@@ -728,7 +740,17 @@ class RagIndexer:
                 self._vector_size = len(embeddings[0])
 
         target_sidecar = sidecar_path_for(file_path)
-        if target_sidecar != src_sidecar_path or not target_sidecar.is_file():
+        indexed_here = path_is_index_supported(
+            file_path,
+            self.settings.resolved_scan_roots(),
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+        )
+        if (
+            not indexed_here
+            and (target_sidecar != src_sidecar_path or not target_sidecar.is_file())
+        ):
             self._export_sidecar(
                 record,
                 chunks=chunks,
@@ -801,7 +823,9 @@ class RagIndexer:
             return False
 
         t0 = time.monotonic()
-        model_name = str(rag.get("model") or self.settings.embedding_model)
+        model_name = str(rag.get("model") or "").strip()
+        if model_name != self.settings.embedding_model:
+            return False
         document_id = self._doc_id(record.path, digest)
         points = self._build_points(
             document_id=document_id,
@@ -1082,11 +1106,14 @@ class RagIndexer:
             lock.acquire()
         try:
             if self.try_import_from_sidecar(record):
+                self._drop_indexed_sidecar(record)
                 return
             qdrant_ok = self.qdrant.healthy()
             if qdrant_ok and self.try_reuse_rag_from_hash(record):
+                self._drop_indexed_sidecar(record)
                 return
             if self.try_import_from_peer_hash(record):
+                self._drop_indexed_sidecar(record)
                 return
             t0 = time.monotonic()
             chunks = chunk_text(record.extracted_text)
@@ -1159,9 +1186,101 @@ class RagIndexer:
             # Reload with qdrant_document_id for sibling cloning.
             fresh = self.repo.get_by_id(int(record.id)) if record.id else record
             self._propagate_rag_siblings(fresh or record)
+            self._drop_indexed_sidecar(fresh or record)
         finally:
             if lock is not None:
                 lock.release()
+
+    def _drop_indexed_sidecar(self, record) -> None:
+        """Indexed files keep embeddings in the database, not in a sidecar."""
+        if not record or not getattr(record, "path", None):
+            return
+        path = Path(record.path)
+        if not path_is_index_supported(
+            path,
+            self.settings.resolved_scan_roots(),
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+        ):
+            return
+        status = str(getattr(record, "processing_status", "") or "")
+        if status in {"pending_vision", "processing_vision"}:
+            return
+        if drop_sidecar(path):
+            self.log.info("rag dropped indexed sidecar path=%s", path)
+
+    def export_copied_sidecar(self, dest: Path) -> bool:
+        """Write a sidecar next to a copy that left the indexed directories."""
+        if not dest.is_file() or path_is_index_supported(
+            dest,
+            self.settings.resolved_scan_roots(),
+            exclusions=self.settings.resolved_exclusions(),
+            exclude_hidden=self.settings.exclude_hidden,
+            path_prefixes=self.settings.resolved_exclusion_paths(),
+        ):
+            return True
+        try:
+            from marvinos_common.util import sha256_file
+
+            digest = sha256_file(dest)
+        except OSError as exc:
+            self.log.info("sidecar export hash failed path=%s err=%s", dest, exc)
+            return False
+        donor = self.repo.find_rag_donor_by_sha256(digest)
+        vision_donor = None
+        from marvinos_common.vision_text import is_real_vision_description
+
+        for rec in self.repo.list_active_by_sha256(digest):
+            if is_real_vision_description(getattr(rec, "image_description", None)):
+                vision_donor = rec
+                break
+        if donor is None and vision_donor is None:
+            return True
+        if donor is not None:
+            if not self.qdrant.healthy():
+                return False
+            points = self.qdrant.scroll_by_document_id(str(donor.qdrant_document_id))
+            points.sort(key=lambda pt: int((pt.get("payload") or {}).get("chunk_index") or 0))
+            embeddings = [list(pt.get("vector") or []) for pt in points]
+            chunks = chunk_text(getattr(donor, "extracted_text", None) or "")
+            if len(chunks) != len(embeddings):
+                chunks = [str((pt.get("payload") or {}).get("chunk_text") or "") for pt in points]
+            if not chunks or not embeddings or not embeddings[0]:
+                return False
+            export_rec = type("ExportRecord", (), {})()
+            export_rec.path = str(dest)
+            export_rec.sha256 = digest
+            export_rec.record_version = int(getattr(donor, "record_version", 0) or 0)
+            self._export_sidecar(
+                export_rec,
+                chunks=chunks,
+                embeddings=embeddings,
+                model=self.settings.embedding_model,
+            )
+        if vision_donor is not None:
+            try:
+                tags_val = vision_donor.tags or "[]"
+                try:
+                    parsed_tags = json.loads(tags_val) if isinstance(tags_val, str) else tags_val
+                except ValueError:
+                    parsed_tags = []
+                self.repo.mark_self_write(str(sidecar_path_for(dest)), ttl_seconds=60.0)
+                write_vision_sidecar(
+                    dest,
+                    sha256=digest,
+                    model=self.settings.vision_model,
+                    image_description=vision_donor.image_description or "",
+                    summary=vision_donor.summary or vision_donor.image_description or "",
+                    tags=parsed_tags,
+                    fact_card=vision_donor.fact_card or "",
+                    vision_prompt_version=vision_donor.vision_prompt_version,
+                )
+            except Exception as exc:
+                self.log.info("vision sidecar export failed path=%s err=%s", dest, exc)
+                return False
+        self.log.info("exported sidecar for copy path=%s sha256=%s", dest, digest[:12])
+        return sidecar_path_for(dest).is_file()
 
     def delete_record(self, record) -> None:
         if not self.qdrant.healthy():
@@ -1335,6 +1454,27 @@ class RagIndexer:
                         )
 
                 # Hash-identical files: copy vectors without taking the Ollama slot.
+                export_job = self.repo.claim_next_job(["export_sidecar"])
+                if export_job:
+                    try:
+                        ok = self.export_copied_sidecar(Path(export_job.path))
+                        if ok:
+                            self.repo.complete_job(export_job.id)  # type: ignore[arg-type]
+                        else:
+                            self.repo.release_job_wait(
+                                export_job.id,
+                                "sidecar export waiting for embeddings",
+                                delay_seconds=5.0,
+                            )  # type: ignore[arg-type]
+                    except Exception as exc:
+                        self.log.info(
+                            "sidecar export failed path=%s err=%s",
+                            export_job.path,
+                            exc,
+                        )
+                        self.repo.fail_job(export_job.id, str(exc), retry=True)  # type: ignore[arg-type]
+                    continue
+
                 job = self.repo.claim_next_job(["rag_index"])
                 if job:
                     try:

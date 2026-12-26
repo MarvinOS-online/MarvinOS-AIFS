@@ -9,6 +9,7 @@ EnvironmentFile=-/etc/marvinos/system.env
 EnvironmentFile=-/etc/marvinos/peer.env
 User=marvinos
 Group=marvinos
+UMask=0007
 WorkingDirectory=/opt/marvinos/services/peer_gateway
 ExecStart=/opt/marvinos/native/.venv/bin/python main.py
 Restart=on-failure

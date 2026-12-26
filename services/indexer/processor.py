@@ -26,6 +26,15 @@ from marvinos_common.util import (
 )
 
 
+def _drop_if_gone(path: Path, repo: FSIRepository, log: logging.Logger) -> bool:
+    """Return True when the source file is gone and the index row was dropped."""
+    if path.exists() and path.is_file():
+        return False
+    repo.mark_deleted(str(path))
+    log.info("missing skip path=%s", path)
+    return True
+
+
 def process_path(
     path: Path,
     repo: FSIRepository,
@@ -102,7 +111,11 @@ def process_path(
         existing.created_time = created or existing.created_time
         existing.processing_status = "unchanged"
         existing.deleted = 0
+        if _drop_if_gone(path, repo, log):
+            return
         repo.upsert_file(existing)
+        if _drop_if_gone(path, repo, log):
+            return
         log.info(f"unchanged hash path={path} sha256={digest[:12]}")
         return
 
@@ -144,7 +157,11 @@ def process_path(
                 _apply_fact_card(record, path, "", ollama, prompts, settings, log)
             record.processing_status = "indexed"
             record.indexed_at = utc_now()
+            if _drop_if_gone(path, repo, log):
+                return
             file_id = repo.upsert_file(record)
+            if _drop_if_gone(path, repo, log):
+                return
             log.info(f"indexed oversized path={path} type={content_type} id={file_id}")
             return
 
@@ -187,11 +204,17 @@ def process_path(
                 )
             ):
                 record.processing_error = None
+        if _drop_if_gone(path, repo, log):
+            return
         file_id = repo.upsert_file(record)
+        if _drop_if_gone(path, repo, log):
+            return
         if settings.rag_enabled and record.extracted_text:
             repo.enqueue_job("rag_index", str(path), {"file_id": file_id})
         log.info(f"indexed path={path} type={content_type} sha256={digest[:12]} id={file_id}")
     except Exception as exc:
+        if _drop_if_gone(path, repo, log):
+            return
         record.processing_status = "error"
         record.processing_error = str(exc)[:2000]
         repo.upsert_file(record)
@@ -258,7 +281,11 @@ def _index_text_with_segments(
             record.processing_status = "indexed"
             record.indexed_at = utc_now()
             record.processing_error = None
+            if _drop_if_gone(path, repo, log):
+                return
             file_id = repo.upsert_file(record)
+            if _drop_if_gone(path, repo, log):
+                return
             if settings.rag_enabled and record.extracted_text:
                 repo.enqueue_job("rag_index", str(path), {"file_id": file_id})
             log.info(
@@ -309,7 +336,11 @@ def _index_text_with_segments(
         and record.processing_error.startswith("no extractable text")
     ):
         record.processing_error = None
+    if _drop_if_gone(path, repo, log):
+        return
     parent_id = repo.upsert_file(record)
+    if _drop_if_gone(path, repo, log):
+        return
     record.id = parent_id
 
     merged_lines: list[FactLine] = []
@@ -377,6 +408,8 @@ def _index_text_with_segments(
         for kw in _parse_tag_list(child.tags):
             if kw and ":" not in kw and kw.lower() not in {k.lower() for k in keywords}:
                 keywords.append(kw)
+        if _drop_if_gone(path, repo, log):
+            return
         repo.upsert_file(child)
 
     # Drop stale higher-index segments after shrink.
@@ -422,7 +455,11 @@ def _index_text_with_segments(
     )
     record.processing_status = "indexed"
     record.indexed_at = utc_now()
+    if _drop_if_gone(path, repo, log):
+        return
     repo.upsert_file(record)
+    if _drop_if_gone(path, repo, log):
+        return
 
     if settings.rag_enabled and record.extracted_text:
         repo.enqueue_job("rag_index", str(path), {"file_id": parent_id})

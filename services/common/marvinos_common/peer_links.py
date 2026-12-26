@@ -1,13 +1,8 @@
-"""Registry of outgoing fleet links: the remote hosts whose GPUs this host may use.
+"""Registry of outgoing Fleet Group GPU links.
 
-Before this module a host could be paired with exactly one provider (a single
-``MARVINOS_PEER_URL`` / ``MARVINOS_PEER_TOKEN`` in peer.env). Now each pairing is a
-*link* in ``/etc/marvinos/peer-links.json`` carrying its own bearer token, so a host
-can use the GPUs of any number of other hosts, and any pair of hosts can link both
-ways (A->B and B->A are independent links).
-
-Backward compatible: a legacy peer.env pairing is surfaced as a synthetic link
-(``legacy=True``) until it is replaced by a real registry entry.
+Thick members come from the signed roster. ``peer-links.json`` stores only local
+Use / enabled overrides for those fleet members. Pairwise links and legacy
+``peer.env`` pairings are ignored.
 """
 
 from __future__ import annotations
@@ -69,42 +64,6 @@ def _read_env_values(path: Path) -> dict[str, str]:
     except OSError:
         pass
     return out
-
-
-def _legacy_link() -> dict[str, Any] | None:
-    from marvinos_common import secrets_store
-
-    env = _read_env_values(peer_env_file()) if peer_env_file().is_file() else {}
-    url = (os.environ.get("MARVINOS_PEER_URL") or env.get("MARVINOS_PEER_URL") or "").strip()
-    if not url:
-        return None
-    token_file = (
-        os.environ.get("MARVINOS_PEER_TOKEN_FILE")
-        or env.get("MARVINOS_PEER_TOKEN_FILE")
-        or ""
-    ).strip()
-    inline = (os.environ.get("MARVINOS_PEER_TOKEN") or env.get("MARVINOS_PEER_TOKEN") or "").strip()
-    token = secrets_store.resolve_token(
-        inline=inline,
-        token_file=token_file or None,
-        secret_name="peer-primary.token",
-    )
-    if inline and token == inline:
-        try:
-            secrets_store.migrate_inline_token(secret_name="peer-primary.token", inline=inline)
-        except Exception:
-            pass
-    return {
-        "peer_id": (env.get("MARVINOS_PEER_ID") or "legacy").strip(),
-        "name": urlparse(url if "://" in url else f"https://{url}").hostname or "legacy",
-        "url": _norm_base(url),
-        "token": token,
-        "collection": env.get("QDRANT_COLLECTION") or env.get("MARVINOS_PEER_COLLECTION") or "",
-        "cert_sha256": "",
-        "enabled": True,
-        "use_gpu": True,
-        "legacy": True,
-    }
 
 
 def _hydrate_link_token(link: dict[str, Any]) -> dict[str, Any]:
@@ -195,12 +154,11 @@ def _stamp() -> tuple:
             out.append((str(p), st.st_mtime_ns, st.st_size))
         except OSError:
             out.append((str(p), 0, 0))
-    out.append((os.environ.get("MARVINOS_PEER_URL", ""), os.environ.get("MARVINOS_PEER_TOKEN", "")))
     return tuple(out)
 
 
-def load_links(*, include_legacy: bool = True) -> list[dict[str, Any]]:
-    """All outgoing links (fleet group thick nodes + explicit peer-links + legacy peer.env)."""
+def load_links(*, include_legacy: bool = False) -> list[dict[str, Any]]:
+    """Outgoing GPU links from Fleet Group thick members, with local Use overrides."""
     global _CACHE
     from marvinos_common import fleet_roster
 
@@ -212,9 +170,7 @@ def load_links(*, include_legacy: bool = True) -> list[dict[str, Any]]:
     manual = _load_file()
     manual_by_url = {x["url"]: x for x in manual}
     links: list[dict[str, Any]] = []
-    seen: set[str] = set()
 
-    # Fleet group thick members come first; respect local use_gpu/enabled overrides if any.
     for fl in fleet_roster.fleet_links_for_self():
         url = fl["url"]
         override = manual_by_url.get(url)
@@ -225,17 +181,6 @@ def load_links(*, include_legacy: bool = True) -> list[dict[str, Any]]:
             links.append(merged)
         else:
             links.append(fl)
-        seen.add(url)
-
-    for m in manual:
-        if m["url"] not in seen:
-            links.append(m)
-            seen.add(m["url"])
-
-    if include_legacy:
-        legacy = _legacy_link()
-        if legacy and legacy["url"] not in seen:
-            links.append(legacy)
     _CACHE = (now, stamp, [dict(x) for x in links])
     return links
 
@@ -333,12 +278,6 @@ def update_link(target: str, **changes: Any) -> dict[str, Any] | None:
                 links.append(fl)
                 hit = fl
         if hit is None:
-            legacy = _legacy_link()
-            if legacy and _match(legacy, target):
-                legacy.pop("legacy", None)
-                links.append(legacy)
-                hit = legacy
-        if hit is None:
             return None
         hit.update(allowed)
         save_links(links)
@@ -346,12 +285,10 @@ def update_link(target: str, **changes: Any) -> dict[str, Any] | None:
 
 
 def remove_link(target: str) -> bool:
-    """Forget a link.
+    """Stop using a Fleet Group host's GPUs.
 
-    Manual ``peer-links.json`` entries are deleted. Fleet-roster and legacy
-    peer.env pairings are not stored as real links until touched — materialize a
-    disabled override so Unlink stops GPU use instead of 404'ing (the UI lists
-    those synthetic links too).
+    Fleet-roster links are not stored as real links until touched — materialize a
+    disabled override so Unlink stops GPU use instead of 404'ing.
     """
     from marvinos_common import fleet_roster
 
@@ -370,16 +307,6 @@ def remove_link(target: str) -> bool:
             fl["enabled"] = False
             fl["use_gpu"] = False
             kept.append(fl)
-            save_links(kept)
-            return True
-
-        legacy = _legacy_link()
-        if legacy and _match(legacy, target):
-            legacy = dict(legacy)
-            legacy.pop("legacy", None)
-            legacy["enabled"] = False
-            legacy["use_gpu"] = False
-            kept.append(legacy)
             save_links(kept)
             return True
         return False
@@ -497,6 +424,64 @@ def token_for_url(url: str) -> str:
 
 def enabled_gpu_links() -> list[dict[str, Any]]:
     return [x for x in load_links() if x.get("enabled", True) and x.get("use_gpu", True)]
+
+
+def purge_pairwise_leftovers() -> dict[str, int]:
+    """Drop leftover pairwise peer records and non-fleet GPU links."""
+    from marvinos_common import fleet_roster
+
+    removed_peers = 0
+    removed_links = 0
+    peers_path = Path(os.environ.get("MARVINOS_PEERS_FILE", "/etc/marvinos/peers.json"))
+    if peers_path.is_file():
+        try:
+            data = json.loads(peers_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            peers = data.get("peers") or {}
+            if isinstance(peers, dict) and peers:
+                removed_peers = len(peers)
+                data["peers"] = {}
+                codes = data.get("pair_codes") or {}
+                if isinstance(codes, dict):
+                    data["pair_codes"] = {
+                        code: rec
+                        for code, rec in codes.items()
+                        if isinstance(rec, dict) and rec.get("fleet_invite")
+                    }
+                tmp = peers_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.chmod(tmp, 0o660)
+                try:
+                    import grp
+
+                    os.chown(tmp, 0, grp.getgrnam("marvinos").gr_gid)
+                except Exception:
+                    pass
+                tmp.replace(peers_path)
+
+    fleet_urls = {str(link.get("url") or "") for link in fleet_roster.fleet_links_for_self()}
+    existing = _load_file()
+    kept = [link for link in existing if str(link.get("url") or "") in fleet_urls]
+    removed_links = max(0, len(existing) - len(kept))
+    if links_file().is_file() and removed_links:
+        save_links(kept)
+
+    # Leftover pairwise peer.env must not keep routing a host that never joined
+    # the Fleet Group. Fleet join rewrites peer.env after membership is installed.
+    if not fleet_roster.is_fleet_member():
+        env_path = peer_env_file()
+        if env_path.is_file():
+            leftover = env_path.with_name(env_path.name + ".pairwise-leftover")
+            try:
+                env_path.replace(leftover)
+            except OSError:
+                pass
+
+    global _CACHE
+    _CACHE = None
+    return {"peers": removed_peers, "links": removed_links}
 
 
 def ollama_url_for(link: dict[str, Any]) -> str:
