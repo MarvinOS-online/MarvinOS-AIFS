@@ -203,8 +203,8 @@ the gateway and file-api. Do not swallow replica/search permission errors.
 
 ## Current stable package
 
-The current stable package is **`marvinos-desktop_2026.12.19.1420`**
-(`v2026.12.19.1420`). Day-2 upgrades come from the AIFS Pages apt repo after
+The current stable package is **`marvinos-desktop_2026.12.26.1605`**
+(`v2026.12.26.1605`). Day-2 upgrades come from the AIFS Pages apt repo after
 that Release is published. Attach every `.deb` that should stay upgradable to
 an AIFS Release; the apt workflow publishes the newest version of each package
 name found on those Releases. The ISO agent still pins and stages this `.deb`

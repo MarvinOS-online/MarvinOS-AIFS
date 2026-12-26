@@ -79,7 +79,7 @@ Later: `sudo apt update && sudo apt upgrade` (or unattended-upgrades with origin
 # Pick the .deb asset from:
 #   https://github.com/MarvinOS-online/MarvinOS-AIFS/releases
 curl -fsSL -o marvinos-desktop.deb \
-  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.19.1420/marvinos-desktop_2026.12.19.1420_amd64.deb'
+  'https://github.com/MarvinOS-online/MarvinOS-AIFS/releases/download/v2026.12.26.1605/marvinos-desktop_2026.12.26.1605_amd64.deb'
 sudo apt install ./marvinos-desktop.deb
 sudo marvinos-setup
 ```
