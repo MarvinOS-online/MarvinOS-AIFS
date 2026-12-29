@@ -161,10 +161,16 @@ def _model_names(models: list[dict[str, Any]]) -> set[str]:
 
 def endpoint_can_accept_batch(ollama_url: str, role: str) -> bool:
     """Soft gate for sticky workers before claiming a batch GPU job."""
+    from marvinos_common import gpu_park
+
+    if is_loopback_url(ollama_url) and gpu_park.parked_for(ollama_url) is not None:
+        return False
     status = fetch_peer_status(ollama_url)
     if status is None:
         # Local / non-peer endpoints: exclusive locks handle concurrency.
         return True
+    if status.get("gpu_parked"):
+        return False
     limits = ((status.get("caller") or {}).get("limits") or {}).get(role) or {}
     if "can_accept_batch" in limits:
         return bool(limits["can_accept_batch"])
@@ -191,6 +197,8 @@ def score_endpoint(
 
     status = fetch_peer_status(url, timeout=rank_timeout())
     loaded: list[dict[str, Any]] = []
+    if status is not None and (status.get("gpu_parked") or status.get("gpu_busy")):
+        score -= 200.0
     if status is not None:
         caller_limits = ((status.get("caller") or {}).get("limits") or {}).get(role) or {}
         if caller_limits.get("can_accept_batch") is False:

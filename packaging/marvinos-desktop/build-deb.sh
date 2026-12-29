@@ -72,6 +72,26 @@ NAUTILUS_EXT_DIR="${STAGE}/usr/share/nautilus-python/extensions"
 mkdir -p "${NAUTILUS_EXT_DIR}"
 install -m 0644 "${APP_SRC}/nautilus_rag_exclude.py" "${NAUTILUS_EXT_DIR}/marvinos_rag_exclude.py"
 install -m 0644 "${APP_SRC}/working.mp3" "${LIB_DIR}/working.mp3"
+CHAT_EXT_DIR="${STAGE}/usr/share/gnome-shell/extensions/chat@marvinos"
+mkdir -p "${CHAT_EXT_DIR}" "${STAGE}/etc/xdg/autostart"
+install -m 0644 \
+  "${APP_SRC}/gnome-shell/chat@marvinos/metadata.json" \
+  "${APP_SRC}/gnome-shell/chat@marvinos/extension.js" \
+  "${CHAT_EXT_DIR}/"
+install -m 0755 "${APP_SRC}/enable-chat-panel.sh" "${BIN_DIR}/marvinos-chat-panel"
+cat > "${STAGE}/etc/xdg/autostart/com.marvinos.Chat.Panel.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=MarvinOS Chat top bar
+Comment=Show the MarvinOS Chat button in the GNOME top bar
+Exec=/usr/bin/marvinos-chat-panel
+Icon=user-available
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+OnlyShowIn=GNOME;
+EOF
+chmod 0644 "${STAGE}/etc/xdg/autostart/com.marvinos.Chat.Panel.desktop"
 
 cat > "${BIN_DIR}/marvinos-chat" <<'EOF'
 #!/usr/bin/env bash
@@ -511,6 +531,15 @@ fi
 # Refresh editable common package when the native venv already exists.
 if [ -x /opt/marvinos/native/.venv/bin/pip ] && [ -d /opt/marvinos/services/common ]; then
   /opt/marvinos/native/.venv/bin/pip install -e /opt/marvinos/services/common -q >/dev/null 2>&1 || true
+fi
+
+if command -v gnome-extensions >/dev/null 2>&1; then
+  if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+    uid="$(id -u "${SUDO_USER}")"
+    sudo -u "${SUDO_USER}" -H \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+      gnome-extensions enable chat@marvinos >/dev/null 2>&1 || true
+  fi
 fi
 
 if [ -x /opt/marvinos/native/bin/check-luks.sh ]; then

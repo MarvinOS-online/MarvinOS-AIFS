@@ -1239,9 +1239,12 @@ class FilesWindow(Adw.ApplicationWindow):
                 # Still transitioning — keep yellow Starting…/Stopping… label.
                 self._apply_pause_button(self._pause_target, busy=True)
         else:
+            # Status can confirm the new pause state while the stop/start
+            # request is still finishing. If that request later marks the
+            # button busy again, the target is already clear. Settle from
+            # the live flag so the control cannot stay on Stopping….
             self._indexing_paused = paused
-            if not self._pause_busy:
-                self._apply_pause_button(paused)
+            self._apply_pause_button(paused, busy=False)
         waiting = int(status.get("files_waiting") or 0)
         done = int(status.get("files_done") or 0)
         total = int(status.get("total_files") or 0)
@@ -1463,8 +1466,12 @@ class FilesWindow(Adw.ApplicationWindow):
             else:
                 units = (data or {}).get("units") or {}
                 active = sum(1 for state in units.values() if state == "active")
-                # Keep Starting…/Stopping… until /status agrees (avoids a false flash).
-                self._apply_pause_button(want_paused, busy=True)
+                if self._pause_target is None:
+                    # /status already confirmed while systemctl was finishing.
+                    self._apply_pause_button(self._indexing_paused, busy=False)
+                else:
+                    # Keep Starting…/Stopping… until /status agrees.
+                    self._apply_pause_button(want_paused, busy=True)
                 if want_paused:
                     self.notify(
                         f"Indexing paused · stopped {len(units) or 3} indexer service(s)"

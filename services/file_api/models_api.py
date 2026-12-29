@@ -23,6 +23,14 @@ from marvinos_common.model_roles import (
 )
 from marvinos_common.ollama_client import is_loopback_url
 
+from marvinos_common.access import get_current_principal
+from model_library import (
+    _read_cache,
+    annotate_library,
+    fits_gpu,
+    library_models,
+)
+
 
 class ModelApplyRequest(BaseModel):
     role: str = Field(..., min_length=1, max_length=32)
@@ -33,6 +41,16 @@ class ModelApplyRequest(BaseModel):
 
 class ModelPullRequest(BaseModel):
     model: str = Field(..., min_length=1, max_length=120)
+    fleet: bool = True
+
+
+class DeepDefaultRequest(BaseModel):
+    model: str = Field(..., min_length=1, max_length=300)
+
+
+class LibraryInstallRequest(BaseModel):
+    model: str = Field(..., min_length=1, max_length=160)
+    engine: str = Field(default="ollama", max_length=32)
     fleet: bool = True
 
 
@@ -285,12 +303,128 @@ def _fanout(path: str, body: dict[str, Any], *, timeout: float) -> list[dict[str
     return results
 
 
-def list_models() -> dict[str, Any]:
+def _uid() -> int | None:
+    principal = get_current_principal()
+    return int(principal.uid) if principal is not None else None
+
+
+def _standard_vram(*, fleet: bool = True) -> int:
+    """VRAM of the GPU that runs standard models; thin clients use a fleet peer's."""
+    import deep_fleet
+    import deep_models
+
+    vram = deep_models.vram_bytes()
+    if vram or not fleet:
+        return vram
+    try:
+        return int(max((float(p.get("vram_mib") or 0) for p in deep_fleet.peers()), default=0)) * 1024 * 1024
+    except Exception:
+        return 0
+
+
+def _standard_models(vram: int) -> list[dict[str, Any]]:
+    rows = []
+    for row in _catalog():
+        item = dict(row)
+        try:
+            size = int(item.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if not fits_gpu(size, vram):
+            item["too_large"] = True
+        rows.append(item)
+    return rows
+
+
+def _deepthink_state() -> dict[str, Any]:
+    import deep_models
+    import deep_thinking
+
+    try:
+        supported = deep_models.supported()
+        rows = deep_thinking.fleet_models(_uid())
+    except Exception:
+        supported, rows = False, []
+    models = [
+        {
+            "id": str(row.get("id") or ""),
+            "name": str(row.get("name") or row.get("id") or ""),
+            "label": str(row.get("label") or row.get("name") or row.get("id") or ""),
+            "size": int(row.get("size") or 0),
+            "peer": str(row.get("peer") or ""),
+        }
+        for row in rows
+    ]
+    default = deep_thinking.default_model(rows) if rows else ""
+    chosen = next((m["id"] for m in models if default in {m["id"], m["name"]}), "")
     return {
+        "supported": supported,
+        "engine_installed": deep_models.engine_installed() if supported else False,
+        "configured": deep_models.configured(),
+        "installing": deep_models.status()["state"] == "running",
+        "models": models,
+        "default": chosen,
+    }
+
+
+def list_models(*, fleet: bool = True) -> dict[str, Any]:
+    vram = _standard_vram(fleet=fleet)
+    data: dict[str, Any] = {
         "roles": public_roles(),
-        "models": _catalog(),
+        "models": _standard_models(vram),
+        "conventional_vram_bytes": vram,
         "fleet": bool(_fleet_members()),
     }
+    if fleet:
+        data["deepthink"] = _deepthink_state()
+    return data
+
+
+def set_deepthink_default(req: DeepDefaultRequest) -> dict[str, Any]:
+    import deep_models
+    import deep_thinking
+
+    wanted = req.model.strip()
+    row = next((r for r in deep_thinking.fleet_models(_uid()) if wanted in {r.get("id"), r.get("name")}), None)
+    if row is None:
+        raise HTTPException(status_code=400, detail=f"{wanted} is not on the DeepThink list")
+    deep_models.set_default(str(row.get("id")))
+    return _deepthink_state()
+
+
+def list_library(*, refresh: bool = False) -> dict[str, Any]:
+    vram = _standard_vram()
+    installed_ollama = {str(row.get("name") or "") for row in _catalog() if row.get("name")}
+    try:
+        rows = library_models(refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not query the model library: {exc}") from exc
+    models = annotate_library(rows, installed_ollama=installed_ollama, vram_bytes=vram)
+    return {
+        "models": models,
+        "conventional_vram_bytes": vram,
+        "count": len(models),
+    }
+
+
+def install_library_model(req: LibraryInstallRequest) -> dict[str, Any]:
+    engine = str(req.engine or "ollama").strip().lower() or "ollama"
+    model = str(req.model or "").strip()
+    if engine == "magnitude":
+        raise HTTPException(status_code=400, detail="Add Magnitude models from the DeepThink models list")
+    if engine != "ollama":
+        raise HTTPException(status_code=400, detail="Unknown model engine")
+    cached = (_read_cache() or {}).get("models") or []
+    known = next((r for r in cached if isinstance(r, dict) and r.get("name") == model), None)
+    if known and not fits_gpu(int(known.get("size") or 0), _standard_vram()):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{model} is too large for this GPU. Choose a DeepThink model instead.",
+        )
+    pull = ModelPullRequest(model=model, fleet=req.fleet)
+    result = pull_model(pull)
+    result["engine"] = "ollama"
+    return result
 
 
 def pull_model(req: ModelPullRequest) -> dict[str, Any]:
@@ -356,6 +490,21 @@ def register_model_routes(app: FastAPI, *, repo) -> None:
     def ops_list_models() -> dict[str, Any]:
         return list_models()
 
+    @app.post("/ops/models/deepthink-default")
+    def ops_deepthink_default(req: DeepDefaultRequest) -> dict[str, Any]:
+        return set_deepthink_default(req)
+
+    @app.get("/ops/models/library")
+    def ops_list_library(refresh: bool = False) -> dict[str, Any]:
+        return list_library(refresh=refresh)
+
+    @app.post("/ops/models/library/install")
+    def ops_install_library_model(req: LibraryInstallRequest) -> dict[str, Any]:
+        try:
+            return install_library_model(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/ops/models/pull")
     def ops_pull_model(req: ModelPullRequest) -> dict[str, Any]:
         try:
@@ -372,7 +521,7 @@ def register_model_routes(app: FastAPI, *, repo) -> None:
 
     @app.get("/ops/models/receive-status")
     def ops_models_receive_status() -> dict[str, Any]:
-        return list_models()
+        return list_models(fleet=False)
 
     @app.post("/ops/models/receive-pull")
     def ops_models_receive_pull(req: ModelPullRequest) -> dict[str, Any]:

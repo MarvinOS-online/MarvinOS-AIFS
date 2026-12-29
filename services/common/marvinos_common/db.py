@@ -2604,7 +2604,9 @@ class FSIRepository:
             )
             return int(cur.rowcount or 0) > 0
 
-    def requeue_stub_vision(self, *, limit: int = 100000) -> int:
+    def requeue_stub_vision(
+        self, *, limit: int = 100000, max_bytes: int | None = None
+    ) -> int:
         """Return indexed images that only have cheap media metadata to the vision queue."""
         from marvinos_common.vision_text import is_real_vision_description
 
@@ -2612,15 +2614,16 @@ class FSIRepository:
         updated = 0
         last_id = 0
         note = "vision requeue: indexed row only had media metadata"
+        size_limit = int(max_bytes) if max_bytes else 0
         with self.connect() as conn:
             while remaining > 0:
                 rows = conn.execute(
                     """
-                    SELECT id, image_description FROM files
+                    SELECT id, image_description, size FROM files
                     WHERE deleted = 0
                       AND parent_id IS NULL
                       AND content_type = 'image'
-                      AND processing_status IN ('indexed', 'unchanged')
+                      AND processing_status IN ('indexed', 'unchanged', 'error')
                       AND id > ?
                     ORDER BY id ASC
                     LIMIT ?
@@ -2636,6 +2639,11 @@ class FSIRepository:
                     for row in rows
                     if row and row["id"] is not None
                     and not is_real_vision_description(row["image_description"])
+                    and (
+                        size_limit <= 0
+                        or row["size"] is None
+                        or int(row["size"]) <= size_limit
+                    )
                 ]
                 if not ids:
                     continue
@@ -3457,12 +3465,12 @@ class FSIRepository:
     def active_file_signatures(
         self,
     ) -> dict[str, tuple[int | None, str | None, str | None]]:
-        """Return {path: (size, modified_time, processing_status)} for active root files."""
+        """Return {path: (size, modified_time, processing_status, processing_error)} for active root files."""
         out: dict[str, tuple[int | None, str | None, str | None]] = {}
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT path, size, modified_time, processing_status
+                SELECT path, size, modified_time, processing_status, processing_error
                 FROM files
                 WHERE deleted = 0 AND parent_id IS NULL
                 """
@@ -3474,6 +3482,7 @@ class FSIRepository:
                     str(r["processing_status"])
                     if r["processing_status"] is not None
                     else None,
+                    str(r["processing_error"]) if r["processing_error"] is not None else None,
                 )
         return out
 
@@ -3546,7 +3555,12 @@ class FSIRepository:
                 )
         return out
 
-    def stats(self, *, vision_pipeline: bool = False) -> dict[str, Any]:
+    def stats(
+        self,
+        *,
+        vision_pipeline: bool = False,
+        vision_max_image_bytes: int | None = None,
+    ) -> dict[str, Any]:
         """Index progress with per-stage credit.
 
         Each file is one unit of work. Job-queue rows are reported separately
@@ -3585,6 +3599,34 @@ class FSIRepository:
                 rs = r["rag_status"]
                 by_status[ps] = by_status.get(ps, 0) + cnt
                 by_rag[rs] = by_rag.get(rs, 0) + cnt
+            stub_waiting = 0
+            if vision_pipeline:
+                from marvinos_common.vision_text import is_real_vision_description
+
+                size_limit = int(vision_max_image_bytes or 0)
+                for row in conn.execute(
+                    """
+                    SELECT image_description, size, processing_status
+                    FROM files
+                    WHERE deleted = 0
+                      AND parent_id IS NULL
+                      AND content_type = 'image'
+                      AND processing_status IN ('indexed', 'unchanged', 'error')
+                    """
+                ):
+                    if is_real_vision_description(row["image_description"]):
+                        continue
+                    size = int(row["size"]) if row["size"] is not None else 0
+                    if size_limit > 0 and size > size_limit:
+                        continue
+                    stub_waiting += 1
+                    status_name = str(row["processing_status"] or "")
+                    if status_name in by_status and by_status[status_name] > 0:
+                        by_status[status_name] -= 1
+                if stub_waiting:
+                    by_status["pending_vision"] = (
+                        int(by_status.get("pending_vision", 0)) + stub_waiting
+                    )
             errors = int(by_status.get("error", 0))
             pending_jobs = int(
                 conn.execute(
@@ -3646,6 +3688,10 @@ class FSIRepository:
                 remaining = max(0.0, work_total - earned)
                 progress_percent = round(100.0 * earned / work_total, 1)
                 waiting_percent = round(100.0 * remaining / work_total, 1)
+                # A few half-finished vision files can round to 100.0 while work remains.
+                if remaining > 0 and progress_percent >= 100.0:
+                    progress_percent = 99.9
+                    waiting_percent = 0.1
 
             files_done = sum(
                 int(by_status.get(s, 0)) for s in ("indexed", "unchanged", "error")
@@ -4077,8 +4123,18 @@ class FSIRepository:
         return time.time() < until
 
     def indexing_held(self) -> bool:
-        """True when indexers must not claim new work (manual pause or interactive yield)."""
-        return self.indexing_paused() or self.indexing_yielded()
+        """True when indexers must not claim new work.
+
+        Manual pause, interactive Search/Ask yield, or an active GPU session lease.
+        """
+        if self.indexing_paused() or self.indexing_yielded():
+            return True
+        try:
+            from marvinos_common.gpu_session import active as gpu_session_active
+
+            return gpu_session_active()
+        except Exception:
+            return False
 
     def _write_yield_until(self, until: float) -> None:
         self.set_state("indexing_yield_until", f"{until:.3f}")

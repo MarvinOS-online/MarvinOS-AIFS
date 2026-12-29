@@ -18,7 +18,8 @@ if str(_FILE_API) not in sys.path:
     sys.path.insert(0, str(_FILE_API))
 
 
-def test_begin_end_refcount_and_grace(tmp_path: Path):
+def test_begin_end_refcount_and_grace(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MARVINOS_GPU_SESSION_PATH", str(tmp_path / "gpu-session.json"))
     repo = FSIRepository(tmp_path / "fsi.db")
     assert not repo.indexing_yielded()
     assert not repo.indexing_held()
@@ -45,7 +46,8 @@ def test_begin_end_refcount_and_grace(tmp_path: Path):
     assert not repo.indexing_held()
 
 
-def test_lease_expiry_after_simulated_crash(tmp_path: Path):
+def test_lease_expiry_after_simulated_crash(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MARVINOS_GPU_SESSION_PATH", str(tmp_path / "gpu-session.json"))
     repo = FSIRepository(tmp_path / "fsi.db")
     repo.begin_interactive_yield()
     assert repo.indexing_yielded()
@@ -59,7 +61,8 @@ def test_lease_expiry_after_simulated_crash(tmp_path: Path):
     assert not crashed.indexing_held()
 
 
-def test_indexing_held_for_pause_or_yield(tmp_path: Path):
+def test_indexing_held_for_pause_or_yield(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MARVINOS_GPU_SESSION_PATH", str(tmp_path / "gpu-session.json"))
     repo = FSIRepository(tmp_path / "fsi.db")
     repo.set_indexing_paused(True)
     assert repo.indexing_paused()
@@ -73,7 +76,8 @@ def test_indexing_held_for_pause_or_yield(tmp_path: Path):
     repo.end_interactive_yield()
 
 
-def test_end_yield_does_not_clear_manual_pause(tmp_path: Path):
+def test_end_yield_does_not_clear_manual_pause(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MARVINOS_GPU_SESSION_PATH", str(tmp_path / "gpu-session.json"))
     repo = FSIRepository(tmp_path / "fsi.db")
     repo.set_indexing_paused(True)
     repo.begin_interactive_yield()

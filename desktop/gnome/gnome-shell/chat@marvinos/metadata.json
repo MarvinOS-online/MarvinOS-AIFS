@@ -1,0 +1,8 @@
+{
+  "uuid": "chat@marvinos",
+  "name": "MarvinOS Chat",
+  "description": "Top bar button that opens MarvinOS Chat and starts listening.",
+  "version": 2,
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/MarvinOS-online/MarvinOS-AIFS"
+}

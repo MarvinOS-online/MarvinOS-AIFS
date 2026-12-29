@@ -367,13 +367,22 @@ _RAG_TARGET_WORDS = frozenset(
     {
         "file",
         "files",
+        "filesystem",
         "invoice",
         "invoices",
         "resume",
         "document",
         "documents",
         "folder",
+        "folders",
         "computer",
+        "local",
+        "picture",
+        "pictures",
+        "photo",
+        "photos",
+        "image",
+        "images",
     }
 )
 _PERSON_NAME_RE = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
@@ -410,7 +419,9 @@ def heuristic_search_target(question: str) -> tuple[str, bool]:
     """Guess web vs RAG when the planner omitted a target."""
     words = set(_norm_words(question))
     web = bool(words & _WEB_TARGET_WORDS) or _looks_like_public_web_ask(question)
-    rag = bool(words & _RAG_TARGET_WORDS) or "my" in words
+    rag = bool(words & _RAG_TARGET_WORDS) or "my" in words or "filesystem" in words
+    if "file" in words and "system" in words:
+        rag = True
     if web and rag:
         return "both", False
     if web:
@@ -451,12 +462,51 @@ def web_research_query(
     return planned or asked or " ".join(subjects)
 
 
+_ACK_INTENT_RE = re.compile(
+    r"\b(?:i['’]ll|i will|let me|looking up|look up|search(?:ing)?|check(?:ing)?|find(?:ing)?)\b",
+    re.IGNORECASE,
+)
+_ACK_FACT_WORDS = frozenset(
+    {
+        "sunny",
+        "rain",
+        "raining",
+        "cloudy",
+        "snow",
+        "snowing",
+        "degrees",
+        "currently",
+        "fahrenheit",
+        "celsius",
+        "humidity",
+        "forecast",
+    }
+)
+
+
+def acknowledgment_restates(ack: str, question: str) -> bool:
+    """True when the planner ack restates the lookup instead of answering it."""
+    text = re.sub(r"\s+", " ", (ack or "").strip())
+    if not text:
+        return False
+    asked = question or ""
+    ack_nums = set(re.findall(r"\d+", text))
+    asked_nums = set(re.findall(r"\d+", asked))
+    if ack_nums - asked_nums:
+        return False
+    ack_words = {w.casefold() for w in re.findall(r"[A-Za-z']+", text)}
+    asked_words = {w.casefold() for w in re.findall(r"[A-Za-z']+", asked)}
+    if (ack_words & _ACK_FACT_WORDS) - asked_words:
+        return False
+    return bool(_ACK_INTENT_RE.search(text))
+
+
 def spoken_acknowledgment(question: str, plan: RetrievalPlan | None = None) -> str:
     """Short spoken/text ack that restates the request without answering it."""
     if plan is not None and plan.needs_clarification:
         return (plan.clarify_question or "").strip()
     ack = ((plan.acknowledgment if plan is not None else "") or "").strip()
-    if ack:
+    if ack and acknowledgment_restates(ack, question):
         return ack[:240]
     cleaned = re.sub(r"\s+", " ", (question or "").strip()).rstrip(".?!")
     if not cleaned:
@@ -665,7 +715,14 @@ def _parse_llm_plan(raw: str, fallback: RetrievalPlan) -> RetrievalPlan | None:
         relevant_information=info,
         needs_clarification=False,
         clarify_question="",
-        acknowledgment=str(data.get("acknowledgment") or data.get("ack") or "").strip()[:240],
+        acknowledgment=(
+            str(data.get("acknowledgment") or data.get("ack") or "").strip()[:240]
+            if acknowledgment_restates(
+                str(data.get("acknowledgment") or data.get("ack") or ""),
+                question,
+            )
+            else ""
+        ),
         rationale=rationale[:320],
         source="llm",
         search_target=_normalize_search_target(data.get("search_target")),

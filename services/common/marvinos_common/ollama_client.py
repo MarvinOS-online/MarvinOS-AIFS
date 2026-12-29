@@ -448,6 +448,77 @@ class OllamaClient:
         with _attestation_lock:
             _attestation_ok_until[netloc] = time.monotonic() + _ATTESTATION_TTL_SEC
 
+    def _targets_this_host_gpu(self) -> bool:
+        if is_loopback_url(self.base_url):
+            return True
+        try:
+            host = (urlparse(self.base_url).hostname or "").lower()
+        except Exception:
+            return False
+        if not host:
+            return False
+        names = {"localhost", socket.gethostname().lower(), socket.getfqdn().lower()}
+        if host in names:
+            return True
+        try:
+            local_ips = {
+                item[4][0]
+                for item in socket.getaddrinfo(socket.gethostname(), None)
+                if item and item[4]
+            }
+        except OSError:
+            return False
+        return host in local_ips
+
+    def _await_local_gpu_session(self) -> None:
+        """Pause this host's Ollama GPU calls while another app holds the session."""
+        if not self._targets_this_host_gpu():
+            return
+        try:
+            from marvinos_common.gpu_session import wait_until_allowed
+
+            wait_until_allowed()
+        except Exception:
+            return
+
+    def _offload_parked(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout: float | None,
+        role: str | None,
+        priority: str | None,
+        **kwargs: Any,
+    ) -> httpx.Response | None:
+        """Send work for a parked local endpoint to a fleet peer."""
+        from marvinos_common import gpu_park
+
+        state = gpu_park.parked_for(self.base_url)
+        if state is None:
+            return None
+        use_priority = (priority or self.priority or "batch").strip().lower()
+        if use_priority == "batch":
+            while gpu_park.parked_for(self.base_url) is not None:
+                time.sleep(1.0)
+            return None
+        body = kwargs.get("json") if isinstance(kwargs.get("json"), dict) else {}
+        model = str(body.get("model") or "")
+        if body.get("keep_alive") == "45s":
+            kwargs = {**kwargs, "json": {**body, "keep_alive": "15m"}}
+        for target in gpu_park.offload_targets(state, model):
+            peer = OllamaClient(target, timeout=self.timeout, role=role or self.role, priority=use_priority)
+            try:
+                resp = peer._request(method, path, timeout=timeout, role=role, priority=use_priority, **kwargs)
+            except Exception:
+                continue
+            if resp.status_code < 400:
+                return resp
+        gpu_park.request_release(f"no peer could serve {model or 'this request'}")
+        if not gpu_park.wait_cleared(self.base_url, max(float(timeout or self.timeout), 120.0)):
+            raise PeerRateLimited("This GPU is holding a deep-thinking model", retry_after=10.0)
+        return None
+
     def _request(
         self,
         method: str,
@@ -461,6 +532,12 @@ class OllamaClient:
         timeout = kwargs.pop("timeout", None)
         if path not in {"/healthz", "/fleet/attestation"}:
             self._ensure_attestation()
+        if path in {"/api/generate", "/api/chat", "/api/embeddings", "/api/embed"}:
+            if is_loopback_url(self.base_url):
+                moved = self._offload_parked(method, path, timeout=timeout, role=role, priority=priority, **kwargs)
+                if moved is not None:
+                    return moved
+            self._await_local_gpu_session()
         try:
             with self._http(
                 timeout=timeout, role=role, priority=priority

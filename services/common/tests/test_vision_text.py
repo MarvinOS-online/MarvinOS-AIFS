@@ -29,6 +29,37 @@ def test_caption_is_real_vision():
     )
 
 
+def test_document_caption_survives_finalize():
+    from marvinos_common.vision_text import finalize_vision_description
+
+    raw = (
+        "This is a Combined Tax Statement for Forms 1098, 1099, 5498 for Tax Year 2022, "
+        "issued by the Department of the Treasury."
+    )
+    kept = finalize_vision_description(raw)
+    assert "Tax Year 2022" in kept
+    assert is_real_vision_description(kept)
+
+
+def test_photo_caption_with_structure_survives_finalize():
+    from marvinos_common.vision_text import finalize_vision_description
+
+    raw = (
+        "A close-up view of rusted metal pipes forming a broken structure, "
+        "surrounded by gravel on a sandy beach."
+    )
+    kept = finalize_vision_description(raw)
+    assert "broken structure" in kept
+    assert is_real_vision_description(kept)
+
+
+def test_finalize_still_drops_chain_of_thought():
+    from marvinos_common.vision_text import finalize_vision_description
+
+    raw = "Okay, let's check the filename and mention readable text."
+    assert finalize_vision_description(raw) == ""
+
+
 def _insert_image(repo: FSIRepository, path: str, digest: str, description: str, status: str) -> int:
     now = utc_now()
     with repo.connect() as conn:

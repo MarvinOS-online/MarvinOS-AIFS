@@ -144,6 +144,34 @@ class AskRetrievalPlanTests(unittest.TestCase):
             "I will look up John Vincent employers.",
         )
 
+    def test_planner_ack_that_answers_weather_is_replaced(self) -> None:
+        def fake_llm(model, prompt, **kwargs):
+            return (
+                '{"intent":"weather inquiry",'
+                '"subject_tokens":["philadelphia","weather"],'
+                '"relevant_information":["weather in Philadelphia"],'
+                '"search_keywords":"philadelphia weather",'
+                '"semantic_query":"philadelphia weather",'
+                '"prefer_doc_classes":[],'
+                '"needs_clarification":false,'
+                '"clarify_question":"",'
+                '"acknowledgment":"The weather in Philadelphia is currently sunny with a high of 75 degrees.",'
+                '"rationale":"public fact",'
+                '"search_target":"web"}'
+            )
+
+        plan = plan_ask_retrieval(
+            "tell me about the weather in Philadelphia",
+            llm_generate=fake_llm,
+            model="qwen2.5:1.5b",
+            prompt_text="{{user_query}}",
+        )
+        self.assertEqual(plan.acknowledgment, "")
+        self.assertEqual(
+            spoken_acknowledgment("tell me about the weather in Philadelphia", plan),
+            "I'll search the web for tell me about the weather in Philadelphia.",
+        )
+
     def test_prepared_plan_round_trips_for_reuse(self) -> None:
         plan = plan_ask_retrieval_fallback("grocery spending last month")
         restored = plan_from_mapping(plan.as_status())
@@ -176,6 +204,16 @@ class AskRetrievalPlanTests(unittest.TestCase):
         self.assertEqual(
             heuristic_search_target("Where has John Vincent worked?"),
             ("rag", True),
+        )
+        self.assertEqual(
+            heuristic_search_target("Can you show me pictures of trees?"),
+            ("rag", False),
+        )
+        self.assertEqual(
+            heuristic_search_target(
+                "all the files that contain pictures of trees"
+            ),
+            ("rag", False),
         )
 
     def test_web_query_keeps_the_asked_adoption_facet(self) -> None:

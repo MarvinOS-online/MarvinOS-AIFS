@@ -106,6 +106,20 @@ def test_quoted_selected_filename_with_comma_passes():
     assert ok is True
 
 
+def test_quoted_web_title_matches_despite_dropped_comma():
+    answer, ok = verify_ask_grounding(
+        'According to "Philadelphia PA Hourly Weather | AccuWeather", it is 46°F.',
+        "Web source: Philadelphia, PA Hourly Weather | AccuWeather\n"
+        "URL: https://www.accuweather.com/en/us/philadelphia/19102/hourly-weather-forecast/350540\n"
+        "The current temperature is 46°F.\n",
+        selected_paths=[
+            "https://www.accuweather.com/en/us/philadelphia/19102/hourly-weather-forecast/350540"
+        ],
+    )
+    assert ok is True
+    assert "46°F" in answer
+
+
 def test_apostrophe_prose_not_treated_as_quote():
     """ASCII apostrophes in possessives must not trigger quote grounding."""
     answer, ok = verify_ask_grounding(

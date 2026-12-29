@@ -1,9 +1,195 @@
 # MarvinOS stack notes
 
+## Chat runs the installed code generator
+
+- A Chat request to write code runs `/usr/bin/marvinos-coder generate` as the logged-in user.
+- File API finds an installed generator before a development checkout named in `generators.json`.
+- How to call the routes: `docs/file-api-generate.md`.
+- Setup is not required. After install, restart File API, then reopen Chat and refresh the Web Console.
+
+## Chat can generate images, music, and code
+
+- A Chat request to draw an image, compose a song, or write code calls the local generator and shows the created file in the conversation.
+- File searches such as “show me pictures of trees” still search indexed files.
+- How to call the routes: `docs/file-api-generate.md`.
+- Setup is not required. After install, restart File API, then reopen Chat and refresh the Web Console.
+
+## Chat API for other applications
+
+- Another local application can ask Chat questions and keep a conversation through File API `/chat/*` while the MarvinOS Chat window is closed.
+- How to call those routes: `docs/file-api-chat.md`.
+- Setup is not required.
+
+## Chat creates office documents
+
+- With MarvinOS Office installed, Chat can create, edit, convert, and preview documents, spreadsheets, and slide decks.
+- Reports search local files first and keep a group of matching folders. The web is used only when those local files are not enough.
+- Reports read the full text of up to 14 source documents, and repeated figures and invoice totals are copied into tables directly.
+- Each created file appears in the conversation with a preview and an Open button.
+- File API forwards `/office/*` to MarvinOS Office as the calling user.
+- The indexer reads legacy `.ppt` files through MarvinOS Office.
+- Setup is not required. After install, restart File API and the indexer, then reopen Chat and refresh the Web Console.
+
+## Settings manages standard and DeepThink models
+
+- The Models page has a Standard models section for Ollama models that fit on the GPU and a DeepThink models section for Magnitude models that are too large for it.
+- Explore models lists only standard Ollama models that fit on the GPU.
+- Choose DeepThink models opens the same chooser Chat uses, and Default DeepThink model sets which one new conversations use.
+- Files Connection, Chat Preferences, and the Web Console Connection dialog have the same sections.
+- Setup is not required. After install, restart File API, then reopen Settings and refresh the Web Console.
+
+## Choose DeepThink models
+
+- The first time Deep thinking is turned on, Chat lists Magnitude models that are too large to fit on this computer's GPU. Checked models are downloaded and added to the DeepThink list.
+- If Magnitude is missing, the chooser can install it.
+- Edit list beside the DeepThink model picker changes that list later.
+- Setup is not required. After install, restart File API, then reopen Chat and refresh the Web Console.
+
+## Deep thinking uses fleet peers
+
+- When a fleet peer has spare capacity, Chat keeps the deep-thinking model loaded and sends normal model work to the least-busy peer.
+- A peer that has the deep-thinking model can run the turn itself.
+- After 10 idle minutes, or when no peer is free, the normal models come back.
+- Setup is not required. After install, restart the MarvinOS services, then reopen Chat and refresh the Web Console.
+
+## Repeating a question keeps the earlier answer
+
+- When a new conversation continues an earlier one and the same question is asked again, Chat keeps the earlier answer and adds the new one below it.
+- The Web Console Chat view does the same.
+- Setup is not required. After install, reopen Chat and refresh the Web Console.
+
+## Chat model picker and wider deep-thinking search
+
+- Chat has a model picker for each conversation. It lists installed chat models and leaves out the RAG, ranking, summary, and vision models.
+- With deep thinking on, the picker lists only the DeepThink models.
+- Deep thinking searches more files and sends up to three times as much source material to the large model.
+- The Web Console Chat view has the same picker.
+- Setup is not required. After install, restart File API, then reopen Chat and refresh the Web Console.
+
+## Chat deep thinking
+
+- Chat has a Deep thinking switch for each conversation. While it is on, questions are answered by a larger Magnitude model.
+- File API unloads the resident Ollama models, loads the Magnitude model, asks it the question with the usual sources, stops it, and reloads the resident models.
+- Asking Chat to use deep thinking, or a hard question, asks for confirmation first.
+- The Web Console Chat view has the same switch and confirmation.
+- Setup is not required. After install, restart File API, then reopen Chat and refresh the Web Console.
+
+## Reopened Chat conversations show their full text
+
+- When Chat is reopened or an earlier conversation is opened, each message shows its full text instead of a thin strip.
+- Messages can still be selected and copied.
+- Setup is not required. After install, reopen Chat.
+
+## Indexing no longer finishes while photo captions fail
+
+- A photo caption is kept when it uses ordinary words such as structure.
+- An image whose vision caption failed stays in the waiting count, so pause does not show the index as 100% done.
+- Resume leaves those unchanged images for vision instead of scanning them again as new files.
+- Progress stays below 100% while any file is still waiting.
+- Setup is not required. After install, restart the indexer services, then reopen Files and refresh the Web Console.
+
+## Chat top bar starts listening
+
+- Clicking the MarvinOS Chat button in the GNOME top bar opens Chat and starts listening, the same way saying the wake word does.
+- Chat greets if needed, then waits for the request. Opening Chat from the app launcher still waits for the wake word.
+- Setup is not required. After install, reopen Chat. If the top-bar button still only opens Chat, log out and back in so GNOME can load the new panel extension.
+
+## Indexing stays unfinished while image captions are stubs
+
+- A vision caption is kept when it describes a document or another scene that does not use words like person or blue.
+- An image that still has only a format-and-size stub stays in the waiting count, so pause and resume do not show the index as 100% done.
+- Resume requeues those stub images for vision. Images larger than the vision size limit stay indexed with their media stub.
+- After vision writes image metadata, the stored file time and hash match the file on disk, so the resume scan does not treat that write as a new file.
+- Setup is not required. After install, restart the indexer services, then reopen Files and refresh the Web Console.
+
+## Chat has a box for typed messages
+
+- The Chat conversation now has a message box and a Send button, so a question can be typed as well as spoken.
+- Enter sends the typed message. Shift+Enter starts a new line.
+- The space under the type box and Send matches the gap between that box and the conversation above it.
+- The gear still shows and hides Ask and Search. The Web Console Chat view has the same message box.
+- Setup is not required. After install, reopen Chat and refresh the Web Console.
+
+## Chat deep-thinking hook design
+
+- Chat has a written design for an MCP tool that can hand one hard question to Magnitude.
+- The design unloads the resident Ollama models by name, loads the large model, then restores Qwen 2.5 7B, the 1.5B ranking model, and the vision model. It does not stop the Ollama services.
+- The tool is for workloads too complicated for the 7B-class resident models. It stays off ordinary turns, because offering it on every turn burns context.
+- This is documentation only. The running Chat service does not have the hook yet.
+- Design and routes: `docs/file-api-chat-deep-thinking.md`.
+
+## Chat keeps file questions on this computer
+
+- A question about files, pictures, or photos stays on local RAG unless the person asks for the web.
+- After Chat asks to narrow a search, the follow-up answer is searched again with the original question.
+- “Show me pictures of trees” and “all the files that contain pictures of trees” open the local results folder.
+- Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## Chat opens a folder of every matching picture
+
+- Asking Chat to open a folder of all the pictures of a subject searches that subject, returns every hit, and opens the results folder.
+- Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## Chat GPU lease keeps the spoken turn moving
+
+- When Chat hears speech, it sends the GPU session acquire and continues the spoken turn while the grant arrives.
+- File API writes the lease and returns as soon as indexing stops claiming new work.
+- Setup is not required. Restart File API after install, then reopen Chat.
+
+## Chat top bar, results folder, and all search hits
+
+- A GNOME top-bar button opens MarvinOS Chat, the same way the Voice button starts dictation.
+- Chat can open a Files-style virtual results folder of the current search hits.
+- Asking to see all the files from a search skips the ranker and returns every hit, the same way Files Search does with Rank off and the result cap off.
+- The Web Console Chat view has Rank, Use result cap, and Show all results.
+- Setup is not required. After install, reopen Chat and refresh the Web Console. If the Chat top-bar button is missing, log out and back in so GNOME can load the new panel extension.
+
+## Chat answers a related interruption without asking first
+
+- When you interrupt, Chat judges whether the speech is related to the current topic.
+- If that is more than fifty percent likely, Chat answers instead of asking whether you were talking to it.
+- If you then say you were not speaking to Chat, it stops listening and goes back to the wake keyword.
+- Setup is not required. After install, reopen Chat.
+
+## Chat can hold a casual conversation
+
+- Chat still searches when you ask for facts, files, or current information.
+- A conversational follow-up, such as a reaction or an opinion, is answered as chat instead of starting another search.
+- Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## Chat wake holds the GPU for the spoken turn
+
+- When Chat hears the wake keyword, it sends a shared GPU session acquire and continues the spoken turn.
+- Indexing stops claiming new work, and other Ollama GPU sessions wait or are refused, including inbound fleet Ollama requests.
+- Whisper and TTS stay available so Chat can still hear and speak.
+- The lease is released when Chat goes back to listening for the wake keyword, when Chat closes, or when the holder stops refreshing it.
+- Any local app can use the same `GET/POST /gpu/session` lease. Setup is not required. After install, reopen Chat.
+
+## Chat barge-in pauses the spoken answer
+
+- When you interrupt, Chat pauses the current answer instead of letting it keep talking in the background.
+- If the interruption is not a new request, the answer continues from the same place.
+- A new question stops the previous answer, including speech that is still being prepared.
+- Setup is not required. After install, reopen Chat.
+
+## Chat uses the original echo canceller again
+
+- Chat loads the WebRTC canceller and sends its own speech through `marvinos_ec_sink`.
+- Wake listen uses the cancelled microphone `marvinos_ec_source`.
+- The first wake no longer plays a delay-measurement tone.
+- Setup is not required. After install, reopen Chat.
+
+## Chat weather answers wait for the search
+
+- Before a lookup, Chat restates what it will search for. It does not speak a guessed weather answer.
+- A weather answer quotes web page titles even when a comma is missing, as long as that page is in the search results.
+- Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
 ## Settings can choose Ollama models
 
 - MarvinOS Settings has a Models page that lists installed Ollama models and assigns them to Chat, RAG, Vision, indexing summary, and search ranking.
-- Explore models opens the Ollama library at https://ollama.com/library so you can look models over before pulling a name.
+- Explore models queries the available model library. You can install a model from that list. A DeepThink tag marks only the models that need Magnitude on this machine.
+- Files Connection, Chat Preferences, and the Web Console Connection dialog have the same controls.
 - Files Connection, Chat Preferences, and the Web Console Connection dialog have the same controls.
 - Replacing the RAG or vision model asks for confirmation because every file or photo on this system and across the fleet has to be reindexed, which can take hours to days.
 - Setup is not required. Restart File API after install, then reopen Settings and refresh the Web Console.
@@ -157,7 +343,7 @@
 
 - The Assistant label stays hidden until Chat has an answer to show.
 - When you end a spoken conversation, the last thing you said stays in the conversation window.
-- While Chat is speaking, it pauses if it hears someone talk. A relevant interruption becomes the next question. If the speech does not fit the conversation, Chat asks whether you were talking to it, and if not, whether it should keep speaking.
+- While Chat is speaking, it pauses if it hears someone talk. A related interruption becomes the next question. If the speech does not fit the conversation, Chat asks whether you were talking to it, and if not, whether it should keep speaking.
 - The Web Console Chat view keeps the same conversation labels and closing line.
 - Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
 

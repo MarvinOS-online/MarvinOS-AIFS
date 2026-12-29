@@ -44,6 +44,8 @@ if _COMMON_ROOT.is_dir() and str(_COMMON_ROOT) not in sys.path:
 from marvinos_common import fleet_roster  # noqa: E402
 from marvinos_common import fleet_sync_state  # noqa: E402
 from marvinos_common import gpu_bench  # noqa: E402
+from marvinos_common import gpu_park  # noqa: E402
+from marvinos_common import gpu_session  # noqa: E402
 from marvinos_common.db import FSIRepository  # noqa: E402
 from marvinos_common.local_auth import (  # noqa: E402
     TOKEN_HEADER,
@@ -778,6 +780,64 @@ async def peer_models_apply(request: Request) -> dict[str, Any]:
     return response.json()
 
 
+def _relay_file_api(response: httpx.Response, fallback: str) -> dict[str, Any]:
+    if response.status_code != 200:
+        detail: Any = response.text or fallback
+        try:
+            detail = response.json().get("detail") or detail
+        except Exception:
+            pass
+        raise HTTPException(status_code=response.status_code, detail=detail)
+    return response.json()
+
+
+@app.get("/peer/deep-thinking")
+def peer_deep_thinking(request: Request) -> dict[str, Any]:
+    _require_fleet_snapshot_peer(request)
+    response = _file_api_request("GET", "/ops/deep-thinking/receive-status", timeout=15.0)
+    return _relay_file_api(response, "Deep thinking status failed")
+
+
+@app.post("/peer/deep-thinking/run")
+async def peer_deep_thinking_run(request: Request) -> Response:
+    _require_fleet_snapshot_peer(request)
+    token = load_local_api_token()
+    if not token:
+        raise HTTPException(status_code=503, detail="Local API token is not configured")
+    body = await request.body()
+    if len(body) > 1_000_000:
+        raise HTTPException(status_code=413, detail="Deep thinking request is too large")
+    client = httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(uds=file_api_sock_path()),
+        timeout=httpx.Timeout(120.0, connect=10.0),
+    )
+    req = client.build_request(
+        "POST",
+        "http://localhost/ops/deep-thinking/receive-run",
+        headers={TOKEN_HEADER: token, "Content-Type": "application/json"},
+        content=body,
+    )
+    try:
+        upstream = await client.send(req, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"File API unavailable: {exc}") from exc
+
+    async def _stream():
+        try:
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        _stream(),
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type"),
+    )
+
+
 @app.get("/peer/snapshots/capability")
 def peer_snapshot_capability(request: Request) -> dict[str, Any]:
     _require_fleet_snapshot_peer(request)
@@ -880,6 +940,8 @@ def peer_status(request: Request) -> dict[str, Any]:
         "loaded_models": _ollama_loaded_models(),
         "rag_concurrency": _local_rag_concurrency(),
         "gpu_benchmark_active": gpu_bench.is_active(),
+        "gpu_busy": gpu_session.active(),
+        "gpu_parked": gpu_park.parked_for(LOCAL_OLLAMA) is not None,
         "fair_share": fair,
         **_host_telemetry(),
         "caller": {
@@ -1334,6 +1396,18 @@ async def proxy_ollama(subpath: str, request: Request) -> Response:
     _ACCOUNTANT.touch(peer_id)
 
     if _path_needs_gpu(subpath, request.method):
+        if gpu_park.parked_for(LOCAL_OLLAMA) is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="GPU is holding a deep-thinking model",
+                headers={"Retry-After": "10"},
+            )
+        if gpu_session.active():
+            raise HTTPException(
+                status_code=429,
+                detail="GPU reserved for an active voice session",
+                headers={"Retry-After": "5"},
+            )
         if gpu_bench.is_active():
             raise HTTPException(
                 status_code=429,

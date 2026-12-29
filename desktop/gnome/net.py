@@ -8,6 +8,7 @@ import os
 import pwd
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -157,6 +158,8 @@ class Client:
         self.whisper_url = (whisper_url or DEFAULT_WHISPER_URL).rstrip("/")
         self.speech_url = (speech_url or DEFAULT_SPEECH_URL).rstrip("/")
         self.base_url = self.file_api_url
+        self.gpu_lease = ""
+        self.gpu_session_pending = False
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> "Client":
@@ -207,7 +210,20 @@ class Client:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         headers.update(_os_identity_headers())
+        if self.gpu_lease:
+            headers["X-MarvinOS-Gpu-Lease"] = self.gpu_lease
         return headers
+
+    def _gpu_reserved_error(self, exc: ApiError) -> bool:
+        return exc.status == 429 and "GPU reserved" in str(exc)
+
+    def _wait_for_pending_gpu_lease(self, timeout: float = 2.0) -> None:
+        """Give a background GPU session request time to finish attaching the lease."""
+        if self.gpu_lease or not self.gpu_session_pending:
+            return
+        deadline = time.time() + max(0.0, float(timeout))
+        while time.time() < deadline and not self.gpu_lease and self.gpu_session_pending:
+            time.sleep(0.02)
 
     def open(
         self,
@@ -222,13 +238,25 @@ class Client:
         data = None
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
-        req = urllib.request.Request(
-            self._url(path, query),
-            data=data,
-            headers=self._headers(accept, data is not None),
-            method=method,
-        )
-        return self._urlopen(req, timeout, path)
+
+        def _send():
+            req = urllib.request.Request(
+                self._url(path, query),
+                data=data,
+                headers=self._headers(accept, data is not None),
+                method=method,
+            )
+            return self._urlopen(req, timeout, path)
+
+        try:
+            return _send()
+        except ApiError as exc:
+            if not self._gpu_reserved_error(exc):
+                raise
+            self._wait_for_pending_gpu_lease()
+            if not self.gpu_lease:
+                raise
+            return _send()
 
     def _urlopen(self, req: urllib.request.Request, timeout: float | None, path: str = ""):
         origin, _ = self._origin_for(path or "/")
@@ -274,6 +302,8 @@ class Client:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         headers.update(_os_identity_headers())
+        if self.gpu_lease:
+            headers["X-MarvinOS-Gpu-Lease"] = self.gpu_lease
         req = urllib.request.Request(
             self._url(path, query),
             data=body,
@@ -381,6 +411,36 @@ class Client:
         )
         return raw
 
+    def office_health(self) -> dict:
+        return self.request("GET", "/file-api/office/health", timeout=30) or {}
+
+    def office_actions(self) -> dict:
+        return self.request("GET", "/file-api/office/actions", timeout=30) or {}
+
+    def office_run(
+        self,
+        action: str,
+        params: dict | None = None,
+        *,
+        wait_seconds: float = 30,
+        timeout: float | None = None,
+    ) -> dict:
+        """Run an office action. Poll ``office_job`` while the returned job is still running."""
+        return self.request(
+            "POST",
+            "/file-api/office/run",
+            json_body={"action": action, "params": params or {}, "wait_seconds": wait_seconds},
+            timeout=timeout if timeout is not None else float(wait_seconds) + 45,
+        ) or {}
+
+    def office_job(self, job_id: str) -> dict:
+        jid = urllib.parse.quote(job_id, safe="")
+        return self.request("GET", f"/file-api/office/jobs/{jid}", timeout=30) or {}
+
+    def office_cancel(self, job_id: str) -> dict:
+        jid = urllib.parse.quote(job_id, safe="")
+        return self.request("POST", f"/file-api/office/jobs/{jid}/cancel", json_body={}, timeout=30) or {}
+
     def chat_health(self) -> dict:
         return self.request("GET", "/file-api/chat/health", timeout=10) or {}
 
@@ -391,11 +451,13 @@ class Client:
         assistant_name: str | None = None,
         mode: str = "auto",
         scope: str = "local",
+        chat_model: str | None = None,
     ) -> dict:
         return self.request(
             "POST",
             "/file-api/chat/sessions",
             json_body={
+                "chat_model": chat_model,
                 "restrict_path": restrict_path,
                 "assistant_name": assistant_name,
                 "mode": mode,
@@ -437,6 +499,51 @@ class Client:
             timeout=10,
         ) or {}
 
+    def chat_tools(self, session_id: str = "") -> dict:
+        return self.request(
+            "GET", "/file-api/chat/tools", query={"session_id": session_id or None}, timeout=20
+        ) or {}
+
+    def chat_set_deep_thinking(self, session_id: str, enabled: bool, model: str | None = None) -> dict:
+        body: dict[str, Any] = {"deep_thinking": bool(enabled)}
+        if model is not None:
+            body["model"] = model
+        return self.request(
+            "POST", f"/file-api/chat/sessions/{session_id}/tools", json_body=body, timeout=120
+        ) or {}
+
+    def chat_deep_catalog(self, refresh: bool = False) -> dict:
+        return self.request(
+            "GET", "/file-api/chat/deep-thinking/catalog", query={"refresh": "true" if refresh else None}, timeout=300
+        ) or {}
+
+    def chat_deep_install(self, models: list[str]) -> dict:
+        return self.request(
+            "POST", "/file-api/ops/deep-thinking/models", json_body={"models": list(models)}, timeout=180
+        ) or {}
+
+    def chat_deep_engine_install(self) -> dict:
+        return self.request("POST", "/file-api/ops/deep-thinking/engine", json_body={}, timeout=960) or {}
+
+    def chat_deep_install_status(self) -> dict:
+        return self.request("GET", "/file-api/chat/deep-thinking/install", timeout=20) or {}
+
+    def chat_set_model(self, session_id: str, model: str) -> dict:
+        return self.request(
+            "POST", f"/file-api/chat/sessions/{session_id}/model", json_body={"model": model}, timeout=60
+        ) or {}
+
+    def chat_deep_thinking(
+        self, session_id: str, prompt: str, *, model: str = "", reasoning_effort: str = "high",
+        timeout: float = 3600,
+    ) -> dict:
+        body: dict[str, Any] = {"prompt": prompt, "reasoning_effort": reasoning_effort}
+        if model:
+            body["model"] = model
+        return self.request(
+            "POST", f"/file-api/chat/sessions/{session_id}/deep-thinking", json_body=body, timeout=timeout
+        ) or {}
+
     def chat_launch(
         self,
         *,
@@ -467,6 +574,8 @@ class Client:
         rank: bool = True,
         restrict_path: str | None = None,
         session_id: str | None = None,
+        show_all: bool = False,
+        narrow: bool = True,
         timeout: float = 90,
     ) -> dict:
         return self.request(
@@ -481,6 +590,8 @@ class Client:
                 "build_context": True,
                 "restrict_path": restrict_path,
                 "session_id": session_id,
+                "show_all": show_all,
+                "narrow": narrow,
             },
             timeout=timeout,
         ) or {}
@@ -621,6 +732,25 @@ class Client:
             f"/file-api/vision/clusters/{quote(entity_id, safe='')}/trash",
             json_body={},
             timeout=180,
+        ) or {}
+
+    def gpu_session(
+        self,
+        action: str = "status",
+        *,
+        owner: str = "",
+        reason: str = "",
+        lease_id: str = "",
+        ttl_sec: float | None = None,
+        timeout: float = 20,
+    ) -> dict:
+        if (action or "status").strip().lower() == "status" and not owner and not lease_id:
+            return self.request("GET", "/file-api/gpu/session", timeout=timeout) or {}
+        body: dict[str, Any] = {"action": action, "owner": owner, "reason": reason, "lease_id": lease_id}
+        if ttl_sec is not None:
+            body["ttl_sec"] = ttl_sec
+        return self.request(
+            "POST", "/file-api/gpu/session", json_body=body, timeout=timeout
         ) or {}
 
     def llm_health(self, role: str = "text") -> dict:

@@ -17,6 +17,25 @@ def _norm_line(line: str) -> str:
     return _WS_RE.sub(" ", (line or "").strip().casefold())
 
 
+_QUOTE_PUNCT_RE = re.compile(r"[^\w\s|]+", re.UNICODE)
+
+
+def _norm_quote_span(text: str) -> str:
+    """Fold quotes so a page title still matches when a comma or dash is dropped."""
+    folded = _QUOTE_PUNCT_RE.sub(" ", (text or "").casefold())
+    return _WS_RE.sub(" ", folded).strip()
+
+
+def _quote_in_context(quote: str, context: str) -> bool:
+    raw = (quote or "").strip()
+    ctx = context or ""
+    if raw and raw.casefold() in ctx.casefold():
+        return True
+    needle = _norm_quote_span(raw)
+    haystack = _norm_quote_span(ctx)
+    return bool(needle) and needle in haystack
+
+
 def collapse_repeated_answer(answer: str, *, max_run: int = 1) -> str:
     """Drop consecutive near-duplicate lines/bullets from a model answer.
 
@@ -243,7 +262,7 @@ def verify_ask_grounding(
         ) or ("*" in quote)
         if looks_like_file and _name_allowed(quote, allowed, context or ""):
             continue
-        if quote.casefold() in ctx:
+        if _quote_in_context(quote, context or ""):
             continue
         bad_quotes.append(quote)
 

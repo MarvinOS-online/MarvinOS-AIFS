@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from marvinos_common import gpu_session
 from marvinos_common.fleet_router import mark_failed, mark_healthy, rank_endpoints
 from marvinos_common.token_engine import (
     EngineError,
@@ -173,6 +174,12 @@ def register_capability_routes(
     to_host_path: Callable[[str], str],
 ) -> None:
     def _run_interactive(priority: str, fn):
+        if gpu_session.blocks_current_request():
+            raise HTTPException(
+                status_code=429,
+                detail="GPU reserved for an active voice session",
+                headers={"Retry-After": "5"},
+            )
         if (priority or "interactive").strip().lower() == "interactive":
             with interactive_hold():
                 return fn()
@@ -441,6 +448,12 @@ def register_capability_routes(
 
     @app.post("/sanitize")
     def sanitize_facade(req: SanitizeRequest) -> dict[str, Any]:
+        if gpu_session.blocks_current_request():
+            raise HTTPException(
+                status_code=429,
+                detail="GPU reserved for an active voice session",
+                headers={"Retry-After": "5"},
+            )
         return sanitize_text(text=req.text, blob=req.blob)
 
     @app.api_route("/whisper/{subpath:path}", methods=["GET", "POST"])

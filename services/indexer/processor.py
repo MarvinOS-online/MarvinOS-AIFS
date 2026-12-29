@@ -105,6 +105,7 @@ def process_path(
         and existing.sha256 == digest
         and existing.processing_status in ("indexed", "unchanged")
         and not _needs_content_refresh(existing)
+        and not _image_still_needs_vision(existing, settings)
     ):
         existing.size = st_size
         existing.modified_time = modified
@@ -155,7 +156,14 @@ def process_path(
             else:
                 _apply_keywords(record, path, content_type, "", ollama, prompts, settings, log)
                 _apply_fact_card(record, path, "", ollama, prompts, settings, log)
-            record.processing_status = "indexed"
+            if (
+                content_type == "image"
+                and settings.vision_enabled
+                and st_size <= int(settings.vision_max_image_bytes)
+            ):
+                record.processing_status = "pending_vision"
+            else:
+                record.processing_status = "indexed"
             record.indexed_at = utc_now()
             if _drop_if_gone(path, repo, log):
                 return
@@ -243,6 +251,10 @@ def _index_text_with_segments(
     total_budget = max(total_budget, int(settings.max_text_chars or 0))
 
     text = extract_text(path, total_budget) or ""
+    if not text and path.suffix.lower() == ".ppt":
+        from marvinos_common.office_client import owner_text
+
+        text = owner_text(str(path), total_budget)
     record.extracted_text = text or None
     record.parent_id = None
     record.part_index = None
@@ -782,6 +794,18 @@ def _fact_card_is_structured(fact_card: str | None) -> bool:
         and "[[section:lines]]" in card
         and "subjects: [" in card
     )
+
+
+def _image_still_needs_vision(existing: FileRecord, settings: Settings) -> bool:
+    """Stub image captions are unfinished vision work, even if the row says indexed."""
+    if not settings.vision_enabled or existing.content_type != "image":
+        return False
+    size = int(existing.size or 0)
+    if size > int(settings.vision_max_image_bytes):
+        return False
+    from marvinos_common.vision_text import is_real_vision_description
+
+    return not is_real_vision_description(existing.image_description)
 
 
 def _needs_content_refresh(existing: FileRecord) -> bool:

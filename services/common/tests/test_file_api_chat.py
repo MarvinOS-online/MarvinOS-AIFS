@@ -685,3 +685,151 @@ def test_chat_resume_can_start_fresh(api, monkeypatch):
     assert asked.json()["session_id"] == second_id
     stored = client.get(f"/chat/sessions/{first_id}", headers=_user_headers())
     assert stored.json()["history"][0]["content"] == "Where are the Acme invoices?"
+
+
+def test_results_intent_detects_all_files_and_results_folder():
+    import chat_api
+
+    assert chat_api.results_intent("Show me all the files from that search") == "show_all"
+    assert chat_api.results_intent("see all the results") == "show_all"
+    assert chat_api.results_intent("override the ranker") == "show_all"
+    assert chat_api.results_intent("open the results folder") == "show_results"
+    assert chat_api.results_intent("Where are the Acme invoices?") is None
+    tree_folder = (
+        "Can you open up a folder that has all the pictures of trees "
+        "that are on my file system?"
+    )
+    assert chat_api.results_intent(tree_folder) == "show_all"
+    assert chat_api.results_intent("all the files that contain pictures of trees.") == "show_all"
+    assert chat_api.results_intent("Can you show me pictures of trees?") == "show_results"
+    assert chat_api.leftover_results_query("show me all the files") == ""
+    assert chat_api.leftover_results_query(tree_folder) == "pictures trees"
+    assert chat_api.leftover_results_query(
+        "Hey, can you show me pictures of trees from the file system here that's local?"
+    ) == "pictures trees"
+    assert chat_api.leftover_results_query(
+        "all the files that contain pictures of trees."
+    ) == "pictures trees"
+
+
+def test_chat_search_show_all_skips_narrowing_and_ranker(api, monkeypatch):
+    client, file_api = api
+    seen: dict[str, object] = {}
+
+    def _search(**kwargs):
+        seen.update(kwargs)
+        return {
+            "query": kwargs.get("q"),
+            "mode": kwargs.get("mode") or "both",
+            "results": [{"path": f"/tmp/hit-{i}.pdf", "filename": f"hit-{i}.pdf"} for i in range(12)],
+            "selected_paths": [],
+            "context": None,
+            "candidate_count": 80,
+            "match_count": 80,
+        }
+
+    monkeypatch.setattr(file_api, "search", _search)
+    created = client.post("/chat/sessions", headers=_user_headers(), json={})
+    session_id = created.json()["id"]
+    resp = client.post(
+        "/chat/search",
+        headers=_user_headers(),
+        json={
+            "query": "invoices",
+            "session_id": session_id,
+            "mode": "both",
+            "show_all": True,
+            "limit": 25,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body.get("needs_narrowing") is not True
+    assert len(body["results"]) == 12
+    assert seen["rank"] is False
+    assert int(seen["limit"]) >= 80
+    stored = client.get(f"/chat/sessions/{session_id}", headers=_user_headers())
+    assert stored.json()["last_search"]["query"] == "invoices"
+
+
+def test_chat_ask_show_all_returns_every_hit(api, monkeypatch):
+    client, file_api = api
+    monkeypatch.setattr(file_api, "_interactive_gpu_hold", _noop_hold)
+
+    ranks: list[bool] = []
+
+    def _search(**kwargs):
+        ranks.append(bool(kwargs.get("rank")))
+        return {
+            "query": kwargs.get("q"),
+            "mode": "both",
+            "results": [
+                {"path": "/tmp/a.pdf", "filename": "a.pdf"},
+                {"path": "/tmp/b.pdf", "filename": "b.pdf"},
+            ],
+            "selected_paths": ["/tmp/a.pdf"],
+            "candidate_count": 2,
+            "match_count": 2,
+        }
+
+    monkeypatch.setattr(file_api, "search", _search)
+    created = client.post("/chat/sessions", headers=_user_headers(), json={})
+    session_id = created.json()["id"]
+    client.post(
+        "/chat/search",
+        headers=_user_headers(),
+        json={"query": "Acme invoices", "session_id": session_id, "mode": "both", "narrow": False},
+    )
+    asked = client.post(
+        f"/chat/sessions/{session_id}/ask",
+        headers=_user_headers(),
+        json={"question": "Show me all the files"},
+    )
+    assert asked.status_code == 200
+    body = asked.json()
+    assert body["local_intent"] == "show_all"
+    assert body["retrieval_query"] == "Acme invoices"
+    assert [row["path"] for row in body["results"]] == ["/tmp/a.pdf", "/tmp/b.pdf"]
+    assert body["sources"] == []
+    assert ranks[-1] is False
+
+
+def test_chat_ask_opens_folder_of_all_tree_pictures(api, monkeypatch):
+    client, file_api = api
+    monkeypatch.setattr(file_api, "_interactive_gpu_hold", _noop_hold)
+    seen: dict[str, object] = {}
+
+    def _search(**kwargs):
+        seen.update(kwargs)
+        return {
+            "query": kwargs.get("q"),
+            "mode": "both",
+            "results": [
+                {"path": "/tmp/tree-a.jpg", "filename": "tree-a.jpg"},
+                {"path": "/tmp/tree-b.jpg", "filename": "tree-b.jpg"},
+            ],
+            "selected_paths": [],
+            "candidate_count": 2,
+            "match_count": 2,
+        }
+
+    monkeypatch.setattr(file_api, "search", _search)
+    created = client.post("/chat/sessions", headers=_user_headers(), json={})
+    session_id = created.json()["id"]
+    asked = client.post(
+        f"/chat/sessions/{session_id}/ask",
+        headers=_user_headers(),
+        json={
+            "question": (
+                "Can you open up a folder that has all the pictures of trees "
+                "that are on my file system?"
+            )
+        },
+    )
+    assert asked.status_code == 200
+    body = asked.json()
+    assert body["local_intent"] == "show_all"
+    assert body["retrieval_query"] == "pictures trees"
+    assert [row["path"] for row in body["results"]] == ["/tmp/tree-a.jpg", "/tmp/tree-b.jpg"]
+    assert seen["q"] == "pictures trees"
+    assert seen["rank"] is False

@@ -124,9 +124,14 @@ main.workspace{flex:1;overflow:hidden;display:flex;flex-direction:column;min-hei
 .msg.assistant{align-self:flex-start;background:var(--panel2);border:1px solid var(--border);width:100%}
 .sources{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .source-chip{font-size:12px;padding:3px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--border)}
+.office-files{display:flex;flex-direction:column;gap:8px;margin-top:8px;align-items:flex-start}
+.office-file{display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--border);border-radius:8px;max-width:100%}
+.office-file img{display:block;max-height:260px;max-width:100%;border-radius:4px;background:#fff}
+.office-file .row{align-items:center;flex-wrap:wrap}
 
 /* Chat layout: history column + conversation */
 .chat-grid{display:grid;grid-template-columns:minmax(200px,240px) minmax(0,1fr);gap:12px;flex:1;min-height:0}
+#chat-compose-row{margin-bottom:10px}
 .chat-session-list{display:flex;flex-direction:column;gap:6px;overflow:auto;min-height:0}
 .chat-session{display:flex;gap:6px;align-items:flex-start;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--bg);cursor:pointer}
 .chat-session:hover,.chat-session.selected{border-color:var(--accent);background:#151d2b}
@@ -331,10 +336,18 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
             <span>Assistant / wake name:</span>
             <input id="chat-wake-name" style="width:180px" placeholder="Marvin">
             <div class="spacer"></div>
+            <label id="chat-model-label" for="chat-deep-model" class="hidden">Model</label>
+            <select id="chat-deep-model" class="hidden" title="Chat model for this conversation"></select>
+            <button type="button" id="chat-deep-edit" class="hidden" title="Choose which models are on the DeepThink list">Edit list</button>
+            <label id="chat-deep-label" title="Answer this conversation's questions with a larger DeepThink model"><input type="checkbox" id="chat-deep-thinking"> Deep thinking</label>
             <span id="chat-step"></span>
           </div>
           <div class="conv-card full" id="chat-conv">
             <div class="muted small">Ask about your files or the web. Access matches your Linux user permissions.</div>
+          </div>
+          <div class="row" id="chat-compose-row">
+            <textarea id="chat-compose" style="flex:1;min-height:64px;resize:vertical" placeholder="Type a message… (Enter to send, Shift+Enter for a new line)"></textarea>
+            <button class="primary" id="chat-compose-send" type="button">Send</button>
           </div>
           <div class="section-box hidden" id="chat-ask-panel">
             <strong>Ask</strong>
@@ -355,12 +368,19 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
               <input id="chat-path-scope" placeholder="Limit to file or folder" style="min-width:220px" title="Ask and RAG stay inside this path">
               <button id="chat-path-clear" type="button">Ask all files</button>
               <label class="small muted"><input type="checkbox" id="chat-search-again"> Search again</label>
+              <label class="small muted"><input type="checkbox" id="chat-rank" checked> Rank</label>
+              <label class="small muted"><input type="checkbox" id="chat-use-result-cap"> Use result cap (<span id="chat-cap-val">50</span>)</label>
+              <button id="chat-show-all-btn" type="button" title="Return every search hit and skip the ranker">Show all results</button>
               <label class="small muted"><input type="checkbox" id="chat-speak"> Speak</label>
               <button id="chat-voice-btn" type="button">Voice</button>
               <div class="spacer"></div>
               <button id="chat-clear-btn" type="button">Clear context</button>
               <button class="primary" id="chat-send-btn" type="button">Ask</button>
             </div>
+            <div class="row">
+              <span class="small muted" id="chat-search-meta"></span>
+            </div>
+            <div class="result-list" id="chat-results-list"></div>
             <div id="chat-diag" class="hidden">
               <div class="small muted" id="chat-ask-status"></div>
               <details>
@@ -376,6 +396,29 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
 </div>
 
 <!-- MODAL: CONNECTION (parity with desktop Connection…) -->
+<div class="modal-bg hidden" id="modal-deep-setup" style="z-index:90">
+  <div class="modal" style="max-width:640px">
+    <div class="modal-head">
+      <strong>DeepThink models</strong>
+      <div class="spacer"></div>
+      <button type="button" onclick="document.getElementById('deep-setup-cancel').click()">Close</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+      <div class="small" id="deep-setup-intro"></div>
+      <input id="deep-setup-filter" class="hidden" placeholder="Filter models">
+      <div id="deep-setup-list" style="max-height:50vh;overflow:auto;display:flex;flex-direction:column;gap:8px"></div>
+      <progress id="deep-setup-progress" class="hidden" max="1" value="0" style="width:100%"></progress>
+      <div class="small muted" id="deep-setup-status"></div>
+      <div class="row">
+        <div class="spacer"></div>
+        <button type="button" id="deep-setup-cancel">Cancel</button>
+        <button type="button" id="deep-setup-engine" class="primary hidden">Install Magnitude</button>
+        <button type="button" id="deep-setup-install" class="primary" disabled>Download and install</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal-bg hidden" id="modal-conn">
   <div class="modal">
     <div class="modal-head">
@@ -416,12 +459,12 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
 
       <div class="section-box">
         <div class="row">
-          <strong>Ollama models</strong>
+          <strong>Standard models</strong>
           <div class="spacer"></div>
-          <button id="models-explore-btn" type="button">Explore models</button>
+          <button id="models-explore-btn" type="button" title="Query the model library and install a model from the list">Explore models</button>
           <button id="models-reload-btn" type="button">Reload</button>
         </div>
-        <div class="small muted">Models installed on this machine and on fleet GPUs. Explore models opens the Ollama library so you can look them over, then pull a name here. Chat, summary, and ranking can change immediately. RAG and vision ask before a full reindex.</div>
+        <div class="small muted">Ollama models that fit on the GPU, installed on this machine and on fleet GPUs. Explore models lists more models that fit so you can install one. Chat, summary, and ranking can change immediately. RAG and vision ask before a full reindex.</div>
         <div class="small" id="models-status">Loading models…</div>
         <div class="small" id="models-catalog" style="white-space:pre-wrap"></div>
         <div id="models-roles-box" style="display:flex;flex-direction:column;gap:8px;margin-top:8px"></div>
@@ -429,9 +472,32 @@ pre.codebox{background:var(--bg);border:1px solid var(--border);border-radius:8p
           <input id="models-pull-name" placeholder="Model name to pull, for example qwen2.5:7b" style="flex:1">
           <button id="models-pull-btn" type="button">Pull model</button>
         </div>
+        <div id="models-library-box" class="hidden" style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
+          <input id="models-library-search" placeholder="Search the model library">
+          <div class="small" id="models-library-status"></div>
+          <div id="models-library-list" style="max-height:240px;overflow:auto;display:flex;flex-direction:column;gap:6px"></div>
+        </div>
         <div class="row">
           <div class="spacer"></div>
           <button class="primary" id="models-save-btn" type="button">Save models</button>
+        </div>
+      </div>
+
+      <div class="section-box hidden" id="deep-models-box">
+        <div class="row">
+          <strong>DeepThink models</strong>
+          <div class="spacer"></div>
+          <button id="deep-models-choose" type="button" title="Choose and download the Magnitude models on the DeepThink list">Choose DeepThink models</button>
+        </div>
+        <div class="small muted">Magnitude models that are too large to fit on the GPU. Chat uses one of these when Deep thinking is on.</div>
+        <div class="small" id="deep-models-status"></div>
+        <div class="small" id="deep-models-catalog" style="white-space:pre-wrap"></div>
+        <div id="deep-models-default-box" style="display:flex;flex-direction:column;gap:8px">
+          <label class="small">Default DeepThink model<br><select id="deep-models-default"></select></label>
+          <div class="row">
+            <div class="spacer"></div>
+            <button class="primary" id="deep-models-save" type="button">Save DeepThink default</button>
+          </div>
         </div>
       </div>
 
@@ -864,6 +930,7 @@ function syncChatHeaderButtons(view){
 }
 function syncClientPrefsUI(){
   $('cap-val').textContent = getSearchCap();
+  if($('chat-cap-val')) $('chat-cap-val').textContent = getSearchCap();
   $('pref-cap').value = getSearchCap();
   $('pref-wake').value = getWakeName();
   $('chat-wake-name').value = getWakeName();
@@ -1104,8 +1171,10 @@ async function pollStatus(){
       }else{
         applyPauseButton(pauseTarget, true);
       }
-    }else if(!pauseBusy){
-      applyPauseButton(paused);
+    }else{
+      // Status may confirm while the stop/start request is still in flight.
+      // Settle from the live flag so a later busy label cannot stick.
+      applyPauseButton(paused, false);
     }
     const pct = Number(st.progress_percent || 0);
     $('progress-fill').style.width = Math.max(0, Math.min(100, pct)) + '%';
@@ -1199,8 +1268,13 @@ $('pause-btn').addEventListener('click', async ()=>{
   try{
     await api('/api/file-api/ops/indexing', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({paused:wantPaused})});
     toast(wantPaused ? 'Indexing paused' : 'Indexing resumed');
-    // Keep yellow Starting…/Stopping… until /status confirms the target.
-    applyPauseButton(wantPaused, true);
+    if(pauseTarget === null){
+      // /status already confirmed while the request was finishing.
+      applyPauseButton(indexingPaused, false);
+    }else{
+      // Keep yellow Starting…/Stopping… until /status confirms the target.
+      applyPauseButton(wantPaused, true);
+    }
     pollStatus();
   }catch(e){
     pauseTarget = null;
@@ -1214,6 +1288,7 @@ applyOpsHealthButton('ok', opsLogHealth);
 // --- Chat Ask engine (Files view is search-only) ---
 let askHistory = [], askPaths = [], askContext = '', askBusy = false;
 let chatSessionId = '';
+let lastChatSearchQuery = '';
 function chatPathScope(){
   const el = $('chat-path-scope');
   return (el && el.value || '').trim();
@@ -1227,11 +1302,14 @@ async function ensureChatSession(){
       restrict_path: chatPathScope() || null,
       assistant_name: getWakeName(),
       mode: ($('chat-mode') && $('chat-mode').value) || 'auto',
-      scope: ($('chat-scope') && $('chat-scope').value) || 'local'
+      scope: ($('chat-scope') && $('chat-scope').value) || 'local',
+      chat_model: savedChatModel() || null
     })
   });
   chatSessionId = (created && created.id) || '';
   if(!chatSessionId) throw new Error('Chat session API is unavailable');
+  chatCurrent = created.chat_model || '';
+  showDeepState($('chat-deep-thinking').checked, deepCurrent);
   return chatSessionId;
 }
 function applyChatSession(session){
@@ -1239,8 +1317,258 @@ function applyChatSession(session){
   askHistory = Array.isArray(session.history) ? session.history : askHistory;
   askPaths = Array.isArray(session.reuse_paths) ? session.reuse_paths : askPaths;
   askContext = session.reuse_context || '';
+  showSessionModels(session);
 }
-async function adoptChatSession(payload, question){
+let deepModels = [], deepDefault = '', deepCurrent = '', deepSetup = {};
+let chatModels = [], chatDefault = '', chatCurrent = '', pickerMode = '';
+function savedChatModel(){
+  try{ return localStorage.getItem('marvinos.chatModel') || ''; }catch(e){ return ''; }
+}
+function showSessionModels(session){
+  chatCurrent = session.chat_model || '';
+  showDeepState(!!session.deep_thinking, session.deep_thinking_model || '');
+}
+function showDeepState(enabled, model){
+  const box = $('chat-deep-thinking'), sel = $('chat-deep-model'), label = $('chat-model-label');
+  if(!box || !sel) return;
+  deepCurrent = model || '';
+  box.checked = !!enabled;
+  const mode = enabled ? 'deep' : 'chat';
+  const rows = enabled ? deepModels : chatModels;
+  if(pickerMode !== mode){
+    pickerMode = mode;
+    sel.innerHTML = rows.map(row => `<option value="${esc(row.name)}">${esc(row.label || row.name)}</option>`).join('');
+    sel.title = enabled ? 'DeepThink model for this conversation' : 'Chat model for this conversation';
+    label.textContent = enabled ? 'DeepThink model' : 'Model';
+  }
+  const wanted = enabled ? (deepCurrent || deepDefault)
+    : (chatModels.some(row => row.name === chatCurrent) ? chatCurrent : chatDefault);
+  if(rows.some(row => row.name === wanted)) sel.value = wanted;
+  sel.classList.toggle('hidden', !rows.length);
+  label.classList.toggle('hidden', !rows.length);
+  $('chat-deep-edit').classList.toggle('hidden', !(enabled && deepSetup.supported));
+}
+async function loadDeepModels(){
+  const box = $('chat-deep-thinking'), sel = $('chat-deep-model');
+  if(!box || !sel) return;
+  let data = {};
+  try{ data = await api('/api/file-api/chat/tools') || {}; }catch(e){ data = {}; }
+  deepModels = (data.models || []).filter(row => row && row.name);
+  deepDefault = data.model || '';
+  chatModels = (data.chat_models || []).filter(row => row && row.name);
+  chatDefault = data.default_chat_model || data.chat_model || '';
+  pickerMode = '';
+  deepSetup = data.deep_setup || {};
+  box.disabled = !((data.available && deepModels.length) || deepSetup.supported);
+  $('chat-deep-label').title = box.disabled ? 'Deep thinking needs a GPU on this computer or a fleet peer'
+    : "Answer this conversation's questions with a larger DeepThink model";
+  showDeepState(box.checked, deepCurrent);
+}
+async function storeDeepState(enabled){
+  const sel = $('chat-deep-model');
+  const remembered = deepModels.some(row => row.name === deepCurrent) ? deepCurrent : '';
+  const model = (pickerMode === 'deep' && sel.value) || remembered || deepDefault || '';
+  showDeepState(enabled, model);
+  let sessionId = '';
+  try{
+    sessionId = await ensureChatSession();
+    const data = await api('/api/file-api/chat/sessions/' + encodeURIComponent(sessionId) + '/tools', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(model ? {deep_thinking: enabled, model} : {deep_thinking: enabled})
+    });
+    if(sessionId === chatSessionId) showDeepState(!!data.deep_thinking, data.model || model);
+  }catch(e){
+    if(!sessionId || sessionId === chatSessionId) showDeepState(!enabled, model);
+    toast('Deep thinking: ' + e.message);
+  }
+}
+$('chat-deep-thinking').onchange = async e => {
+  if(!e.target.checked){ storeDeepState(false); return; }
+  e.target.checked = false;
+  if(deepSetup.installing) await loadDeepModels();
+  if(deepSetup.supported && (deepSetup.needed || deepSetup.installing || !deepModels.length)){
+    showDeepSetup(true);
+    return;
+  }
+  if(confirm("Turn on deep thinking?\n\nQuestions in this conversation will use a larger DeepThink model. Each answer can take a couple of minutes, and other GPU work waits until it finishes.")){
+    storeDeepState(true);
+  }
+};
+$('chat-deep-edit').onclick = () => showDeepSetup(false);
+let deepSetupRun = 0;
+async function showDeepSetup(turnOn, changed){
+  const run = ++deepSetupRun;
+  const modal = $('modal-deep-setup'), intro = $('deep-setup-intro'), filter = $('deep-setup-filter');
+  const list = $('deep-setup-list'), bar = $('deep-setup-progress'), status = $('deep-setup-status');
+  const cancel = $('deep-setup-cancel'), engine = $('deep-setup-engine'), install = $('deep-setup-install');
+  const sessionId = chatSessionId;
+  const alive = () => run === deepSetupRun && !modal.classList.contains('hidden');
+  const refreshDeep = () => { if(changed) changed(); return loadDeepModels(); };
+  let rows = [], busy = false;
+  intro.textContent = 'Looking for DeepThink models…';
+  filter.value = ''; filter.classList.add('hidden');
+  list.innerHTML = ''; status.textContent = ''; bar.classList.add('hidden');
+  cancel.textContent = 'Cancel';
+  engine.classList.add('hidden'); engine.disabled = false;
+  install.classList.remove('hidden'); install.disabled = true; install.textContent = 'Download and install';
+  openModal('modal-deep-setup');
+  const picked = () => [...list.querySelectorAll('input:checked')].map(el => rows[+el.dataset.i]);
+  const refresh = () => {
+    if(busy) return;
+    const chosen = picked();
+    const need = chosen.reduce((sum, r) => sum + (r.installed ? 0 : (r.size || 0)), 0);
+    install.textContent = need ? 'Download and install' : 'Save';
+    install.disabled = !chosen.length;
+    if(rows.length) status.textContent = chosen.length + ' selected' + (need ? ' · ' + (need / 1024 ** 3).toFixed(1) + ' GB to download' : '');
+  };
+  const setBusy = on => {
+    busy = on;
+    list.querySelectorAll('input').forEach(el => el.disabled = on);
+    install.disabled = on;
+    cancel.textContent = on ? 'Hide' : 'Cancel';
+    bar.classList.toggle('hidden', !on);
+  };
+  const finish = async () => {
+    closeModal('modal-deep-setup');
+    await refreshDeep();
+    if(!deepModels.length) return;
+    if(turnOn && sessionId === chatSessionId){ deepCurrent = ''; storeDeepState(true); }
+    else if($('chat-deep-thinking').checked && !deepModels.some(r => r.name === deepCurrent)) storeDeepState(true);
+  };
+  const poll = async () => {
+    if(!alive()){ refreshDeep(); return; }
+    let job;
+    try{ job = await api('/api/file-api/chat/deep-thinking/install'); }
+    catch(e){ setTimeout(poll, 2000); return; }
+    if(alive()) showJob(job || {}); else refreshDeep();
+  };
+  const showJob = job => {
+    const items = job.items || [];
+    if(job.state === 'running'){
+      setBusy(true);
+      const total = Math.max(1, items.length);
+      const done = items.filter(i => i.state === 'done' || i.state === 'failed').length;
+      const cur = items.find(i => i.state === 'downloading');
+      const part = (cur && cur.progress) || 0;
+      bar.value = Math.min(1, (done + part) / total);
+      status.textContent = (cur ? (cur.label || cur.name) + ' ' + Math.floor(part * 100) + '% · ' : '') +
+        'Installing ' + Math.min(done + 1, total) + ' of ' + total + '. You can hide this window and the download continues.';
+      setTimeout(poll, 1000);
+      return;
+    }
+    setBusy(false);
+    if(job.state === 'failed'){
+      const detail = items.filter(i => i.state === 'failed').map(i => (i.label || i.name) + ': ' + i.error).join('; ');
+      status.textContent = 'Could not install ' + (detail || 'the DeepThink models');
+      install.disabled = false;
+      refreshDeep();
+      return;
+    }
+    finish();
+  };
+  const start = async names => {
+    setBusy(true); bar.value = 0; status.textContent = 'Starting…';
+    try{
+      const job = await api('/api/file-api/ops/deep-thinking/models', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({models: names})
+      });
+      if(alive()) showJob(job || {}); else refreshDeep();
+    }catch(e){
+      if(!alive()) return;
+      setBusy(false); refresh(); status.textContent = e.message;
+    }
+  };
+  cancel.onclick = () => { closeModal('modal-deep-setup'); if(busy) refreshDeep(); };
+  engine.onclick = async () => {
+    engine.disabled = true; status.textContent = 'Installing Magnitude…';
+    try{ await api('/api/file-api/ops/deep-thinking/engine', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); }
+    catch(e){ if(alive()){ engine.disabled = false; status.textContent = e.message; } return; }
+    if(!alive()) return;
+    engine.classList.add('hidden'); status.textContent = ''; intro.textContent = 'Looking for DeepThink models…';
+    load();
+  };
+  install.onclick = () => start(picked().map(r => r.name));
+  list.onchange = refresh;
+  filter.oninput = () => {
+    const needle = filter.value.trim().toLowerCase();
+    list.querySelectorAll('[data-row]').forEach(el => {
+      const r = rows[+el.dataset.row];
+      el.classList.toggle('hidden', !!needle && !((r.label || '') + ' ' + r.name + ' ' + (r.description || '')).toLowerCase().includes(needle));
+    });
+  };
+  const load = async () => {
+    let data;
+    try{ data = await api('/api/file-api/chat/deep-thinking/catalog') || {}; }
+    catch(e){ if(alive()) intro.textContent = 'Could not load DeepThink models: ' + e.message; return; }
+    if(!alive()) return;
+    if(data.engine_installed === false){
+      intro.textContent = "Deep thinking runs on Magnitude, which isn't installed on this computer yet. Install it to see the DeepThink models this computer can run.";
+      engine.classList.remove('hidden'); engine.disabled = false; install.classList.add('hidden');
+      return;
+    }
+    engine.classList.add('hidden'); install.classList.remove('hidden');
+    rows = (data.models || []).filter(r => r && r.name);
+    if(!rows.length){ intro.textContent = 'No DeepThink models can run on this computer.'; return; }
+    intro.textContent = "Check the models to add to the DeepThink list. These models are too large to fit on this computer's " +
+      Math.round((data.vram_bytes || 0) / 1024 ** 3) + ' GB GPU and run on Magnitude.';
+    filter.classList.remove('hidden');
+    list.innerHTML = rows.map((r, i) => {
+      const speed = r.tokens_per_second ? 'about ' + Math.round(r.tokens_per_second) + ' tokens/s' : '';
+      const bits = [r.label || r.name, r.size_label, speed, r.installed ? 'Installed' : ''].filter(Boolean).join(' · ');
+      return `<div data-row="${i}"><label><input type="checkbox" data-i="${i}" ${r.selected ? 'checked' : ''}> ${esc(bits)}</label>` +
+        (r.description ? `<div class="small muted" style="margin-left:22px">${esc(r.description)}</div>` : '') + '</div>';
+    }).join('');
+    refresh();
+    if(data.installing){ setBusy(true); poll(); }
+  };
+  await load();
+}
+async function storeChatModel(model){
+  let sessionId = '', previous = chatCurrent;
+  try{
+    sessionId = await ensureChatSession();
+    previous = chatCurrent;
+    chatCurrent = model === chatDefault ? '' : model;
+    showDeepState(false, deepCurrent);
+    await api('/api/file-api/chat/sessions/' + encodeURIComponent(sessionId) + '/model', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({model})
+    });
+    try{ localStorage.setItem('marvinos.chatModel', model === chatDefault ? '' : model); }catch(e){}
+  }catch(e){
+    if(!sessionId || sessionId === chatSessionId){
+      chatCurrent = previous;
+      showDeepState($('chat-deep-thinking').checked, deepCurrent);
+    }
+    toast('Chat model: ' + e.message);
+  }
+}
+$('chat-deep-model').onchange = e => {
+  if($('chat-deep-thinking').checked) storeDeepState(true);
+  else if(pickerMode === 'chat' && e.target.value) storeChatModel(e.target.value);
+};
+function dropDeepConfirm(){
+  document.querySelectorAll('.deep-confirm').forEach(el => el.remove());
+}
+function showDeepConfirm(){
+  dropDeepConfirm();
+  const row = document.createElement('div');
+  row.className = 'row deep-confirm';
+  for(const [label, reply] of [['Use deep thinking','yes'], ['Not now','no']]){
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = label;
+    if(reply === 'yes') btn.className = 'primary';
+    btn.onclick = () => {
+      if(askBusy) return;
+      $('chat-compose').value = reply;
+      runAsk();
+    };
+    row.appendChild(btn);
+  }
+  $('chat-conv').appendChild(row);
+  $('chat-conv').scrollTop = $('chat-conv').scrollHeight;
+}
+async function adoptChatSession(payload, question, stored=false){
   const data = payload && typeof payload === 'object' ? payload : {};
   const session = data.session && typeof data.session === 'object' ? data.session : null;
   const newId = String(data.session_id || (session && session.id) || '');
@@ -1249,8 +1577,7 @@ async function adoptChatSession(payload, question){
   chatSessionId = String(full.id || newId);
   applyChatSession(full);
   rebuildChatFromHistory();
-  const lastUser = [...askHistory].reverse().find(turn => turn && turn.role === 'user');
-  if(question && (!lastUser || lastUser.content !== question)){
+  if(question && !stored){
     appendConversation('user', question);
   }
   toast('Continuing the earlier conversation');
@@ -1265,10 +1592,12 @@ function rebuildChatFromHistory(){
     box.innerHTML = '<div class="muted small">Ask about your files or the web. Access matches your Linux user permissions.</div>';
     return;
   }
-  for(const turn of askHistory){
-    if(!turn || !turn.role) continue;
-    appendConversation(turn.role === 'assistant' ? 'assistant' : 'user', turn.content || '', turn.sources);
-  }
+  askHistory.forEach((turn, i) => {
+    if(!turn || !turn.role) return;
+    appendConversation(turn.role === 'assistant' ? 'assistant' : 'user', turn.content || '', turn.sources, turn.office, i === askHistory.length - 1, turn.generated);
+  });
+  const last = askHistory[askHistory.length - 1];
+  if(last && last.role === 'assistant' && String(last.content || '').startsWith('Do you want me to use deep thinking for this?')) showDeepConfirm();
 }
 function fillChatSessionList(sessions){
   const box = $('chat-session-list');
@@ -1285,7 +1614,9 @@ function fillChatSessionList(sessions){
     return `<div class="chat-session${selected}" data-id="${esc(id)}"><span>${title}</span><button type="button" data-del="${esc(id)}" title="Delete this conversation">Delete</button></div>`;
   }).join('');
 }
+let deepModelsLoaded = false;
 async function loadChatSessions(){
+  if(!deepModelsLoaded){ deepModelsLoaded = true; loadDeepModels(); }
   try{
     const listed = await api('/api/file-api/chat/sessions');
     const sessions = (listed && listed.sessions) || [];
@@ -1306,6 +1637,7 @@ async function openChatSession(sessionId){
   const session = await api('/api/file-api/chat/sessions/' + encodeURIComponent(sessionId));
   chatSessionId = session.id || sessionId;
   applyChatSession(session);
+  lastChatSearchQuery = (session.last_search && session.last_search.query) || lastChatSearchQuery;
   rebuildChatFromHistory();
   applyChatDiagnosis();
   const listed = await api('/api/file-api/chat/sessions');
@@ -1314,6 +1646,9 @@ async function openChatSession(sessionId){
 async function newChatSession(){
   chatSessionId = '';
   askHistory = []; askPaths = []; askContext = '';
+  chatCurrent = savedChatModel();
+  showDeepState(false, '');
+  lastChatSearchQuery = '';
   const created = await ensureChatSession();
   rebuildChatFromHistory();
   applyChatDiagnosis();
@@ -1326,6 +1661,8 @@ async function deleteChatSession(sessionId){
   if(sessionId === chatSessionId){
     chatSessionId = '';
     askHistory = []; askPaths = []; askContext = '';
+    chatCurrent = savedChatModel();
+    showDeepState(false, '');
     rebuildChatFromHistory();
   }
   await loadChatSessions();
@@ -1382,13 +1719,109 @@ function selectedAskSources(data){
   if(!used.length) used = results.slice(0, 5);
   return used;
 }
-function appendConversation(role, text, sources){
+function officeFileUrl(path){ return '/api/file-api/office/file?path=' + encodeURIComponent(path); }
+function generatedFileUrl(path){ return '/api/file-api/generate/file?path=' + encodeURIComponent(path); }
+function generatedFilesBlock(generated){
+  const files = (generated && Array.isArray(generated.files)) ? generated.files.filter(f => f && f.path) : [];
+  if(!files.length) return null;
+  const wrap = document.createElement('div');
+  wrap.className = 'office-files';
+  for(const f of files){
+    const name = f.name || String(f.path).split('/').pop();
+    const card = document.createElement('div');
+    card.className = 'office-file';
+    const url = generatedFileUrl(f.path);
+    if(f.kind === 'image' || /\.(png|jpe?g)$/i.test(name)){
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = name;
+      card.appendChild(img);
+    }else if(f.kind === 'music' || /\.wav$/i.test(name)){
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.src = url;
+      card.appendChild(audio);
+    }
+    const open = document.createElement('a');
+    open.className = 'source-chip office-open';
+    open.href = url;
+    open.target = '_blank';
+    open.textContent = 'Open ' + name;
+    card.appendChild(open);
+    wrap.appendChild(card);
+  }
+  return wrap;
+}
+function officeFilesBlock(office, latest){
+  const files = (office && Array.isArray(office.files)) ? office.files.filter(f => f && f.path) : [];
+  if(!files.length) return null;
+  const wrap = document.createElement('div');
+  wrap.className = 'office-files';
+  for(const f of files){
+    const name = f.name || String(f.path).split('/').pop();
+    const card = document.createElement('div');
+    card.className = 'office-file';
+    const url = officeFileUrl(f.path);
+    if(f.preview){
+      const link = document.createElement('a');
+      link.href = url; link.target = '_blank'; link.title = 'Preview of ' + name;
+      const img = document.createElement('img');
+      img.src = officeFileUrl(f.preview);
+      img.alt = 'Preview of ' + name;
+      img.onerror = () => link.remove();
+      img.onload = () => {
+        const conv = $('chat-conv');
+        if(latest && conv && conv.scrollHeight - conv.scrollTop - conv.clientHeight < 400) conv.scrollTop = conv.scrollHeight;
+      };
+      link.appendChild(img);
+      card.appendChild(link);
+    }
+    const row = document.createElement('div');
+    row.className = 'row';
+    const open = document.createElement('a');
+    open.className = 'source-chip office-open';
+    open.href = url; open.target = '_blank'; open.title = f.path;
+    open.textContent = 'Open ' + name;
+    row.appendChild(open);
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = 'Copy folder path';
+    const folder = String(f.path).replace(/\/[^/]*$/, '');
+    copy.title = folder;
+    copy.onclick = async () => {
+      try{ await navigator.clipboard.writeText(folder); toast('Copied ' + folder); }
+      catch(e){ toast(folder); }
+    };
+    row.appendChild(copy);
+    card.appendChild(row);
+    wrap.appendChild(card);
+  }
+  if(latest && office.track_changes_reply){
+    const track = document.createElement('button');
+    track.type = 'button';
+    track.className = 'office-track';
+    track.textContent = 'Redo with tracked changes';
+    track.onclick = () => {
+      if(askBusy) return;
+      track.disabled = true;
+      $('chat-compose').value = office.track_changes_reply;
+      runAsk();
+    };
+    wrap.appendChild(track);
+  }
+  return wrap;
+}
+function appendConversation(role, text, sources, office, latest, generated){
   const box = $('chat-conv');
   if(!box) return;
   if(box.firstElementChild && box.firstElementChild.classList.contains('muted')) box.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   div.textContent = text;
+  const officeBlock = office ? officeFilesBlock(office, latest) : null;
+  if(officeBlock) div.appendChild(officeBlock);
+  const generatedBlock = generated ? generatedFilesBlock(generated) : null;
+  if(generatedBlock) div.appendChild(generatedBlock);
   if(sources && sources.length){
     const sb = document.createElement('div'); sb.className = 'sources';
     for(const s of sources){
@@ -1401,7 +1834,9 @@ function appendConversation(role, text, sources){
         a.href = target;
         a.rel = 'noopener noreferrer';
       }else{
-        a.href = s.id ? `/api/file-api/files/${encodeURIComponent(s.id)}/content` : `/api/open-by-path?path=${encodeURIComponent(s.path||'')}`;
+        a.href = s.id ? `/api/file-api/files/${encodeURIComponent(s.id)}/content`
+          : (office && /\.(odt|docx|ods|xlsx|odp|pptx|pdf|png)$/i.test(target)) ? officeFileUrl(target)
+          : `/api/open-by-path?path=${encodeURIComponent(s.path||'')}`;
       }
       a.target = '_blank';
       sb.appendChild(a);
@@ -1706,6 +2141,17 @@ function speakAskProgress(step, label){
   // Always the MarvinOS speech service (same Voice… settings as answers).
   speakText(phrase);
 }
+function chatTypedQuestion(){
+  const compose = $('chat-compose');
+  const ask = $('chat-input');
+  const typed = (compose && compose.value.trim()) || '';
+  if(typed) return {text: typed, el: compose};
+  return {text: (ask && ask.value.trim()) || '', el: ask};
+}
+function setChatSendDisabled(disabled){
+  if($('chat-send-btn')) $('chat-send-btn').disabled = disabled;
+  if($('chat-compose-send')) $('chat-compose-send').disabled = disabled;
+}
 async function runAsk(){
   if(askBusy) return;
   const inputEl = $('chat-input');
@@ -1714,14 +2160,17 @@ async function runAsk(){
   const againEl = $('chat-search-again');
   const speakEl = $('chat-speak');
   const stepEl = $('chat-step');
-  const q = inputEl.value.trim();
+  const typed = chatTypedQuestion();
+  const q = typed.text;
   if(!q) return;
   // Dictated questions are voice requests: always spoken, like keyword requests on desktop.
   const fromVoice = !!voiceAsk[inputEl.id];
   voiceAsk[inputEl.id] = false;
   askBusy = true;
-  $('chat-send-btn').disabled = true;
-  inputEl.value = '';
+  setChatSendDisabled(true);
+  dropDeepConfirm();
+  if(typed.el) typed.el.value = '';
+  if(inputEl && typed.el !== inputEl) inputEl.value = '';
   const searchAgain = againEl.checked; againEl.checked = false;
   appendConversation('user', q);
   stepEl.textContent = 'Understanding the request…';
@@ -1745,12 +2194,14 @@ async function runAsk(){
     if(prepResp.status===401){ showLogin(); return; }
     const prep = prepResp.ok ? await prepResp.json() : {action:'search', acknowledgment:'', retrieval_plan:null};
     const beforePrepare = chatSessionId;
-    sessionId = await adoptChatSession(prep, q) || sessionId;
+    sessionId = await adoptChatSession(prep, q, (prep.action || '') === 'clarify') || sessionId;
     const switchedOnPrepare = sessionId !== beforePrepare;
+    if(prep.session) showSessionModels(prep.session);
     if((prep.action || '') === 'clarify'){
       const clarify = (prep.clarify_question || 'What specifically should I look up?').trim();
       stepEl.textContent = clarify;
       if(!switchedOnPrepare) appendConversation('assistant', clarify);
+      if(prep.tool_call && prep.tool_call.confirm) showDeepConfirm();
       applyChatSession(prep.session);
       if(!askHistory.length){
         askHistory.push({role:'user', content:q}, {role:'assistant', content:clarify});
@@ -1816,8 +2267,12 @@ async function runAsk(){
       return mentioned.length ? mentioned : used;
     })();
     const beforeResult = chatSessionId;
-    if(finalData) sessionId = await adoptChatSession(finalData, q) || sessionId;
-    if(sessionId === beforeResult) appendConversation('assistant', answer, sources);
+    if(finalData) sessionId = await adoptChatSession(finalData, q, true) || sessionId;
+    if(sessionId === beforeResult) appendConversation('assistant', answer, sources, finalData && finalData.office, true, finalData && finalData.generated);
+    if(finalData && finalData.tool_call && finalData.tool_call.confirm) showDeepConfirm();
+    if(finalData && finalData.retrieval_query) lastChatSearchQuery = String(finalData.retrieval_query);
+    else if(q && !(finalData && finalData.local_intent === 'office') && !/\b(?:all|every)\b.{0,24}\b(?:file|files|result|results)\b/i.test(q)) lastChatSearchQuery = q;
+    renderChatResults(finalData || {});
     if(getChatDiagnosis() && finalData){
       const chars = finalData.context_chars != null ? finalData.context_chars : String(finalData.assembled_context || finalData.context || '').length;
       $('chat-ask-status').textContent = `mode ${finalData.mode || ''} · ${sources.length} source(s) · ${chars} context chars`;
@@ -1834,6 +2289,8 @@ async function runAsk(){
         if(intent === 'health' || intent === 'chat' || intent === 'clarify'){
           askPaths = [];
           askContext = '';
+        }else if(intent === 'show_all' || intent === 'show_results' || intent === 'office'){
+          /* Keep the previous file context; this turn only listed the hits. */
         }else{
           askPaths = (finalData.selected_paths || sources.map(s=>s.path)).filter(Boolean);
           askContext = finalData.assembled_context || finalData.context || askContext;
@@ -1850,12 +2307,73 @@ async function runAsk(){
   finally{
     if(!spokeAnswer) stopAskThinkSound();
     askBusy = false;
-    $('chat-send-btn').disabled = false;
+    setChatSendDisabled(false);
     stepEl.textContent = '';
   }
 }
+function chatSearchLimit(){
+  const cap = $('chat-use-result-cap');
+  return (cap && cap.checked) ? getSearchCap() : 5000;
+}
+function renderChatResults(data){
+  const box = $('chat-results-list');
+  const meta = $('chat-search-meta');
+  if(!box) return;
+  const rows = (data && (data.results || data.items)) || [];
+  if(meta) meta.textContent = rows.length ? `${rows.length} result(s)` : '';
+  if(!rows.length){ box.innerHTML = ''; return; }
+  box.innerHTML = rows.slice(0, 200).map((it, idx)=>`
+    <div class="result-item" data-idx="${idx}">
+      <div style="font-weight:600">${it.host_name ? `<span class="badge">${esc(it.host_name)}</span> ` : ''}${esc(it.filename || it.path)}</div>
+      <div class="small muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.path || '')}</div>
+    </div>
+  `).join('');
+  box.querySelectorAll('.result-item').forEach(el=>el.addEventListener('click', ()=>{
+    const item = rows[Number(el.dataset.idx)];
+    const target = item && (item.host_path || item.path || '');
+    if(!target) return;
+    const href = item.id ? `/api/file-api/files/${encodeURIComponent(item.id)}/content` : `/api/open-by-path?path=${encodeURIComponent(item.path || target)}`;
+    window.open(href, '_blank');
+  }));
+}
+async function showAllChatResults(){
+  const typed = chatTypedQuestion().text;
+  const q = (typed || lastChatSearchQuery || '').trim();
+  if(!q){ toast('Search first, then show all results'); return; }
+  const rank = false;
+  const limit = ($('chat-use-result-cap') && $('chat-use-result-cap').checked) ? getSearchCap() : 5000;
+  if($('chat-search-meta')) $('chat-search-meta').textContent = 'Searching…';
+  try{
+    const sessionId = await ensureChatSession();
+    const data = await api('/api/file-api/chat/search', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        query: q,
+        mode: ($('chat-mode') && ['filesystem','rag','both'].includes($('chat-mode').value)) ? $('chat-mode').value : 'both',
+        scope: ($('chat-scope') && $('chat-scope').value) || 'local',
+        limit,
+        rank,
+        show_all: true,
+        narrow: false,
+        build_context: false,
+        restrict_path: chatPathScope() || null,
+        session_id: sessionId
+      })
+    });
+    renderChatResults(data);
+    appendConversation('assistant', `Here are all ${(data.results || []).length} file(s) from that search.`);
+  }catch(e){
+    if($('chat-search-meta')) $('chat-search-meta').textContent = 'Error: ' + e.message;
+  }
+}
 $('chat-send-btn').onclick = ()=>runAsk();
+if($('chat-compose-send')) $('chat-compose-send').onclick = ()=>runAsk();
+if($('chat-show-all-btn')) $('chat-show-all-btn').onclick = ()=>showAllChatResults();
 $('chat-input').addEventListener('keydown', e=>{ if(e.key==='Enter' && (e.ctrlKey||e.metaKey)) runAsk(); });
+if($('chat-compose')) $('chat-compose').addEventListener('keydown', e=>{
+  if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); runAsk(); }
+});
 $('chat-new-btn').onclick = ()=>newChatSession().catch(e=>toast(e.message));
 $('chat-session-list').addEventListener('click', e=>{
   const del = e.target.closest('[data-del]');
@@ -1869,6 +2387,7 @@ $('chat-session-list').addEventListener('click', e=>{
 });
 function clearAskContext(){
   askHistory=[]; askPaths=[]; askContext='';
+  showDeepState(false, '');
   if(chatSessionId){
     api('/api/file-api/chat/sessions/' + encodeURIComponent(chatSessionId) + '/clear', {method:'POST'}).catch(()=>{});
   }
@@ -2159,15 +2678,18 @@ async function loadModelSettings(){
     const d = await api('/api/file-api/ops/models');
     loadedModelRoles = d.roles || [];
     const models = d.models || [];
-    const names = models.map(row => row.name).filter(Boolean);
+    fillDeepSettings(d.deepthink || {});
+    const names = models.filter(row => !row.too_large).map(row => row.name).filter(Boolean);
     if($('models-catalog')){
-      $('models-catalog').textContent = models.length ? models.map(row => {
+      const rows = models;
+      $('models-catalog').textContent = rows.length ? rows.map(row => {
         const bits = [row.name];
         const size = modelSizeLabel(row.size);
         if(size) bits.push(size);
         if((row.hosts || []).length) bits.push(row.hosts.slice(0, 4).join(', '));
+        if(row.too_large) bits.push('Too large for this GPU');
         return bits.join(' · ');
-      }).join('\n') : 'No Ollama models are installed yet.';
+      }).join('\n') : 'No models are installed yet.';
     }
     const box = $('models-roles-box');
     if(box){
@@ -2181,6 +2703,45 @@ async function loadModelSettings(){
     if(status) status.textContent = models.length + ' model(s) available.' + (d.fleet ? ' Fleet members are included.' : '');
   }catch(e){
     if(status) status.textContent = 'Could not load models: ' + e.message;
+  }
+}
+function fillDeepSettings(deep){
+  const rows = (deep.models || []).filter(row => row && row.id);
+  const supported = !!deep.supported;
+  $('deep-models-box').classList.remove('hidden');
+  const choose = $('deep-models-choose');
+  choose.classList.toggle('hidden', !supported);
+  choose.textContent = deep.installing ? 'View download' : 'Choose DeepThink models';
+  let text;
+  if(!supported) text = rows.length ? 'DeepThink models run on a fleet peer.' : 'DeepThink models need a GPU on this computer.';
+  else if(deep.installing) text = 'DeepThink models are downloading.';
+  else if(!deep.engine_installed) text = "Magnitude isn't installed yet. Choose DeepThink models to install it.";
+  else if(!rows.length) text = 'No DeepThink models are installed yet.';
+  else if(!deep.configured) text = rows.length + ' DeepThink model(s) installed. Choose which ones to keep on the list.';
+  else text = rows.length + ' DeepThink model(s) on the list.';
+  $('deep-models-status').textContent = text;
+  $('deep-models-catalog').textContent = rows.map(row => [row.label || row.id, modelSizeLabel(row.size)].filter(Boolean).join(' · ')).join('\n');
+  $('deep-models-catalog').classList.toggle('hidden', !rows.length);
+  $('deep-models-default-box').style.display = rows.length ? 'flex' : 'none';
+  $('deep-models-default').innerHTML = rows.map(row => `<option value="${esc(row.id)}" ${row.id===deep.default?'selected':''}>${esc(row.label || row.id)}</option>`).join('');
+}
+async function reloadDeepSettings(){
+  try{ const d = await api('/api/file-api/ops/models'); if(d && d.deepthink) fillDeepSettings(d.deepthink); }catch(e){}
+}
+async function saveDeepDefault(){
+  const sel = $('deep-models-default');
+  if(!sel.value) return;
+  const label = sel.options[sel.selectedIndex].textContent;
+  try{
+    const d = await api('/api/file-api/ops/models/deepthink-default', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({model: sel.value})
+    });
+    fillDeepSettings(d || {});
+    toast('Deep thinking now defaults to ' + label);
+    loadDeepModels();
+  }catch(e){
+    $('deep-models-status').textContent = 'Could not save the DeepThink default: ' + e.message;
+    toast(e.message);
   }
 }
 async function saveModelSettings(){
@@ -2232,6 +2793,66 @@ async function pullModelSettings(){
     toast(e.message);
   }
 }
+let loadedLibraryModels = [];
+function renderModelLibrary(){
+  const list = $('models-library-list');
+  const status = $('models-library-status');
+  if(!list) return;
+  const query = (($('models-library-search') || {}).value || '').trim().toLowerCase();
+  const rows = loadedLibraryModels.filter(row => {
+    const hay = ((row.title || '') + ' ' + (row.name || '')).toLowerCase();
+    return !query || hay.includes(query);
+  });
+  list.innerHTML = rows.map(row => {
+    const bits = [row.title || row.name];
+    if(row.size_label) bits.push(row.size_label);
+    else {
+      const size = modelSizeLabel(row.size);
+      if(size) bits.push(size);
+    }
+    if(row.installed) bits.push('Installed');
+    const disabled = row.installed ? 'disabled' : '';
+    const label = row.installed ? 'Installed' : 'Install';
+    return `<div class="row"><div class="small" style="flex:1">${esc(bits.join(' · '))}</div><button type="button" class="model-library-install" data-model="${esc(row.name)}" data-engine="${esc(row.engine || 'ollama')}" ${disabled}>${label}</button></div>`;
+  }).join('');
+  if(status) status.textContent = rows.length + ' model(s) in the library.';
+}
+async function loadModelLibrary(){
+  const box = $('models-library-box');
+  const status = $('models-library-status');
+  if(box){
+    box.classList.remove('hidden');
+    box.style.display = 'flex';
+  }
+  if(status) status.textContent = 'Querying the model library…';
+  try{
+    const d = await api('/api/file-api/ops/models/library');
+    loadedLibraryModels = d.models || [];
+    renderModelLibrary();
+  }catch(e){
+    if(status) status.textContent = 'Could not query the model library: ' + e.message;
+  }
+}
+async function installLibraryModel(model, engine){
+  const status = $('models-library-status');
+  const modelsStatus = $('models-status');
+  if(status) status.textContent = 'Installing ' + model + '…';
+  if(modelsStatus) modelsStatus.textContent = 'Installing ' + model + '…';
+  try{
+    await api('/api/file-api/ops/models/library/install', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({model, engine: engine || 'ollama', fleet: (engine || 'ollama') === 'ollama'})
+    });
+    toast('Installed ' + model);
+    await loadModelSettings();
+    await loadModelLibrary();
+  }catch(e){
+    if(status) status.textContent = 'Install failed: ' + e.message;
+    if(modelsStatus) modelsStatus.textContent = 'Install failed: ' + e.message;
+    toast(e.message);
+  }
+}
 function openConnModal(){
   syncClientPrefsUI();
   openModal('modal-conn');
@@ -2257,10 +2878,18 @@ function saveVoicePrefs(){
   syncSpeakUI();
 }
 $('ollama-reload-btn').onclick = loadOllamaSettings;
-if($('models-explore-btn')) $('models-explore-btn').onclick = () => window.open('https://ollama.com/library', '_blank', 'noopener');
+if($('models-explore-btn')) $('models-explore-btn').onclick = loadModelLibrary;
 if($('models-reload-btn')) $('models-reload-btn').onclick = loadModelSettings;
 if($('models-save-btn')) $('models-save-btn').onclick = saveModelSettings;
+$('deep-models-choose').onclick = () => showDeepSetup(false, reloadDeepSettings);
+$('deep-models-save').onclick = saveDeepDefault;
 if($('models-pull-btn')) $('models-pull-btn').onclick = pullModelSettings;
+if($('models-library-search')) $('models-library-search').oninput = renderModelLibrary;
+if($('models-library-list')) $('models-library-list').onclick = (event) => {
+  const btn = event.target.closest('.model-library-install');
+  if(!btn || btn.disabled) return;
+  installLibraryModel(btn.dataset.model, btn.dataset.engine);
+};
 $('llmworker-deploy-btn').onclick = async ()=>{
   try{
     const r = await fetch('/api/file-api/ops/llmworker/deploy.zip');
@@ -2687,11 +3316,12 @@ function startHostDiagnosis(unit){
   hostDiagnosisUnit = unit || '';
   const chatBtn = document.querySelector('#mode-switch button[data-view="chat"]');
   if(chatBtn) chatBtn.click();
+  const question = 'What failed with ' + (unit || 'a failed MarvinOS service') + ', and what should I check next?';
+  const compose = $('chat-compose');
   const input = $('chat-input');
-  if(input){
-    input.value = 'What failed with ' + (unit || 'a failed MarvinOS service') + ', and what should I check next?';
-  }
-  const send = $('chat-send-btn');
+  if(compose) compose.value = question;
+  if(input) input.value = question;
+  const send = $('chat-compose-send') || $('chat-send-btn');
   if(send) send.click();
 }
 $('ops-log-health-clear-btn').onclick = async ()=>{

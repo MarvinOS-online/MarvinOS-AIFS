@@ -29,6 +29,22 @@ def test_parse_barge_relevance_stays_unclear():
     assert helper.parse_barge_relevance("") is None
 
 
+def test_parse_barge_likelihood():
+    helper = _load()
+    assert helper.parse_barge_likelihood({"message": {"content": '{"likelihood": 0.72}'}}) == 0.72
+    assert helper.parse_barge_likelihood({"message": {"content": '{"likelihood": 72}'}}) == 0.72
+    assert helper.parse_barge_likelihood({"message": {"content": '{"relevant": true}'}}) == 1.0
+    assert helper.parse_barge_likelihood({"message": {"content": "maybe"}}) is None
+
+
+def test_looks_not_addressed():
+    helper = _load()
+    assert helper.looks_not_addressed("I wasn't speaking to you")
+    assert helper.looks_not_addressed("Sorry, I wasn't talking to you.")
+    assert helper.looks_not_addressed("I was talking to someone else")
+    assert not helper.looks_not_addressed("that sounds cold to me")
+
+
 def test_parse_yes_no():
     helper = _load()
     assert helper.parse_yes_no("Yes, I was talking to you.") == "yes"

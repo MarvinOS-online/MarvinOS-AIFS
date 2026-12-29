@@ -221,8 +221,15 @@ class IndexerService:
                                 blocked_skipped += 1
                                 continue
                     if not force and path_str in known:
-                        db_size, db_mtime, db_status = known[path_str]
-                        if db_status in stable_statuses and db_size == st.st_size:
+                        db_size, db_mtime, db_status, db_error = known[path_str]
+                        vision_caption_error = (
+                            db_status == "error"
+                            and str(db_error or "").startswith("vision:")
+                        )
+                        if (
+                            (db_status in stable_statuses or vision_caption_error)
+                            and db_size == st.st_size
+                        ):
                             mtime_iso = (
                                 datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
                                 .replace(microsecond=0)

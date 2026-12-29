@@ -4,8 +4,10 @@ import json
 import re
 from typing import Any, Callable
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
+
+from marvinos_common import gpu_session
 
 from marvinos_common.config import get_settings
 from marvinos_common.ollama_client import OllamaClient
@@ -15,7 +17,7 @@ from marvinos_common.util import setup_logging
 settings = get_settings()
 settings.ensure_dirs()
 log = setup_logging(settings.logs_dir, "ranker")
-ollama = OllamaClient(settings.ollama_base_url, timeout=180.0)
+ollama = OllamaClient(settings.ollama_base_url, timeout=180.0, role="text", priority="interactive")
 prompts = PromptLoader(settings.prompts_dir)
 
 app = FastAPI(title="MarvinOS Ranker", version="0.2.0")
@@ -229,7 +231,23 @@ def health() -> dict[str, Any]:
 
 
 @app.post("/rank", response_model=RankResponse)
-def rank(req: RankRequest) -> RankResponse:
+def rank(req: RankRequest, request: Request) -> RankResponse:
+    lease_token = gpu_session.bind_request_lease(
+        request.headers.get(gpu_session.LEASE_HEADER)
+    )
+    try:
+        return _rank(req)
+    finally:
+        gpu_session.reset_request_lease(lease_token)
+
+
+def _rank(req: RankRequest) -> RankResponse:
+    if gpu_session.blocks_current_request():
+        raise HTTPException(
+            status_code=429,
+            detail="GPU reserved for an active voice session",
+            headers={"Retry-After": "5"},
+        )
     if not req.candidates:
         return RankResponse(ranked=[], strategy=req.strategy or "pairwise_bubble")
 

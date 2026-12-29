@@ -40,6 +40,7 @@ if _COMMON_ROOT.is_dir():
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository, utc_now
 from marvinos_common.vision_names import apply_stored_names_to_file
+from marvinos_common.vision_text import finalize_vision_description
 from marvinos_common.ollama_config_watch import OllamaConfigWatcher
 from marvinos_common.image_meta_write import write_image_description_keywords
 from marvinos_common.sidecar import (
@@ -89,12 +90,6 @@ _META_SENT_RE = re.compile(
     r"(?is)\b(?:filename|need to|let'?s|structure|mention readable|"
     r"check the|as per|include that|focus on|the user|rules?:)\b"
 )
-_VISUAL_SENT_RE = re.compile(
-    r"(?is)\b(?:person|people|face|paint|shirt|jacket|beanie|hat|hoodie|"
-    r"background|indoors|outdoors|wearing|standing|sitting|"
-    r"blue|white|black|red|green|yellow|left|right|beanie|text)\b"
-)
-
 class VisionIndexerService:
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -374,8 +369,26 @@ class VisionIndexerService:
                 daemon=True,
                 name="vision-hash-backfill",
             ).start()
+        last_stub_requeue = 0.0
         while not self._stop:
             self._maybe_reload_ollama_workers()
+            now_m = time.monotonic()
+            if (
+                self.settings.vision_enabled
+                and not self.repo.indexing_held()
+                and now_m - last_stub_requeue >= 60.0
+            ):
+                last_stub_requeue = now_m
+                try:
+                    requeued = self.repo.requeue_stub_vision(
+                        max_bytes=int(self.settings.vision_max_image_bytes)
+                    )
+                    if requeued:
+                        self.log.info(
+                            "vision requeued %s stub-indexed image(s)", requeued
+                        )
+                except Exception as exc:
+                    self.log.info("vision stub requeue failed err=%s", exc)
             time.sleep(1)
         for thread in list(self._worker_threads):
             thread.join(timeout=2)
@@ -383,7 +396,9 @@ class VisionIndexerService:
     def _startup_hash_backfill(self) -> None:
         self.log.info("vision hash backfill starting")
         try:
-            requeued = self.repo.requeue_stub_vision()
+            requeued = self.repo.requeue_stub_vision(
+                max_bytes=int(self.settings.vision_max_image_bytes)
+            )
             if requeued:
                 self.log.info("vision requeued %s stub-indexed image(s)", requeued)
             stats = self.repo.backfill_vision_from_hash_duplicates()
@@ -689,7 +704,7 @@ class VisionIndexerService:
             options={"temperature": 0.0, "num_predict": 400},
             isolate=True,
         )
-        description = _finalize_description(description)
+        description = finalize_vision_description(description)
 
         try:
             tags_prompt, _tags_ver = self.prompts.render(
@@ -835,8 +850,34 @@ class VisionIndexerService:
             version="llm-v3",
         )
 
-        rec.image_description = description or rec.image_description
-        rec.summary = description or rec.summary
+        from marvinos_common.vision_text import is_real_vision_description
+        from marvinos_common.util import file_times
+
+        if not is_real_vision_description(description):
+            retries = 0
+            note = str(rec.processing_error or "")
+            if note.startswith("vision caption retry "):
+                try:
+                    retries = int(note.split()[-1])
+                except ValueError:
+                    retries = 0
+            if retries + 1 >= 3:
+                rec.processing_status = "error"
+                rec.processing_error = "vision: caption was empty"
+            else:
+                rec.processing_status = "pending_vision"
+                rec.processing_error = f"vision caption retry {retries + 1}"
+            rec.updated_at = utc_now()
+            self.repo.upsert_file(rec)
+            self.log.info(
+                "vision caption missing path=%s status=%s",
+                path,
+                rec.processing_status,
+            )
+            return
+
+        rec.image_description = description
+        rec.summary = description
         rec.tags = json.dumps(clean_tags[:40])
         rec.fact_card = card
         rec.vision_prompt_version = desc_ver
@@ -854,6 +895,13 @@ class VisionIndexerService:
                 rec.sha256 = sha256_file(path)
             except OSError as exc:
                 self.log.info("rehash after meta write failed path=%s err=%s", path, exc)
+            try:
+                rec.size = path.stat().st_size
+                _created, modified = file_times(path)
+                if modified:
+                    rec.modified_time = modified
+            except OSError as exc:
+                self.log.info("mtime refresh after meta write failed path=%s err=%s", path, exc)
             # Refresh stamp with post-write mtime and drop any echo jobs.
             self.repo.mark_self_write(str(path), ttl_seconds=120.0)
             self.log.info("self-write stamped path=%s (skip FS reindex echo)", path)
@@ -1001,39 +1049,7 @@ def _clean_text(text: str) -> str:
 
 def _finalize_description(text: str, *, max_chars: int = 600) -> str:
     """Keep a factual caption; drop model chain-of-thought dumps."""
-    t = _clean_text(text)
-    if not t:
-        return ""
-    # Normalize colon-notes into sentence-ish units.
-    t = re.sub(r"\s+", " ", t)
-    # Split on periods/newlines and also on "Left/Right person:" style clauses.
-    chunks = re.split(
-        r"(?<=[.!?])\s+|(?=\b(?:Left|Right|Background)\s+person\b)|(?=\bBackground\b)",
-        t,
-    )
-    factual: list[str] = []
-    for s in chunks:
-        s = s.strip(" -•\t")
-        if len(s) < 12:
-            continue
-        if _COT_START_RE.search(s) or _COT_MARKERS_RE.search(s) or _META_SENT_RE.search(s):
-            continue
-        if not _VISUAL_SENT_RE.search(s):
-            continue
-        # Soft-wrap missing terminal punctuation for denser YAML later.
-        if not re.search(r"[.!?]$", s):
-            s = s.rstrip(":;,") + "."
-        if s not in factual:
-            factual.append(s)
-    if not factual:
-        # Last resort: take shortest trailing segment without heavy meta words.
-        tail = t.split(".")[-3:]
-        for s in tail:
-            s = s.strip()
-            if len(s) >= 12 and _VISUAL_SENT_RE.search(s) and not _META_SENT_RE.search(s):
-                factual.append(s.rstrip(":;,") + ("." if not s.endswith((".", "!", "?")) else ""))
-    t = " ".join(factual)
-    return t[:max_chars].strip()
+    return finalize_vision_description(text, max_chars=max_chars)
 
 
 def _split_fact_sentences(text: str) -> list[str]:

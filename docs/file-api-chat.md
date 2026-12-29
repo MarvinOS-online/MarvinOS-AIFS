@@ -8,8 +8,16 @@ The File API Unix-socket auth contract is in
 [`file-api-local-integration.md`](file-api-local-integration.md). Model,
 vision, and speech routes stay in [`file-api-capability.md`](file-api-capability.md).
 The full File API document list is in [`file-api.md`](file-api.md).
+The deep-thinking GPU handoff is described in
+[`file-api-chat-deep-thinking.md`](file-api-chat-deep-thinking.md).
+Office turns are described in [`file-api-office.md`](file-api-office.md).
+Image, music, and code generation turns are described in
+[`file-api-generate.md`](file-api-generate.md).
 `/ask` remains available for older clients and for Files Ask. MarvinOS Chat
-and the Web Console Chat view use `/chat/*`.
+and the Web Console Chat view use `/chat/*`. When the desktop Chat window
+hears the wake keyword, it sends the shared GPU session acquire described in
+[`file-api-capability.md`](file-api-capability.md) and continues the spoken
+turn while that grant arrives.
 
 ## Security
 
@@ -53,6 +61,29 @@ Any local app running as the desktop user, with the token. The GTK Chat
 program does not need to be open. Use `/chat/launch` only when the caller
 wants the Chat window presented.
 
+## Call Chat from another application
+
+Another application on this host can ask Chat questions and keep a
+conversation. It does not need the MarvinOS Chat window, and it does not
+open Ollama.
+
+1. Run as the logged-in desktop user. Read `/etc/marvinos/local-api.token`.
+2. Call `unix:///run/marvinos/file-api.sock`. Send `x-marvinos-token`.
+3. `GET /chat/health` to confirm the Chat routes are up.
+4. For one question with no saved conversation, `POST /chat/ask`.
+5. For a conversation, `POST /chat/sessions`, then
+   `POST /chat/sessions/{id}/prepare` and
+   `POST /chat/sessions/{id}/ask` or `/ask/stream`.
+6. Read `answer` from the result. `sources` lists the files and websites
+   used for that answer. A session turn also returns `session_id` and the
+   updated `session`. Continue later turns on that `session_id`.
+
+A remote browser uses the Web Console on 8444 and `/api/file-api/chat/...`.
+It does not call the Unix socket.
+
+While another app holds the GPU session, a Chat turn that needs the local
+text model returns 429. Retry after the lease ends.
+
 ## Sessions
 
 `POST /chat/sessions`
@@ -67,6 +98,7 @@ wants the Chat window presented.
 ```
 
 An empty body is accepted. Defaults are `mode: "auto"` and `scope: "local"`.
+Optional `chat_model` chooses the Ollama model that answers this conversation.
 
 Session response:
 
@@ -82,10 +114,37 @@ Session response:
   "mode": "auto",
   "scope": "local",
   "diagnose_unit": null,
+  "last_search": null,
+  "chat_model": "",
+  "deep_thinking": false,
+  "deep_thinking_model": "",
   "created_at": 0,
   "updated_at": 0
 }
 ```
+
+### Chat model
+
+`GET /chat/tools` lists the models a conversation can use in `chat_models`.
+That list holds installed Ollama chat models. Embedding, reranking, and vision
+models are left out, along with the models assigned to RAG, ranking, indexing
+summary, and vision. `default_chat_model` is the Chat model from Settings.
+
+`POST /chat/sessions/{id}/model`
+
+```json
+{"model": "llama3.1:8b"}
+```
+
+Response:
+
+```json
+{"session_id": "<session id>", "chat_model": "llama3.1:8b"}
+```
+
+An empty `model` returns to the default. A model outside `chat_models` returns
+400. Desktop clients use `Client.chat_set_model(session_id, model)`. While deep
+thinking is on, the picker lists only the Magnitude models from `models`.
 
 `GET /chat/sessions`
 
@@ -109,11 +168,22 @@ trimmed. An empty session is titled `New conversation`.
 
 | Method | Path | Purpose |
 |---|---|---|
+| `GET` | `/chat/health` | Chat routes are available |
+| `POST` | `/chat/sessions` | Create a conversation |
 | `GET` | `/chat/sessions` | List this user’s conversations |
 | `GET` | `/chat/sessions/{id}` | Read session state and the full transcript |
 | `POST` | `/chat/sessions/{id}/utterance` | Append a user line without generating an answer |
 | `POST` | `/chat/sessions/{id}/clear` | Clear history and reused sources |
 | `DELETE` | `/chat/sessions/{id}` | Drop the session |
+| `POST` | `/chat/sessions/{id}/prepare` | Acknowledge or ask a clarifying question |
+| `POST` | `/chat/sessions/{id}/ask` | Answer and update the session |
+| `POST` | `/chat/sessions/{id}/ask/stream` | Same turn as NDJSON progress events |
+| `POST` | `/chat/sessions/{id}/model` | Choose the Chat model for this conversation |
+| `GET` | `/chat/tools` | List Chat models and deep-thinking tools |
+| `POST` | `/chat/sessions/{id}/tools` | Turn deep thinking on or off |
+| `POST` | `/chat/prepare`, `/chat/ask`, `/chat/ask/stream` | One-shot turn, or continue `session_id` |
+| `POST` | `/chat/search` | Search without writing an answer |
+| `POST` | `/chat/launch` | Start or present the Chat window |
 
 The server fills `history`, `reuse_paths`, and `reuse_context` from prior
 turns. The stored transcript is the full conversation. Ask still sends only
@@ -129,6 +199,7 @@ continue it.
 `auto` lets the first Chat model choose a RAG search, a web search, or both.
 Clear public questions, such as the history or adoption of Linux, go to the web.
 A short factual question is searched. It is not treated as casual chat.
+Casual conversation is allowed. A reaction or opinion such as “that sounds cold to me, does it sound cold to you?” is answered as chat, using the conversation so far, without starting a new search.
 If the source is still unclear, Chat asks: `Do you wish me to search local files, the internet, or both?`
 `web` searches the web only. `rag-web` searches files and the web together.
 A web turn searches with the asked question, so an adoption question stays an adoption search.
@@ -167,21 +238,25 @@ Turn body:
   "question": "Where are the Acme invoices?",
   "mode": "auto",
   "scope": "local",
+  "limit": 12,
   "search_again": false,
   "assistant_name": "Marvin",
   "speaker_name": null,
   "restrict_path": null,
   "diagnose_unit": null,
   "retrieval_plan": null,
-  "resume_prior": true
+  "resume_prior": true,
+  "deep_thinking": null
 }
 ```
 
 `question` is required. Other fields are optional. A missing `mode` or
-`scope` keeps the session value. `search_again: true` drops reused sources
-for that turn. `diagnose_unit` switches the turn to `host-diagnosis`.
-`retrieval_plan` is the object returned by prepare. `resume_prior` defaults
-to `true`. When the current session is still empty, File API compares the
+`scope` keeps the session value. `limit` is 1–40 and defaults to 12.
+`search_again: true` drops reused sources for that turn. `diagnose_unit`
+switches the turn to `host-diagnosis`. `retrieval_plan` is the object
+returned by prepare. `resume_prior` defaults to `true`. `deep_thinking`
+left unset follows the conversation switch. `false` keeps that turn on the
+resident Chat model. When the current session is still empty, File API compares the
 new question with earlier conversations. If one is clearly the same topic,
 the turn continues that earlier session and the unused empty session is
 dropped. Say to start fresh, or send `resume_prior: false`, to stay in the
@@ -245,6 +320,9 @@ Stream response type is `application/x-ndjson`. Each line is a JSON event.
 Progress events have `type` such as `status`. The last event is
 `{"type":"result","data":{...}}`.
 
+Requests to create or edit a document, spreadsheet, or slide deck run as office
+turns when MarvinOS Office is installed. See [`file-api-office.md`](file-api-office.md).
+
 ## Search
 
 `POST /chat/search`
@@ -262,12 +340,32 @@ Progress events have `type` such as `status`. The last event is
 }
 ```
 
-`mode` for search is `filesystem`, `rag`, or `both`. `limit` is 1–200.
+`mode` for search is `filesystem`, `rag`, or `both`. `limit` is 1–10,000,000,
+the same ceiling Files uses when the result cap is off. `rank` defaults to
+true. `show_all: true` skips the ranker and returns every matching hit.
+`narrow` defaults to true: if the match count is enormous, Chat search
+returns `needs_narrowing: true`, a `narrow_question`, and an empty result
+list instead of a pruned page of hits. Set `narrow` to false, or
+`show_all` to true, to return the hits the way Files Search does.
 When `session_id` is set and `restrict_path` is omitted, search uses the
 session `restrict_path`. The response is the same search payload as
-`GET /search`, plus `match_count`. If that count is enormous, Chat search
-returns `needs_narrowing: true`, a `narrow_question`, and an empty result
-list instead of a pruned page of hits.
+`GET /search`, plus `match_count`.
+
+Asking to see all the files from the last search, or to open the results,
+is a Chat turn with `local_intent` `show_all` or `show_results`. That turn
+re-runs the last search, skips ranking when the person asked for every
+file, and returns the full `results` list. Desktop Chat then opens the
+same symlink results folder Files creates.
+
+A first request such as “open a folder that has all the pictures of trees”
+is the same kind of turn. Chat searches that subject, returns every hit,
+and opens the results folder. “Show me pictures of trees” and “all the
+files that contain pictures of trees” use that same local results path.
+
+If the person mentions files, pictures, photos, or the local file system
+and does not ask for the web, Chat searches this computer. After Chat asks
+to narrow a search, the next answer is combined with the original question
+and searched again.
 
 ## Launch
 
@@ -301,11 +399,12 @@ window is optional. Ask, search, and session routes work while Chat is closed.
 
 | Call | Suggested timeout |
 |---|---|
-| Health, session list/create/read/utterance/clear/delete | 15s |
+| Health, session list/create/read/utterance/clear/delete, model, tools | 15s |
 | Launch | 15s |
 | Prepare | 120s |
 | Search | 90s |
 | Ask or ask/stream | 600s |
+| Image, music, or code generation | 600s |
 
 ## Desktop helper
 
@@ -319,6 +418,9 @@ these methods over raw HTTP:
 - `chat_session_utterance(session_id, content)`
 - `chat_session_clear(session_id)`
 - `chat_session_delete(session_id)`
+- `chat_tools(session_id="")`
+- `chat_set_model(session_id, model)`
+- `chat_set_deep_thinking(session_id, enabled, model=None)`
 - `chat_search(...)`
 - `chat_launch(...)`
 
@@ -395,6 +497,7 @@ Use `POST /chat/ask` when the caller does not need a session.
 | 401 | Missing local token or desktop identity |
 | 403 | Launch requested for a user who is not the graphical desktop user |
 | 404 | Unknown session for this user |
+| 429 | The GPU session is held by another app, or a deep-thinking turn is already running |
 | 502 | Ask failed, or the desktop agent is unreachable |
 | 503 | No graphical session is available to launch Chat |
 

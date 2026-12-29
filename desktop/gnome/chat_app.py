@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import html
 import re
 import shutil
 import signal
@@ -34,8 +33,8 @@ gi.require_version("Pango", "1.0")
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from config import default_wake_word
-from model_prefs import append_model_prefs
+from config import ALL_RESULTS_LIMIT, DEFAULT_SEARCH_RESULT_LIMIT, default_wake_word
+from model_prefs import append_model_prefs, show_deep_chooser
 from ollama_prefs import (
     append_ollama_server_prefs,
     save_ollama_server_prefs,
@@ -45,7 +44,12 @@ from peer_prefs import append_open_fleet_controls
 from config import load as load_config
 from config import save as save_config
 from context_dialog import show_context_dialog
-from barge_in import BARGE_RELEVANCE_SYSTEM, parse_barge_relevance, parse_yes_no
+from barge_in import (
+    BARGE_RELEVANCE_SYSTEM,
+    looks_not_addressed,
+    parse_barge_likelihood,
+    parse_yes_no,
+)
 from conversation_end import CONVERSATION_END_SYSTEM, parse_conversation_end
 from markdown import to_pango
 from net import Client
@@ -554,6 +558,112 @@ def force_sink_input_audible(proc: subprocess.Popen, *, volume: str = "100%") ->
             time.sleep(0.15)
 
     threading.Thread(target=_boost, daemon=True).start()
+
+
+def _pactl_list(kind: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["pactl", "list", kind],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def player_client_ids(pid: int) -> set[str]:
+    """PipeWire/Pulse client serials for one process. Native mpv sink-inputs omit the pid."""
+    wanted = str(int(pid))
+    found: set[str] = set()
+    current: str | None = None
+    matched = False
+    for line in _pactl_list("clients").splitlines():
+        if line.startswith("Client #"):
+            if current and matched:
+                found.add(current)
+            current = line.split("#", 1)[-1].strip()
+            matched = False
+        elif f'application.process.id = "{wanted}"' in line or f'pipewire.sec.pid = "{wanted}"' in line:
+            matched = True
+        elif "object.serial" in line and current:
+            serial = line.split("=", 1)[-1].strip().strip('"')
+            if serial:
+                current = serial
+    if current and matched:
+        found.add(current)
+    return found
+
+
+def player_sink_input_ids(pid: int) -> list[str]:
+    """Pulse/PipeWire sink-input ids owned by one player process."""
+    if pid <= 0:
+        return []
+    clients = player_client_ids(pid)
+    found: list[str] = []
+    current_id: str | None = None
+    client_id: str | None = None
+    matched = False
+    needle = f'application.process.id = "{int(pid)}"'
+    for line in _pactl_list("sink-inputs").splitlines():
+        if line.startswith("Sink Input #"):
+            if current_id and (matched or (client_id and client_id in clients)):
+                found.append(current_id)
+            current_id = line.split("#", 1)[-1].strip()
+            client_id = None
+            matched = False
+        elif line.strip().startswith("Client:"):
+            client_id = line.split(":", 1)[-1].strip()
+        elif needle in line:
+            matched = True
+    if current_id and (matched or (client_id and client_id in clients)):
+        found.append(current_id)
+    return found
+
+
+def set_player_silenced(proc: subprocess.Popen | None, silenced: bool) -> None:
+    """Mute or unmute one player immediately. This PipeWire pactl has no cork command."""
+    if proc is None or proc.pid is None:
+        return
+    flag = "1" if silenced else "0"
+    deadline = time.time() + (0.8 if silenced else 0.2)
+    while True:
+        ids = player_sink_input_ids(int(proc.pid))
+        for sink_id in ids:
+            subprocess.run(
+                ["pactl", "set-sink-input-mute", sink_id, flag],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        if ids or time.time() >= deadline or proc.poll() is not None:
+            return
+        time.sleep(0.05)
+
+
+def kill_orphaned_tts_players() -> None:
+    """Drop leftover Chat speech players, including ones frozen by barge-in."""
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid=,cmd="], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return
+    for line in out.splitlines():
+        text = line.strip()
+        if "mpv" not in text or "marvinos-tts-" not in text:
+            continue
+        try:
+            pid = int(text.split(None, 1)[0])
+        except (TypeError, ValueError):
+            continue
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def play_wav(
@@ -1088,56 +1198,51 @@ def run_bg(work, done):
     threading.Thread(target=worker, daemon=True).start()
 
 
-class ChatText(Gtk.TextView):
-    """Read-only conversation text: select, right-click Copy, but nothing can be pasted in."""
+class ChatText(Gtk.Label):
+    """Read-only conversation text: select, right-click Copy, but nothing can be pasted in.
 
-    _TAG_RE = re.compile(r"(<[^>]+>)")
+    A Gtk.Label measures its full wrapped height before it is shown. A Gtk.TextView
+    filled before it was mapped collapsed to a thin strip when a conversation reloaded.
+    """
+
+    _styled = False
 
     def __init__(self) -> None:
         super().__init__(
-            editable=False,
-            cursor_visible=False,
-            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            xalign=0,
+            yalign=0,
+            wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            selectable=True,
             hexpand=True,
         )
-        self.set_top_margin(4)
-        self.set_bottom_margin(4)
-        self.set_left_margin(8)
-        self.set_right_margin(8)
-        buf = self.get_buffer()
-        self._tags = {
-            "b": buf.create_tag("chat-bold", weight=Pango.Weight.BOLD),
-            "i": buf.create_tag("chat-italic", style=Pango.Style.ITALIC),
-            "tt": buf.create_tag("chat-mono", family="monospace"),
-        }
+        self.set_max_width_chars(1)
+        self.set_natural_wrap_mode(Gtk.NaturalWrapMode.NONE)
+        self.add_css_class("chat-text")
+        if not ChatText._styled:
+            provider = Gtk.CssProvider()
+            provider.load_from_string(
+                "label.chat-text { padding: 4px 8px; background-color: @view_bg_color; }"
+            )
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+            ChatText._styled = True
 
     def set_text(self, text: str) -> None:
-        self.get_buffer().set_text(text or "")
+        super().set_text(text or "")
 
-    def set_use_markup(self, _flag: bool) -> None:  # API parity with Gtk.Label
+    def set_use_markup(self, _flag: bool) -> None:
+        # set_text and set_markup each choose their own mode.
         return
 
     def set_markup(self, markup: str) -> None:
-        """Insert the Pango-style markup produced by markdown.to_pango, as formatted text."""
-        buf = self.get_buffer()
-        buf.set_text("")
-        open_tags: list = []
-        for piece in self._TAG_RE.split(markup or ""):
-            if not piece:
-                continue
-            if piece.startswith("<"):
-                name = piece.strip("<>/ ").split(None, 1)[0].lower() if piece.strip("<>/ ") else ""
-                closing = piece.startswith("</")
-                if name in ("br", "br/"):
-                    buf.insert(buf.get_end_iter(), "\n")
-                elif name in self._tags:
-                    if closing:
-                        if self._tags[name] in open_tags:
-                            open_tags.remove(self._tags[name])
-                    else:
-                        open_tags.append(self._tags[name])
-                continue
-            buf.insert_with_tags(buf.get_end_iter(), html.unescape(piece), *open_tags)
+        markup = markup or ""
+        # Gtk.Label only warns on bad markup; raise so callers can fall back to plain text.
+        Pango.parse_markup(markup, -1, "\0")
+        super().set_markup(markup)
 
 class ChatWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application):
@@ -1145,6 +1250,12 @@ class ChatWindow(Adw.ApplicationWindow):
         self.set_default_size(1320, 820)
         self.cfg = load_config()
         self.client = Client.from_config(self.cfg)
+        self._gpu_lease_id = ""
+        self._gpu_lease_stop = threading.Event()
+        self._gpu_lease_thread: threading.Thread | None = None
+        self._gpu_acquire_wanted = False
+        self._gpu_acquire_thread: threading.Thread | None = None
+        self._gpu_acquire_lock = threading.Lock()
         self.results: list[dict] = []
         self.ask_history: list[dict] = []
         self.ask_paths: list[str] = []
@@ -1179,6 +1290,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self._last_barge_check = 0.0
         self._barge_armed_at = 0.0
         self._speech_paused = False
+        self._speech_pending = False
+        self._speech_id = 0
+        self._held_tts: tuple[bytes, str] | None = None
         self._last_spoken_answer = ""
         self._ask_started_at = 0.0
         self._wake_thread = None
@@ -1193,10 +1307,12 @@ class ChatWindow(Adw.ApplicationWindow):
         self._pending_prewake_at = 0.0
         self._clarify_listen = False
         self._conversation_open = False
+        self._wake_listen_forced = False
         self._history_loading = False
         self._ask_ack_phrase = ""
         # Free the mic if a previous Chat session left pw-record running.
         kill_orphaned_recorders()
+        kill_orphaned_tts_players()
         # Warm audio assets in the background so the first wake beep is instant.
         threading.Thread(target=ensure_wake_beep, daemon=True).start()
 
@@ -1265,9 +1381,19 @@ class ChatWindow(Adw.ApplicationWindow):
         left.append(self.ask_panel)
         self.search_panel = self._build_search()
         left.append(self.search_panel)
-        self.results_meta = Gtk.Label(xalign=0)
+        results_header = Gtk.Box(spacing=8)
+        self.results_header = results_header
+        self.results_meta = Gtk.Label(xalign=0, hexpand=True)
         self.results_meta.add_css_class("dim-label")
-        left.append(self.results_meta)
+        self.open_results_btn = Gtk.Button(label="Open results folder")
+        self.open_results_btn.set_tooltip_text(
+            "Create symlinks for the current results in a temp folder and open it"
+        )
+        self.open_results_btn.set_sensitive(False)
+        self.open_results_btn.connect("clicked", lambda *_: self.open_results_folder())
+        results_header.append(self.results_meta)
+        results_header.append(self.open_results_btn)
+        left.append(results_header)
         self.results_box = Gtk.ListBox()
         self.results_box.add_css_class("boxed-list")
         self.results_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -1306,8 +1432,225 @@ class ChatWindow(Adw.ApplicationWindow):
         self._apply_diagnosis_visibility()
         self._apply_ask_visibility()
         self._refresh_wake_label()
+        self._wake_listen_forced = False
         self._start_wake_listen()
         self._load_chat_sessions()
+        self._load_deep_models()
+
+    def _load_deep_models(self, then=None) -> None:
+        def done(data, err) -> bool:
+            data = data if isinstance(data, dict) and not err else {}
+            rows = [row for row in data.get("models") or [] if isinstance(row, dict) and row.get("name")]
+            self._deep_available = bool(data.get("available")) and bool(rows)
+            self._deep_models = [str(row["name"]) for row in rows]
+            self._deep_labels = [str(row.get("label") or row["name"]) for row in rows]
+            self._deep_default = str(data.get("model") or "")
+            chats = [row for row in data.get("chat_models") or [] if isinstance(row, dict) and row.get("name")]
+            self._chat_models = [str(row["name"]) for row in chats]
+            self._chat_default = str(data.get("default_chat_model") or data.get("chat_model") or "")
+            self._picker_mode = ""
+            self._deep_setup = data.get("deep_setup") if isinstance(data.get("deep_setup"), dict) else {}
+            usable = self._deep_available or bool(self._deep_setup.get("supported"))
+            self.deep_switch.set_sensitive(usable)
+            self.deep_switch.set_tooltip_text(
+                "Answer this conversation's questions with a larger DeepThink model"
+                if usable else "Deep thinking needs a GPU on this computer or a fleet peer"
+            )
+            self._show_deep_state(self.deep_switch.get_active(), getattr(self, "_deep_current", ""))
+            if then is not None:
+                then()
+            return False
+
+        run_bg(self.client.chat_tools, done)
+
+    def _show_deep_state(self, enabled: bool, model: str = "") -> None:
+        self._deep_current = model
+        self._deep_syncing = True
+        try:
+            self.deep_switch.set_active(bool(enabled))
+            mode = "deep" if enabled else "chat"
+            if enabled:
+                names, labels = self._deep_models, self._deep_labels
+                wanted = model or self._deep_default
+            else:
+                names = labels = self._chat_models
+                wanted = self._chat_current if self._chat_current in names else self._chat_default
+            if self._picker_mode != mode:
+                self._picker_mode = mode
+                self.deep_model.set_model(Gtk.StringList.new(list(labels)))
+                self.deep_model.set_tooltip_text(
+                    "DeepThink model for this conversation" if enabled else "Chat model for this conversation"
+                )
+            if wanted in names:
+                self.deep_model.set_selected(names.index(wanted))
+            self.deep_model.set_visible(bool(names))
+            self.model_label.set_visible(bool(names))
+            self.model_label.set_text("DeepThink model" if enabled else "Model")
+            self.deep_edit.set_visible(bool(enabled) and bool(self._deep_setup.get("supported")))
+        finally:
+            self._deep_syncing = False
+
+    def _show_session_models(self, session: dict) -> bool:
+        self._chat_current = str(session.get("chat_model") or "")
+        self._show_deep_state(bool(session.get("deep_thinking")), str(session.get("deep_thinking_model") or ""))
+        return False
+
+    def _selected_deep_model(self) -> str:
+        if self._picker_mode == "deep":
+            index = self.deep_model.get_selected()
+            if 0 <= index < len(self._deep_models):
+                return self._deep_models[index]
+        current = getattr(self, "_deep_current", "")
+        if self._deep_models and current not in self._deep_models:
+            return self._deep_default
+        return current or self._deep_default
+
+    def _store_chat_model(self, model: str) -> None:
+        session_id = self._ensure_chat_session()
+        if not session_id:
+            self._show_deep_state(False, getattr(self, "_deep_current", ""))
+            self.notify("Could not reach Chat sessions")
+            return
+        previous = self._chat_current
+        self._chat_current = "" if model == self._chat_default else model
+
+        def done(_data, err) -> bool:
+            if err:
+                if session_id == self.chat_session_id:
+                    self._chat_current = previous
+                    self._show_deep_state(self.deep_switch.get_active(), getattr(self, "_deep_current", ""))
+                self.notify(f"Chat model: {err}")
+                return False
+            self.cfg["chat_model"] = "" if model == self._chat_default else model
+            save_config(self.cfg)
+            return False
+
+        run_bg(lambda: self.client.chat_set_model(session_id, model), done)
+
+    def _store_deep_state(self, enabled: bool, model: str) -> None:
+        session_id = self._ensure_chat_session()
+        if not session_id:
+            self._show_deep_state(False)
+            self.notify("Could not reach Chat sessions")
+            return
+        self._show_deep_state(enabled, model)
+
+        def done(data, err) -> bool:
+            if session_id != self.chat_session_id:
+                return False
+            if err:
+                self._show_deep_state(not enabled if enabled else True, model)
+                self.notify(f"Deep thinking: {err}")
+                return False
+            self._show_deep_state(bool(data.get("deep_thinking")), str(data.get("model") or model))
+            return False
+
+        run_bg(lambda: self.client.chat_set_deep_thinking(session_id, enabled, model or None), done)
+
+    def _on_deep_toggled(self, switch, _pspec) -> None:
+        if self._deep_syncing:
+            return
+        model = self._selected_deep_model()
+        if not switch.get_active():
+            self._store_deep_state(False, model)
+            return
+        self._show_deep_state(False, model)
+        setup = self._deep_setup
+        if setup.get("installing"):
+            def again() -> None:
+                if self._deep_setup.get("installing"):
+                    self._show_deep_setup(turn_on=True)
+                else:
+                    self.deep_switch.set_active(True)
+            self._load_deep_models(again)
+            return
+        if setup.get("supported") and (setup.get("needed") or not self._deep_available):
+            self._show_deep_setup(turn_on=True)
+            return
+        dialog = Adw.MessageDialog.new(
+            self,
+            "Turn on deep thinking?",
+            "Questions in this conversation will use a larger DeepThink model. "
+            "Each answer can take a couple of minutes, and other GPU work waits until it finishes.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("ok", "Turn on")
+        dialog.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        session_id = self.chat_session_id
+
+        def responded(_dlg, response):
+            if response == "ok" and session_id == self.chat_session_id:
+                self._store_deep_state(True, model)
+
+        dialog.connect("response", responded)
+        dialog.present()
+
+    def _show_deep_setup(self, turn_on: bool = False) -> None:
+        existing = getattr(self, "_deep_setup_window", None)
+        if existing is not None:
+            existing.present()
+            return
+        session_id = self.chat_session_id
+
+        def after() -> None:
+            if not self._deep_available:
+                return
+            model = self._selected_deep_model()
+            if turn_on and session_id == self.chat_session_id:
+                self._store_deep_state(True, self._deep_default or model)
+            elif self.deep_switch.get_active() and model != getattr(self, "_deep_current", ""):
+                self._store_deep_state(True, model)
+
+        def closed() -> None:
+            self._deep_setup_window = None
+
+        self._deep_setup_window = show_deep_chooser(
+            self,
+            client=self.client,
+            run_bg=run_bg,
+            on_done=lambda: self._load_deep_models(after),
+            on_change=self._load_deep_models,
+            on_close=closed,
+        )
+
+    def _on_deep_model_changed(self, *_args) -> None:
+        if self._deep_syncing:
+            return
+        if self.deep_switch.get_active():
+            self._store_deep_state(True, self._selected_deep_model())
+            return
+        index = self.deep_model.get_selected()
+        if self._picker_mode == "chat" and 0 <= index < len(self._chat_models):
+            self._store_chat_model(self._chat_models[index])
+
+    def _show_deep_confirm(self, pending: dict) -> None:
+        actions = pending.get("actions")
+        if actions is None:
+            return
+        row = Gtk.Box(spacing=8)
+        allow = Gtk.Button(label="Use deep thinking")
+        allow.add_css_class("suggested-action")
+        skip = Gtk.Button(label="Not now")
+        row.append(allow)
+        row.append(skip)
+        actions.append(row)
+        self._deep_confirm_row = row
+        allow.connect("clicked", lambda *_: self._answer_deep_confirm("yes"))
+        skip.connect("clicked", lambda *_: self._answer_deep_confirm("no"))
+
+    def _drop_deep_confirm(self) -> None:
+        row = getattr(self, "_deep_confirm_row", None)
+        self._deep_confirm_row = None
+        if row is not None and row.get_parent() is not None:
+            row.get_parent().remove(row)
+
+    def _answer_deep_confirm(self, reply: str) -> None:
+        if self._ask_busy:
+            return
+        self.chat_entry.get_buffer().set_text(reply)
+        self.submit_ask(from_voice=False)
 
     def _build_history_column(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -1337,6 +1680,8 @@ class ChatWindow(Adw.ApplicationWindow):
         block.set_margin_start(16)
         block.set_margin_end(16)
         block.set_margin_top(8)
+        # Match the gap above the type box: block spacing 6 + compose margin 4.
+        block.set_margin_bottom(10)
         heading = Gtk.Label(label="Conversation", xalign=0)
         heading.add_css_class("heading")
         scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
@@ -1349,12 +1694,101 @@ class ChatWindow(Adw.ApplicationWindow):
         chat.set_margin_end(10)
         scroll.set_child(chat)
         scroll.add_css_class("card")
-        block.append(heading)
+        heading.set_hexpand(True)
+        top = Gtk.Box(spacing=8)
+        top.append(heading)
+        self._deep_syncing = False
+        self._deep_models: list[str] = []
+        self._deep_labels: list[str] = []
+        self._deep_default = ""
+        self._deep_available = False
+        self._chat_models: list[str] = []
+        self._chat_default = ""
+        self._chat_current = ""
+        self._picker_mode = ""
+        self.model_label = Gtk.Label(label="Model")
+        self.model_label.set_visible(False)
+        top.append(self.model_label)
+        self.deep_model = Gtk.DropDown.new_from_strings([])
+        self.deep_model.set_tooltip_text("Chat model for this conversation")
+        self.deep_model.set_visible(False)
+        self.deep_model.connect("notify::selected", self._on_deep_model_changed)
+        top.append(self.deep_model)
+        self._deep_setup: dict = {}
+        self.deep_edit = Gtk.Button(label="Edit list")
+        self.deep_edit.set_tooltip_text("Choose which models are on the DeepThink list")
+        self.deep_edit.set_visible(False)
+        self.deep_edit.connect("clicked", lambda *_: self._show_deep_setup())
+        top.append(self.deep_edit)
+        deep_label = Gtk.Label(label="Deep thinking")
+        self.deep_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.deep_switch.set_tooltip_text(
+            "Answer this conversation's questions with a larger DeepThink model"
+        )
+        self.deep_switch.connect("notify::active", self._on_deep_toggled)
+        top.append(deep_label)
+        top.append(self.deep_switch)
+        block.append(top)
         block.append(scroll)
+
+        self.chat_entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+        self.chat_entry.set_left_margin(8)
+        self.chat_entry.set_right_margin(8)
+        self.chat_entry.set_top_margin(6)
+        self.chat_entry.set_bottom_margin(6)
+        self.chat_entry.set_tooltip_text("Type a message. Enter sends it. Shift+Enter adds a new line.")
+        entry_scroll = Gtk.ScrolledWindow(min_content_height=72, max_content_height=120)
+        entry_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        entry_scroll.set_child(self.chat_entry)
+        entry_scroll.set_hexpand(True)
+        entry_scroll.set_vexpand(False)
+        self.chat_placeholder = Gtk.Label(label="Type a message…", xalign=0)
+        self.chat_placeholder.add_css_class("dim-label")
+        self.chat_placeholder.set_margin_start(10)
+        self.chat_placeholder.set_margin_top(8)
+        self.chat_placeholder.set_halign(Gtk.Align.START)
+        self.chat_placeholder.set_valign(Gtk.Align.START)
+        self.chat_placeholder.set_can_target(False)
+        entry_overlay = Gtk.Overlay()
+        entry_overlay.set_child(entry_scroll)
+        entry_overlay.add_overlay(self.chat_placeholder)
+        entry_overlay.set_hexpand(True)
+        entry_frame = Gtk.Frame()
+        entry_frame.set_child(entry_overlay)
+        entry_frame.set_hexpand(True)
+        self.chat_entry.get_buffer().connect("changed", self._on_chat_entry_changed)
+        self.chat_send = Gtk.Button(label="Send")
+        self.chat_send.add_css_class("suggested-action")
+        self.chat_send.set_valign(Gtk.Align.END)
+        self.chat_send.set_tooltip_text("Send the typed message")
+        self.chat_send.connect("clicked", lambda *_: self.submit_ask())
+        compose = Gtk.Box(spacing=8)
+        compose.set_margin_top(4)
+        compose.append(entry_frame)
+        compose.append(self.chat_send)
+        block.append(compose)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_chat_entry_key)
+        self.chat_entry.add_controller(keys)
+
         self.ask_chat_block = block
         self.ask_chat_scroll = scroll
         self.ask_chat = chat
         self._show_chat_placeholder()
+
+    def _on_chat_entry_changed(self, buf) -> None:
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+        placeholder = getattr(self, "chat_placeholder", None)
+        if placeholder is not None:
+            placeholder.set_visible(not text)
+
+    def _on_chat_entry_key(self, _controller, keyval, _keycode, state) -> bool:
+        if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            return False
+        if state & Gdk.ModifierType.SHIFT_MASK:
+            return False
+        self.submit_ask()
+        return True
 
     def _show_chat_placeholder(self) -> None:
         self.ask_placeholder = Gtk.Label(label="Answers show up here.", xalign=0, wrap=True)
@@ -1547,6 +1981,7 @@ class ChatWindow(Adw.ApplicationWindow):
         for widget in (
             getattr(self, "ask_panel", None),
             getattr(self, "search_panel", None),
+            getattr(self, "results_header", None),
             getattr(self, "results_meta", None),
             getattr(self, "results_box", None),
             getattr(self, "left_scroll", None),
@@ -1577,6 +2012,11 @@ class ChatWindow(Adw.ApplicationWindow):
         self.search_scope = Gtk.DropDown.new_from_strings(["This machine", "All fleet hosts"])
         self.search_scope.set_selected(0)
         self.rank = Gtk.CheckButton(label="Rank", active=True)
+        self.use_result_cap = Gtk.CheckButton(label="Use result cap", active=False)
+        self.use_result_cap.set_tooltip_text(
+            "When checked, limit results to the Search result cap in Preferences. "
+            "When unchecked, return up to all matching results."
+        )
         button = Gtk.Button(label="Search")
         button.connect("clicked", lambda *_: self.submit_search())
         self.view_search_context_btn = Gtk.Button(label="View context")
@@ -1589,6 +2029,7 @@ class ChatWindow(Adw.ApplicationWindow):
         row.append(self.search_mode)
         row.append(self.search_scope)
         row.append(self.rank)
+        row.append(self.use_result_cap)
         row.append(button)
         row.append(self.view_search_context_btn)
         box.append(title)
@@ -1609,17 +2050,28 @@ class ChatWindow(Adw.ApplicationWindow):
             return labels[0]
         return labels[index]
 
+    def _search_limit(self) -> int:
+        if getattr(self, "use_result_cap", None) is not None and self.use_result_cap.get_active():
+            try:
+                limit = int(self.cfg.get("search_result_limit") or DEFAULT_SEARCH_RESULT_LIMIT)
+            except (TypeError, ValueError):
+                limit = DEFAULT_SEARCH_RESULT_LIMIT
+            return max(1, min(ALL_RESULTS_LIMIT, limit))
+        return ALL_RESULTS_LIMIT
+
     def submit_search(self) -> None:
         query = self.query.get_text().strip()
         if not query:
             return
         self.results_meta.set_text("Searching…")
+        self.open_results_btn.set_sensitive(False)
         self.view_search_context_btn.set_sensitive(False)
         self.search_context = ""
         self._last_search_query = query
         mode = self._mode_value(self.search_mode, ask=False)
         scope = "fleet" if self.search_scope.get_selected() == 1 else "local"
         rank = self.rank.get_active()
+        limit = self._search_limit()
 
         def work():
             self._ensure_chat_session()
@@ -1627,10 +2079,13 @@ class ChatWindow(Adw.ApplicationWindow):
                 query,
                 mode=mode,
                 scope=scope,
-                limit=25,
+                limit=limit,
                 rank=rank,
                 restrict_path=self.ask_path_scope or None,
                 session_id=self.chat_session_id or None,
+                show_all=not rank and not self.use_result_cap.get_active(),
+                narrow=False,
+                timeout=900 if limit > 1000 else (180 if limit > 100 else 90),
             )
 
         run_bg(work, self._show_search)
@@ -1638,6 +2093,7 @@ class ChatWindow(Adw.ApplicationWindow):
     def _show_search(self, data, err) -> bool:
         if err or not data:
             self.results_meta.set_text(f"Search failed: {err}")
+            self.open_results_btn.set_sensitive(False)
             self.view_search_context_btn.set_sensitive(False)
             return False
         if data.get("needs_narrowing"):
@@ -1656,16 +2112,19 @@ class ChatWindow(Adw.ApplicationWindow):
             self.results = []
             self.search_context = ""
             self.results_meta.set_text("That search needs a narrower question.")
+            self.open_results_btn.set_sensitive(False)
             self._clear_list(self.results_box)
             self.view_search_context_btn.set_sensitive(False)
             self._reveal_chat()
             return False
         rows = data.get("results") or []
         self.search_context = data.get("context") or data.get("assembled_context") or ""
+        capped = "capped" if self.use_result_cap.get_active() else "all"
+        rank_note = "ranked" if self.rank.get_active() else "unranked"
         ctx_note = f" · {len(self.search_context)} context chars" if self.search_context else ""
         self._fill_results(
             rows,
-            f"{len(rows)} results · mode {data.get('mode')}{ctx_note}",
+            f"{len(rows)} results · mode {data.get('mode')} · {capped} · {rank_note}{ctx_note}",
         )
         self.view_search_context_btn.set_sensitive(bool(self.search_context) or bool(rows))
         return False
@@ -1690,15 +2149,18 @@ class ChatWindow(Adw.ApplicationWindow):
 
         def work():
             self._ensure_chat_session()
+            limit = self._search_limit()
             return self.client.chat_search(
                 query,
                 mode=mode,
                 scope=scope,
-                limit=25,
+                limit=limit,
                 rank=rank,
                 restrict_path=self.ask_path_scope or None,
                 session_id=self.chat_session_id or None,
-                timeout=180,
+                show_all=not rank and not self.use_result_cap.get_active(),
+                narrow=False,
+                timeout=900 if limit > 1000 else 180,
             )
 
         def done(data, err) -> bool:
@@ -1721,6 +2183,8 @@ class ChatWindow(Adw.ApplicationWindow):
     def _fill_results(self, rows: list[dict], meta: str) -> None:
         self.results = rows
         self.results_meta.set_text(meta)
+        if hasattr(self, "open_results_btn"):
+            self.open_results_btn.set_sensitive(bool(rows))
         if hasattr(self, "view_search_context_btn"):
             self.view_search_context_btn.set_sensitive(
                 bool(self.search_context) or bool(rows)
@@ -1733,6 +2197,69 @@ class ChatWindow(Adw.ApplicationWindow):
             return
         for item in rows:
             self.results_box.append(self._result_row(item))
+
+    @staticmethod
+    def _unique_symlink_name(dest_dir: str, filename: str, used: set[str]) -> str:
+        base = os.path.basename(filename) or "file"
+        name, ext = os.path.splitext(base)
+        candidate = base
+        n = 2
+        while candidate.lower() in used or os.path.lexists(os.path.join(dest_dir, candidate)):
+            candidate = f"{name}__{n}{ext}"
+            n += 1
+        used.add(candidate.lower())
+        return candidate
+
+    def open_results_folder(self) -> None:
+        rows = list(self.results or [])
+        if not rows:
+            self.notify("No search results to open")
+            return
+
+        def work():
+            dest = tempfile.mkdtemp(prefix="marvinos-search-")
+            used: set[str] = set()
+            linked = 0
+            skipped = 0
+            for item in rows:
+                target = (item.get("host_path") or item.get("path") or "").strip()
+                if not target or not os.path.lexists(target):
+                    skipped += 1
+                    continue
+                name = self._unique_symlink_name(
+                    dest,
+                    item.get("filename") or os.path.basename(target) or "file",
+                    used,
+                )
+                try:
+                    os.symlink(target, os.path.join(dest, name))
+                    linked += 1
+                except OSError:
+                    skipped += 1
+            return {"dir": dest, "linked": linked, "skipped": skipped}
+
+        def done(data, err) -> bool:
+            if err or not data:
+                self.notify(f"Open results folder failed: {err}")
+                return False
+            dest = data.get("dir") or ""
+            linked = int(data.get("linked") or 0)
+            skipped = int(data.get("skipped") or 0)
+            if linked <= 0:
+                self.notify("No reachable local paths to link")
+                return False
+            try:
+                subprocess.Popen(["xdg-open", dest], start_new_session=True)
+            except OSError as exc:
+                self.notify(f"Linked {linked} files in {dest}, but open failed: {exc}")
+                return False
+            note = f"Opened {linked} linked results"
+            if skipped:
+                note += f" ({skipped} skipped)"
+            self.notify(f"{note} · {dest}")
+            return False
+
+        run_bg(work, done)
 
     def _plain_row(self, text: str) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow(selectable=False)
@@ -2224,6 +2751,7 @@ class ChatWindow(Adw.ApplicationWindow):
             run_bg=run_bg,
             notify=self.notify,
         )
+        window.connect("close-request", lambda *_: self._load_deep_models() or False)
 
         wake_widgets = append_wake_prefs(
             form,
@@ -2262,6 +2790,7 @@ class ChatWindow(Adw.ApplicationWindow):
             wake = str(self.cfg.get("wake_word") or default_wake_word())
             aliases = list(self.cfg.get("wake_aliases") or [])
             self.client = Client.from_config(self.cfg)
+            self.client.gpu_lease = self._gpu_lease_id
             self.wake_listen_btn.set_active(bool(self.cfg["wake_listen"]))
             self.wake_word_entry.set_text(wake)
             self._refresh_wake_label()
@@ -2369,6 +2898,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 restrict_path=self.ask_path_scope or None,
                 assistant_name=self._wake_word(),
                 mode=self._mode_value(self.ask_mode, ask=True),
+                chat_model=str(self.cfg.get("chat_model") or "") or None,
             )
             self.chat_session_id = str((data or {}).get("id") or "")
             self._refresh_history_list()
@@ -2389,6 +2919,7 @@ class ChatWindow(Adw.ApplicationWindow):
                 restrict_path=self.ask_path_scope or None,
                 assistant_name=self._wake_word(),
                 mode=self._mode_value(self.ask_mode, ask=True),
+                chat_model=str(self.cfg.get("chat_model") or "") or None,
             )
             listed = self.client.chat_session_list()
             return {"sessions": list((listed or {}).get("sessions") or []), "session": created}
@@ -2480,7 +3011,9 @@ class ChatWindow(Adw.ApplicationWindow):
         self._rebuild_chat_from_history()
         self._refresh_history_list()
 
-    def _adopt_session_context(self, payload: dict | None, question: str, pending: dict | None = None) -> bool:
+    def _adopt_session_context(
+        self, payload: dict | None, question: str, pending: dict | None = None, stored: bool = False
+    ) -> bool:
         data = payload if isinstance(payload, dict) else {}
         session = data.get("session") if isinstance(data.get("session"), dict) else None
         new_id = str(data.get("session_id") or (session or {}).get("id") or "")
@@ -2495,19 +3028,23 @@ class ChatWindow(Adw.ApplicationWindow):
         self.chat_session_id = new_id
         self._apply_session_state(session)
         self._rebuild_chat_from_history()
-        history = list(self.ask_history)
-        last_user = ""
-        for turn in reversed(history):
-            if turn.get("role") == "user":
-                last_user = str(turn.get("content") or "")
-                break
         last_pending = getattr(self, "_history_pending", None)
-        if question and last_user != question:
+        # Only reuse the last exchange when the server already stored this turn.
+        # A repeated question still gets its own exchange.
+        if stored and isinstance(last_pending, dict):
+            if isinstance(pending, dict):
+                self._drop_deep_confirm()
+                files = last_pending.get("files")
+                if files is not None:
+                    self._clear_list(files)
+                expander = last_pending.get("sources_expander")
+                if expander is not None:
+                    expander.set_visible(False)
+                pending.update(last_pending)
+        elif question:
             fresh = self._append_exchange(question)
             if isinstance(pending, dict):
                 pending.update(fresh)
-        elif isinstance(pending, dict) and isinstance(last_pending, dict):
-            pending.update(last_pending)
         if isinstance(pending, dict):
             self._ask_pending = pending
         self._refresh_history_list()
@@ -2525,10 +3062,16 @@ class ChatWindow(Adw.ApplicationWindow):
             sources = turn.get("sources")
             if isinstance(sources, list) and sources:
                 row["sources"] = [src for src in sources if isinstance(src, dict)]
+            if isinstance(turn.get("office"), dict):
+                row["office"] = turn["office"]
+            if isinstance(turn.get("generated"), dict):
+                row["generated"] = turn["generated"]
             history.append(row)
         self.ask_history = history
         self.ask_paths = [str(path) for path in (session.get("reuse_paths") or []) if path]
         self.ask_context = str(session.get("reuse_context") or "")
+        if getattr(self, "deep_switch", None) is not None:
+            self._show_session_models(session)
 
     def _apply_chat_session(self, data: dict | None) -> None:
         session = (data or {}).get("session") if isinstance(data, dict) else None
@@ -2542,6 +3085,7 @@ class ChatWindow(Adw.ApplicationWindow):
         self._refresh_history_list()
 
     def _clear_chat_widgets(self) -> None:
+        self._deep_confirm_row = None
         child = self.ask_chat.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
@@ -2569,6 +3113,10 @@ class ChatWindow(Adw.ApplicationWindow):
                     pending["live"] = False
                     self._history_pending = pending
                 self._reveal_assistant(pending, markup=to_pango(content), text=content)
+                if isinstance(turn.get("office"), dict):
+                    self._show_office_files(pending, turn["office"], latest=turn is history[-1])
+                if isinstance(turn.get("generated"), dict):
+                    self._show_office_files(pending, turn["generated"], latest=turn is history[-1])
                 sources = turn.get("sources") if isinstance(turn.get("sources"), list) else []
                 if sources:
                     self._source_buttons(
@@ -2580,6 +3128,13 @@ class ChatWindow(Adw.ApplicationWindow):
         if pending is not None:
             pending["answer"].set_text("")
             pending["answer"].set_visible(False)
+        last = history[-1]
+        if (
+            last.get("role") == "assistant"
+            and str(last.get("content") or "").startswith("Do you want me to use deep thinking for this?")
+            and isinstance(self._history_pending, dict)
+        ):
+            self._show_deep_confirm(self._history_pending)
         self._reveal_chat()
 
     def _new_conversation(self) -> None:
@@ -2589,15 +3144,20 @@ class ChatWindow(Adw.ApplicationWindow):
                 restrict_path=self.ask_path_scope or None,
                 assistant_name=self._wake_word(),
                 mode=self._mode_value(self.ask_mode, ask=True),
+                chat_model=str(self.cfg.get("chat_model") or "") or None,
             )
         except Exception as exc:  # noqa: BLE001
             self.notify(f"Could not start a conversation: {exc}")
             return
         self.chat_session_id = str((data or {}).get("id") or "")
+        self._chat_current = str((data or {}).get("chat_model") or "")
+        self._show_deep_state(False)
         self.ask_history = []
         self.ask_paths = []
         self.ask_context = ""
         self.ask_view.get_buffer().set_text("")
+        if getattr(self, "chat_entry", None) is not None:
+            self.chat_entry.get_buffer().set_text("")
         self.search_again.set_active(False)
         self.ask_status.set_text("")
         self.ask_steps.set_visible(False)
@@ -2625,20 +3185,32 @@ class ChatWindow(Adw.ApplicationWindow):
             self._refresh_history_list()
         self.notify("Conversation deleted")
 
-    def _ask_buffer_text(self) -> str:
-        buf = self.ask_view.get_buffer()
+    def _buffer_text(self, view: Gtk.TextView) -> str:
+        buf = view.get_buffer()
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
+
+    def _ask_buffer_text(self, *, from_voice: bool = False) -> str:
+        if from_voice:
+            return self._buffer_text(self.ask_view)
+        typed = self._buffer_text(self.chat_entry) if getattr(self, "chat_entry", None) is not None else ""
+        if typed:
+            return typed
+        return self._buffer_text(self.ask_view)
 
     def submit_ask(self, *, from_voice: bool | None = None) -> None:
         if self._ask_busy:
             return
-        question = self._ask_buffer_text()
-        if not question:
-            return
         if from_voice is None:
             from_voice = bool(self._voice_input_pending)
+        question = self._ask_buffer_text(from_voice=bool(from_voice))
+        if not question:
+            return
         self._voice_input_pending = False
         self._ask_from_voice = bool(from_voice)
+        self._drop_deep_confirm()
+        # A new question must cut off the previous answer, including speech that
+        # is still being synthesized.
+        self._stop_speech(deaf_seconds=0.0)
         if not from_voice:
             self._speaker_name = ""
         search_again = self.search_again.get_active()
@@ -2653,6 +3225,8 @@ class ChatWindow(Adw.ApplicationWindow):
             self._host_diagnosis_unit = None
         scope = "fleet" if self.ask_scope.get_selected() == 1 else "local"
         self.ask_view.get_buffer().set_text("")
+        if getattr(self, "chat_entry", None) is not None:
+            self.chat_entry.get_buffer().set_text("")
         self.search_again.set_active(False)
         pending = self._append_exchange(question)
         self._ask_epoch += 1
@@ -2746,7 +3320,10 @@ class ChatWindow(Adw.ApplicationWindow):
             resumed_id = str(prep.get("session_id") or session_id or "")
             if resumed_id:
                 session_id = resumed_id
-            GLib.idle_add(self._adopt_session_context, prep, question, pending)
+            GLib.idle_add(self._adopt_session_context, prep, question, pending, action == "clarify")
+            prep_session = prep.get("session") if isinstance(prep.get("session"), dict) else None
+            if prep_session is not None:
+                GLib.idle_add(self._show_session_models, prep_session)
             if action == "clarify":
                 clarify = str(prep.get("clarify_question") or "").strip() or (
                     "What specifically should I look up?"
@@ -2848,8 +3425,13 @@ class ChatWindow(Adw.ApplicationWindow):
                                 question=question,
                                 **status_row,
                             )
-                        GLib.idle_add(self._set_step, step, label)
+                        if event.get("tool") in {"deep_thinking", "office"}:
+                            GLib.idle_add(self._show_deep_status, label, epoch)
+                        else:
+                            GLib.idle_add(self._set_step, step, label)
                     elif event.get("type") == "result":
+                        if isinstance(event.get("data"), dict):
+                            pending["result"] = event["data"]
                         final = event.get("data") or {}
                         # Kill the working bed as soon as RAG returns; do not wait
                         # for the current loop cycle or for answer speech to start.
@@ -3033,6 +3615,9 @@ class ChatWindow(Adw.ApplicationWindow):
         role.set_visible(False)
         box.append(role)
         box.append(answer)
+        office_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        office_box.set_visible(False)
+        box.append(office_box)
         # Collapsed by default so long source names don't widen the window;
         # expand to a vertical list of Open buttons.
         sources_expander = Gtk.Expander(label="Sources")
@@ -3054,8 +3639,10 @@ class ChatWindow(Adw.ApplicationWindow):
             "answer": answer,
             "assistant_label": role,
             "files": sources_list,
+            "office": office_box,
             "sources_expander": sources_expander,
             "view_context_btn": view_ctx,
+            "actions": actions,
             "context": "",
             "live": True,
         }
@@ -3110,6 +3697,12 @@ class ChatWindow(Adw.ApplicationWindow):
             pending["answer"].set_text(shown)
         return False
 
+    def _show_deep_status(self, label: str, epoch: int) -> bool:
+        if epoch != self._ask_epoch or not self._ask_busy:
+            return False
+        self._ask_ack_phrase = label
+        return self._set_step("answer", label)
+
     def _show_ask_ack(self, phrase: str, epoch: int) -> bool:
         """Show the intelligent acknowledgment before retrieval starts."""
         if epoch != self._ask_epoch or not self._ask_busy:
@@ -3148,6 +3741,11 @@ class ChatWindow(Adw.ApplicationWindow):
         self._reveal_assistant(pending, text=clarify)
         if isinstance(pending.get("prepare"), dict):
             self._apply_chat_session(pending.get("prepare"))
+        for source in (pending.get("result"), pending.get("prepare")):
+            tool_call = source.get("tool_call") if isinstance(source, dict) else None
+            if isinstance(tool_call, dict) and tool_call.get("confirm"):
+                self._show_deep_confirm(pending)
+                break
         if not self.ask_history or self.ask_history[-1].get("content") != clarify:
             self.ask_history.append({"role": "user", "content": question})
             self.ask_history.append({"role": "assistant", "content": clarify})
@@ -3180,7 +3778,8 @@ class ChatWindow(Adw.ApplicationWindow):
             if not content_words(reply):
                 self._set_wake_status("Still need a clearer request")
                 return
-            if self._judge_conversation_end(reply):
+            deep_reply = "deep thinking" in clarify.lower() and parse_yes_no(reply) != ""
+            if not deep_reply and self._judge_conversation_end(reply):
                 self._conversation_open = False
                 GLib.idle_add(self._show_closing_utterance, reply)
                 self._set_wake_status("Conversation ended")
@@ -3193,6 +3792,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._clarify_listen = False
             if not self._ask_busy:
                 self._wake_busy = False
+                self._release_gpu_session_if_listening()
 
     def _speak_blocking(self, text: str) -> None:
         """Synthesize and play a short phrase, waiting until playback finishes."""
@@ -3292,7 +3892,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._reveal_chat()
             return False
         if data.get("session_id") and str(data.get("session_id")) != self.chat_session_id:
-            self._adopt_session_context(data, question, pending)
+            self._adopt_session_context(data, question, pending, stored=True)
         used = data.get("sources") if isinstance(data.get("sources"), list) else None
         if used is None:
             used = selected_sources(data)
@@ -3302,6 +3902,10 @@ class ChatWindow(Adw.ApplicationWindow):
             answer = data.get("answer") or "(empty answer)"
             used = [row for row in used if isinstance(row, dict)]
         self._reveal_assistant(pending, markup=to_pango(answer), text=answer)
+        if isinstance(data.get("office"), dict):
+            self._show_office_files(pending, data["office"], latest=True)
+        if isinstance(data.get("generated"), dict):
+            self._show_office_files(pending, data["generated"], latest=True)
         self._source_buttons(
             pending["files"],
             used,
@@ -3315,9 +3919,10 @@ class ChatWindow(Adw.ApplicationWindow):
             intent = data.get("local_intent")
             # Only file answers carry sources/context into the next question. Health checks,
             # opened files and chit-chat must not leak their text into an unrelated question.
-            if intent in ("health", "chat", "clarify"):
-                self.ask_paths = []
-                self.ask_context = ""
+            if intent in ("health", "chat", "clarify", "show_all", "show_results", "office", "generate"):
+                if intent in ("health", "chat", "clarify"):
+                    self.ask_paths = []
+                    self.ask_context = ""
             else:
                 self.ask_paths = data.get("selected_paths") or [row.get("path") for row in used if row.get("path")]
                 self.ask_context = data.get("assembled_context") or ""
@@ -3409,8 +4014,75 @@ class ChatWindow(Adw.ApplicationWindow):
         for item in used:
             self.sources_box.append(self._result_row(item))
         self._reveal_chat()
-        self._fill_results(used, f"{len(used)} source file(s) used · ask mode {data.get('mode')}")
+        hit_rows = all_hits or used
+        self._fill_results(
+            hit_rows,
+            f"{len(hit_rows)} search hit(s) · ask mode {data.get('mode')}",
+        )
+        if intent in ("show_all", "show_results") and hit_rows:
+            self.open_results_folder()
         return False
+
+    def _show_office_files(self, pending: dict, office: dict, *, latest: bool = False) -> None:
+        box = pending.get("office")
+        if box is None:
+            return
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+        files = [f for f in office.get("files") or [] if isinstance(f, dict) and f.get("path")]
+        for item in files:
+            path = str(item["path"])
+            name = str(item.get("name") or os.path.basename(path))
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            card.add_css_class("card")
+            preview = str(item.get("preview") or "")
+            if not preview and str(item.get("kind") or "") == "image":
+                preview = path
+            if preview and os.path.isfile(preview) and preview.lower().endswith((".png", ".jpg", ".jpeg")):
+                picture = Gtk.Picture.new_for_filename(preview)
+                picture.set_can_shrink(True)
+                picture.set_size_request(-1, 260)
+                picture.set_halign(Gtk.Align.START)
+                picture.set_tooltip_text(f"Preview of {name}")
+                click = Gtk.GestureClick()
+                click.connect("released", lambda *_a, p=path: self.open_file({"path": p}))
+                picture.add_controller(click)
+                card.append(picture)
+            row = Gtk.Box(spacing=8)
+            open_btn = Gtk.Button(label=f"Open {name}")
+            open_btn.add_css_class("suggested-action")
+            open_btn.set_tooltip_text(path)
+            open_btn.connect("clicked", lambda _b, p=path: self.open_file({"path": p}))
+            row.append(open_btn)
+            folder_btn = Gtk.Button(label="Open folder")
+            folder_btn.connect("clicked", lambda _b, p=path: self._open_office_folder(p))
+            row.append(folder_btn)
+            card.append(row)
+            box.append(card)
+        reply = str(office.get("track_changes_reply") or "")
+        if reply and latest and files:
+            track = Gtk.Button(label="Redo with tracked changes")
+            track.set_halign(Gtk.Align.START)
+
+            def redo(button, text=reply):
+                if self._ask_busy:
+                    return
+                button.set_sensitive(False)
+                self._answer_deep_confirm(text)
+
+            track.connect("clicked", redo)
+            box.append(track)
+        box.set_visible(bool(files))
+
+    def _open_office_folder(self, path: str) -> None:
+        folder = os.path.dirname(path)
+        try:
+            subprocess.Popen(["xdg-open", folder], start_new_session=True)
+        except OSError as exc:
+            self.notify(f"Open failed: {exc}")
 
     def _source_buttons(
         self,
@@ -3643,6 +4315,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self.notify(f"Listening for “{wake}”")
         else:
             self._end_conversation_mode()
+            self._release_gpu_session()
             self._stop_wake_listen()
             self._refresh_wake_label()
             self.notify(f"Wake word saved as “{wake}” (listening off)")
@@ -3651,7 +4324,9 @@ class ChatWindow(Adw.ApplicationWindow):
         aliases = self._wake_aliases()
         if detail:
             text = detail
-        elif not self.cfg.get("wake_listen", True):
+        elif not self.cfg.get("wake_listen", True) and not getattr(
+            self, "_wake_listen_forced", False
+        ):
             text = "Wake listen off"
         elif self._conversation_open:
             text = "In conversation — speak anytime"
@@ -3695,11 +4370,12 @@ class ChatWindow(Adw.ApplicationWindow):
     def _set_wake_status(self, detail: str) -> None:
         GLib.idle_add(self._refresh_wake_label, detail)
 
-    def _start_wake_listen(self) -> None:
-        if not self.cfg.get("wake_listen", True):
+    def _start_wake_listen(self, force: bool = False) -> None:
+        if not force and not self.cfg.get("wake_listen", True):
             self._stop_wake_listen()
             self._refresh_wake_label()
             return
+        self._wake_listen_forced = bool(force and not self.cfg.get("wake_listen", True))
         if self._wake_thread is not None and self._wake_thread.is_alive() and not self._wake_stop.is_set():
             self._refresh_wake_label()
             return
@@ -3740,13 +4416,15 @@ class ChatWindow(Adw.ApplicationWindow):
             self._echo_follow_id = 0
             return False
         if self.cfg.get("echo_cancel", True) and echo_cancel_routing_changed():
+            forced = bool(getattr(self, "_wake_listen_forced", False))
             self._stop_wake_listen()
             self._wake_thread = None
-            self._start_wake_listen()
+            self._start_wake_listen(force=forced)
             self.notify("Output changed: echo cancellation now follows it")
         return True
 
     def _stop_wake_listen(self) -> None:
+        self._wake_listen_forced = False
         self._wake_stop.set()
         self._restore_speakers()
         if self._wake_thread is not None and self._wake_thread.is_alive():
@@ -3763,10 +4441,12 @@ class ChatWindow(Adw.ApplicationWindow):
     def _on_close_request(self, *_args) -> bool:
         # Kill every mpv/espeak child we started — otherwise speech keeps
         # playing after the window is gone.
+        self._release_gpu_session()
         self._end_conversation_mode()
         self._stop_speech(deaf_seconds=0.0)
         self._stop_thinking_sound()
         self._stop_wake_listen()
+        kill_orphaned_tts_players()
         if self._record_proc is not None:
             _stop_process(self._record_proc, grace=0.5)
             self._record_proc = None
@@ -3789,6 +4469,9 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _stop_speech(self, *, deaf_seconds: float = 0.4) -> None:
         """Hard-stop TTS so barge-in can take the mic immediately."""
+        self._speech_id = int(getattr(self, "_speech_id", 0) or 0) + 1
+        self._speech_pending = False
+        self._held_tts = None
         proc = self._speech_proc
         self._speech_proc = None
         status = self._status_speech_proc
@@ -3797,10 +4480,16 @@ class ChatWindow(Adw.ApplicationWindow):
         paused = bool(getattr(self, "_speech_paused", False))
         self._speech_paused = False
         for item in (proc, status):
-            if item is not None and item.poll() is None:
+            if item is None:
+                continue
+            try:
+                if paused or item.poll() is None:
+                    set_player_silenced(item, False)
+                    item.send_signal(signal.SIGCONT)
+            except OSError:
+                pass
+            if item.poll() is None:
                 try:
-                    if paused:
-                        item.send_signal(signal.SIGCONT)
                     item.terminate()
                     item.wait(timeout=0.8)
                 except (OSError, subprocess.TimeoutExpired):
@@ -3812,8 +4501,8 @@ class ChatWindow(Adw.ApplicationWindow):
             self._deaf_wake_for(deaf_seconds)
 
     def _answer_playing(self) -> bool:
-        """True only while the final answer is speaking (not the RAG ack cue)."""
-        return bool(self._speaking) or (
+        """True while the final answer is speaking or still being synthesized."""
+        return bool(self._speaking) or bool(getattr(self, "_speech_pending", False)) or (
             self._speech_proc is not None and self._speech_proc.poll() is None
         )
 
@@ -3849,28 +4538,44 @@ class ChatWindow(Adw.ApplicationWindow):
             return False
 
     def _pause_answer_speech(self) -> bool:
-        proc = self._speech_proc
-        if proc is None or proc.poll() is not None:
-            return False
         if getattr(self, "_speech_paused", False):
             return True
-        try:
-            proc.send_signal(signal.SIGSTOP)
-        except OSError:
+        proc = self._speech_proc
+        pending = bool(getattr(self, "_speech_pending", False))
+        if (proc is None or proc.poll() is not None) and not pending:
             return False
+        if proc is not None and proc.poll() is None:
+            # Mute first so the speakers stop immediately; SIGSTOP then holds the place.
+            set_player_silenced(proc, True)
+            try:
+                proc.send_signal(signal.SIGSTOP)
+            except OSError:
+                set_player_silenced(proc, False)
+                return False
         self._speech_paused = True
         self._set_wake_status("Paused — listening…")
         return True
 
     def _resume_answer_speech(self) -> None:
-        proc = self._speech_proc
         was_paused = bool(getattr(self, "_speech_paused", False))
         self._speech_paused = False
-        if not was_paused or proc is None or proc.poll() is not None:
+        if not was_paused:
             return
-        try:
-            proc.send_signal(signal.SIGCONT)
-        except OSError:
+        held = self._held_tts
+        self._held_tts = None
+        proc = self._speech_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGCONT)
+            except OSError:
+                proc = None
+            else:
+                set_player_silenced(proc, False)
+        elif held is not None:
+            audio, role = held
+            self._play_tts_audio(audio, role=role)
+            return
+        else:
             return
         self._speaking = True
         self._barge_armed_at = max(float(getattr(self, "_barge_armed_at", 0.0) or 0.0), time.time() + 0.8)
@@ -3918,9 +4623,9 @@ class ChatWindow(Adw.ApplicationWindow):
             time.sleep(0.1)
         return None
 
-    def _judge_barge_relevance(self, utterance: str) -> bool:
+    def _judge_barge_likelihood(self, utterance: str) -> float | None:
         if any_keyword_heard(utterance, self._wake_keywords()):
-            return True
+            return 1.0
         history = []
         for turn in list(self.ask_history)[-6:]:
             role = str(turn.get("role") or "")
@@ -3945,9 +4650,17 @@ class ChatWindow(Adw.ApplicationWindow):
             )
         except Exception as exc:  # noqa: BLE001
             self._ask_log(f"barge relevance check failed err={exc}")
-            return False
-        judged = parse_barge_relevance(reply)
-        return bool(judged)
+            return None
+        return parse_barge_likelihood(reply)
+
+    def _return_to_keyword_listen(self, utterance: str = "") -> None:
+        """Stop the spoken turn and wait for the wake keyword again."""
+        self._stop_speech(deaf_seconds=0.0)
+        self._stop_thinking_sound()
+        self._conversation_open = False
+        if utterance:
+            GLib.idle_add(self._show_closing_utterance, utterance)
+        self._set_wake_status(self._idle_listen_status())
 
     def _listen_after_prompt(self, prompt: str) -> str:
         self._speak_blocking(prompt)
@@ -4001,10 +4714,13 @@ class ChatWindow(Adw.ApplicationWindow):
     def _handle_barge_in(self, first_seg=None) -> None:
         """Pause speech, hear the interruption, then answer or ask gently."""
         self._wake_busy = True
+        self._acquire_gpu_session()
         queued = False
         try:
             if not self._pause_answer_speech() and not self._answer_playing():
                 return
+            if not getattr(self, "_speech_paused", False) and self._answer_playing():
+                self._pause_answer_speech()
             self._set_wake_status("Paused — listening…")
             seg = first_seg
             if seg is None:
@@ -4022,11 +4738,19 @@ class ChatWindow(Adw.ApplicationWindow):
                 self._resume_answer_speech()
                 return
             self._ask_log(f"barge-in heard text={text!r}")
-            relevant = self._judge_barge_relevance(cleaned)
-            if not relevant:
-                talking = parse_yes_no(
-                    self._listen_after_prompt("Sorry, were you talking to me?")
-                )
+            if looks_not_addressed(cleaned) or looks_not_addressed(text):
+                self._ask_log("barge-in speaker said they were not talking to Chat")
+                self._return_to_keyword_listen(cleaned)
+                return
+            likelihood = self._judge_barge_likelihood(cleaned)
+            self._ask_log(f"barge-in addressed likelihood={likelihood!r}")
+            likely_addressed = likelihood is not None and likelihood > 0.5
+            if not likely_addressed:
+                talking_text = self._listen_after_prompt("Sorry, were you talking to me?")
+                if looks_not_addressed(talking_text) or parse_yes_no(talking_text) == "no":
+                    self._return_to_keyword_listen(talking_text or cleaned)
+                    return
+                talking = parse_yes_no(talking_text)
                 if talking != "yes":
                     keep_going = parse_yes_no(
                         self._listen_after_prompt("Should I continue speaking?")
@@ -4051,6 +4775,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._restore_speakers()
             if not queued:
                 self._wake_busy = False
+                self._release_gpu_session_if_listening()
                 self._deaf_wake_for(0.8)
                 if not self._wake_stop.is_set() and not self._answer_playing():
                     self._set_wake_status(self._idle_listen_status())
@@ -4223,6 +4948,7 @@ class ChatWindow(Adw.ApplicationWindow):
             if dictating:
                 if self._conversation_open:
                     self._conversation_open = False
+                self._release_gpu_session()
                 if not self._dictation_status_shown:
                     self._set_wake_status("Dictation in progress")
                     self._dictation_status_shown = True
@@ -4235,7 +4961,10 @@ class ChatWindow(Adw.ApplicationWindow):
                 self._wake_busy
                 or self._wake_train
                 or self._record_proc is not None
-                or not self.cfg.get("wake_listen", True)
+                or (
+                    not self.cfg.get("wake_listen", True)
+                    and not getattr(self, "_wake_listen_forced", False)
+                )
             ):
                 time.sleep(0.2)
                 continue
@@ -4250,6 +4979,7 @@ class ChatWindow(Adw.ApplicationWindow):
             if time.time() < cooldown_until:
                 time.sleep(0.1)
                 continue
+            self._release_gpu_session_if_listening()
             if ring.error:
                 self._set_wake_status(f"Wake mic error: {ring.error}")
                 time.sleep(1.0)
@@ -4304,8 +5034,146 @@ class ChatWindow(Adw.ApplicationWindow):
             return "In conversation — speak anytime"
         return f"Listening for “{self._wake_word()}” — speech is transcribed by Whisper"
 
+    def _keyword_listening(self) -> bool:
+        """True when Chat is idle and waiting for the wake keyword."""
+        listening = bool(
+            self.cfg.get("wake_listen", True)
+            or getattr(self, "_wake_listen_forced", False)
+        )
+        return bool(
+            listening
+            and not self._conversation_open
+            and not self._wake_busy
+            and not self._ask_busy
+            and not self._speaking
+            and not getattr(self, "_speech_pending", False)
+            and not getattr(self, "_clarify_listen", False)
+            and not self._answer_playing()
+        )
+
+    def _gpu_session_needed(self) -> bool:
+        """Hold the GPU from the wake keyword until Chat listens for the keyword again."""
+        return bool(
+            (self._gpu_lease_id or self._gpu_acquire_wanted) and not self._keyword_listening()
+        )
+
+    def _release_gpu_session_if_listening(self) -> None:
+        """Drop the GPU lease once Chat is back to listening for the keyword."""
+        if (self._gpu_lease_id or self._gpu_acquire_wanted) and self._keyword_listening():
+            self._release_gpu_session()
+
+    def _acquire_gpu_session(self) -> None:
+        """Ask for this host's Ollama GPU and keep the spoken turn moving."""
+        with self._gpu_acquire_lock:
+            if self._gpu_lease_id:
+                return
+            self._gpu_acquire_wanted = True
+            self.client.gpu_session_pending = True
+            thread = self._gpu_acquire_thread
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._gpu_session_acquire_worker,
+                name="marvinos-chat-gpu-acquire",
+                daemon=True,
+            )
+            self._gpu_acquire_thread = thread
+            thread.start()
+
+    def _gpu_session_acquire_worker(self) -> None:
+        """Finish the GPU lease request in the background."""
+        try:
+            held = self.client.gpu_session(
+                "acquire",
+                owner="chat",
+                reason="wake",
+                ttl_sec=45,
+                timeout=20,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._ask_log(f"gpu session acquire failed: {exc}")
+            with self._gpu_acquire_lock:
+                if not self._gpu_lease_id:
+                    self.client.gpu_session_pending = False
+            return
+        lease_id = str(held.get("lease_id") or "").strip()
+        drop_lease = ""
+        start_refresh = False
+        with self._gpu_acquire_lock:
+            if not lease_id:
+                self.client.gpu_session_pending = False
+                return
+            if not self._gpu_acquire_wanted:
+                drop_lease = lease_id
+                self.client.gpu_session_pending = False
+            else:
+                self._gpu_lease_id = lease_id
+                self.client.gpu_lease = lease_id
+                self.client.gpu_session_pending = False
+                start_refresh = True
+        if drop_lease:
+            try:
+                self.client.gpu_session("release", lease_id=drop_lease, timeout=10)
+            except Exception as exc:  # noqa: BLE001
+                self._ask_log(f"gpu session release failed: {exc}")
+            return
+        if start_refresh:
+            self._ensure_gpu_session_refresh()
+
+    def _ensure_gpu_session_refresh(self) -> None:
+        thread = self._gpu_lease_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._gpu_lease_stop.clear()
+        thread = threading.Thread(
+            target=self._gpu_session_refresh_loop,
+            name="marvinos-chat-gpu-session",
+            daemon=True,
+        )
+        self._gpu_lease_thread = thread
+        thread.start()
+
+    def _gpu_session_refresh_loop(self) -> None:
+        next_refresh = time.time() + 12.0
+        while not self._gpu_lease_stop.wait(2.0):
+            lease_id = self._gpu_lease_id
+            if not lease_id:
+                return
+            if not self._gpu_session_needed():
+                self._release_gpu_session()
+                return
+            if time.time() < next_refresh:
+                continue
+            next_refresh = time.time() + 12.0
+            try:
+                self.client.gpu_session(
+                    "refresh",
+                    lease_id=lease_id,
+                    ttl_sec=45,
+                    timeout=10,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._ask_log(f"gpu session refresh failed: {exc}")
+                self._acquire_gpu_session()
+
+    def _release_gpu_session(self) -> None:
+        with self._gpu_acquire_lock:
+            self._gpu_acquire_wanted = False
+            lease_id = self._gpu_lease_id
+            self._gpu_lease_id = ""
+            self.client.gpu_lease = ""
+            self.client.gpu_session_pending = False
+            self._gpu_lease_stop.set()
+        if not lease_id:
+            return
+        try:
+            self.client.gpu_session("release", lease_id=lease_id, timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            self._ask_log(f"gpu session release failed: {exc}")
+
     def _end_conversation_mode(self) -> None:
         self._conversation_open = False
+        self._release_gpu_session_if_listening()
 
     def _judge_conversation_end(self, utterance: str) -> bool:
         try:
@@ -4345,9 +5213,13 @@ class ChatWindow(Adw.ApplicationWindow):
 
     def _handle_followup(self, utterance: str) -> None:
         self._wake_busy = True
+        self._acquire_gpu_session()
         queued = False
         try:
             self._set_wake_status(f"Heard “{utterance}”")
+            if looks_not_addressed(utterance):
+                self._return_to_keyword_listen(utterance)
+                return
             if self._judge_conversation_end(utterance):
                 self._conversation_open = False
                 GLib.idle_add(self._show_closing_utterance, utterance)
@@ -4360,11 +5232,79 @@ class ChatWindow(Adw.ApplicationWindow):
         finally:
             if not queued:
                 self._wake_busy = False
+                self._release_gpu_session_if_listening()
                 if not self._wake_stop.is_set():
                     self._set_wake_status(self._idle_listen_status())
 
+    def begin_keyword_listen(self) -> bool:
+        """Present Chat and listen as if the wake keyword was just heard."""
+        self.present()
+        self._reveal_chat()
+        if self._dictation_in_progress():
+            self._set_wake_status("Dictation in progress")
+            self.notify("MarvinOS Voice is dictating")
+            return False
+        if (
+            self._wake_busy
+            or self._ask_busy
+            or self._speaking
+            or getattr(self, "_clarify_listen", False)
+            or self._answer_playing()
+        ):
+            return False
+        if self._conversation_open:
+            self._set_wake_status(self._idle_listen_status())
+            return False
+        self._wake_busy = True
+        threading.Thread(
+            target=self._run_keyword_listen,
+            name="marvinos-chat-keyword-listen",
+            daemon=True,
+        ).start()
+        return False
+
+    def _run_keyword_listen(self) -> None:
+        forced = False
+        try:
+            alive = (
+                self._wake_thread is not None
+                and self._wake_thread.is_alive()
+                and not self._wake_stop.is_set()
+            )
+            if not alive:
+                forced = not bool(self.cfg.get("wake_listen", True))
+                self._start_wake_listen(force=True)
+            keyword = self._wake_word()
+            self._handle_wake(keyword, keyword)
+        except Exception as exc:  # noqa: BLE001
+            self._wake_busy = False
+            self._set_wake_status(f"Listen failed: {exc}")
+        finally:
+            if (
+                forced
+                and not self._conversation_open
+                and not self.cfg.get("wake_listen", True)
+                and not self._ask_busy
+                and not self._speaking
+            ):
+                GLib.idle_add(self._stop_forced_wake_listen)
+
+    def _stop_forced_wake_listen(self) -> bool:
+        if (
+            getattr(self, "_wake_listen_forced", False)
+            and not self.cfg.get("wake_listen", True)
+            and not self._conversation_open
+            and not self._wake_busy
+            and not self._ask_busy
+        ):
+            self._stop_wake_listen()
+            self._release_gpu_session()
+            self._refresh_wake_label()
+        return False
+
     def _handle_wake(self, transcript: str, matched: str | None = None) -> None:
         self._wake_busy = True
+        self._acquire_gpu_session()
         keywords = self._wake_keywords()
         keyword = matched or any_keyword_heard(transcript, keywords) or self._wake_word()
         remainder = strip_any_wake_word(transcript, keywords)
@@ -4427,6 +5367,7 @@ class ChatWindow(Adw.ApplicationWindow):
             self._restore_speakers()
             if not queued:
                 self._wake_busy = False
+                self._release_gpu_session_if_listening()
                 if not self._wake_stop.is_set():
                     self._set_wake_status(None)
 
@@ -5064,6 +6005,11 @@ class ChatWindow(Adw.ApplicationWindow):
             self._chat_transcript("speech_skip", reason=reason, detail="nothing speakable")
             return
         self._last_spoken_answer = spoken
+        self._speech_id = int(getattr(self, "_speech_id", 0) or 0) + 1
+        speech_id = self._speech_id
+        self._speech_pending = True
+        self._speaking = True
+        self._held_tts = None
         # Unified voice API — same Voice… path as acks / Test / wake.
         # Closing the chat window stops playback via _on_close_request → _stop_speech.
         # Re-merge disk prefs so a Save in Files (or a prior Test) is honored.
@@ -5098,7 +6044,11 @@ class ChatWindow(Adw.ApplicationWindow):
             return synthesize_pref(self.client, spoken, self.cfg, reload=True)
 
         def done(audio, err):
+            if speech_id != int(getattr(self, "_speech_id", 0) or 0):
+                return False
             if err or not audio:
+                self._speech_pending = False
+                self._speaking = False
                 self._stop_thinking_sound()
                 self._deaf_wake_for(0.5)
                 self._speech_failed(reason, str(err or "speech failed"))
@@ -5109,6 +6059,10 @@ class ChatWindow(Adw.ApplicationWindow):
             self._speech_log(
                 reason, True, f"tts bytes={len(audio)} voice={opts.get('voice')!r}"
             )
+            if getattr(self, "_speech_paused", False):
+                self._held_tts = (audio, "answer")
+                return False
+            self._speech_pending = False
             self._play_tts_audio(audio, role="answer")
             return False
 
@@ -5139,10 +6093,14 @@ class ChatWindow(Adw.ApplicationWindow):
                     pass
                 self._status_speech_proc = None
             if self._speech_proc is not None and self._speech_proc.poll() is None:
+                old = self._speech_proc
                 try:
-                    self._speech_proc.terminate()
+                    if getattr(self, "_speech_paused", False):
+                        old.send_signal(signal.SIGCONT)
+                    old.terminate()
                 except OSError:
                     pass
+            self._speech_pending = False
             self._speaking = True
             self._barge_armed_at = max(self._barge_armed_at, time.time() + 1.2)
         ext = "mp3" if audio[:3] == b"ID3" or audio[:2] == b"\xff\xfb" else "wav"
@@ -5293,10 +6251,13 @@ class ChatWindow(Adw.ApplicationWindow):
                 self.client.chat_session_clear(self.chat_session_id)
             except Exception as exc:  # noqa: BLE001
                 self._ask_log(f"chat-session clear failed err={exc}")
+        self._show_deep_state(False)
         self.ask_history = []
         self.ask_paths = []
         self.ask_context = ""
         self.ask_view.get_buffer().set_text("")
+        if getattr(self, "chat_entry", None) is not None:
+            self.chat_entry.get_buffer().set_text("")
         self.search_again.set_active(False)
         self.ask_status.set_text("")
         self.ask_steps.set_visible(False)
@@ -5334,7 +6295,10 @@ class ChatWindow(Adw.ApplicationWindow):
     def start_host_diagnosis(self, unit: str = "") -> None:
         self._host_diagnosis_unit = unit or ""
         label = unit or "a failed MarvinOS service"
-        self.ask_view.get_buffer().set_text(f"What failed with {label}, and what should I check next?")
+        question = f"What failed with {label}, and what should I check next?"
+        self.ask_view.get_buffer().set_text(question)
+        if getattr(self, "chat_entry", None) is not None:
+            self.chat_entry.get_buffer().set_text(question)
         self.notify("Chat is using host diagnosis. This question does not search your files.")
         self.present()
         self.submit_ask()
@@ -5351,6 +6315,7 @@ class ChatApp(Adw.Application):
         self._pending_diagnose = ""
         self._pending_train_voice = False
         self._pending_ask = ""
+        self._pending_listen = False
 
     def do_command_line(self, command_line):
         args = list(command_line.get_arguments() or [])
@@ -5366,6 +6331,7 @@ class ChatApp(Adw.Application):
         self._pending_ask_path = path
         self._pending_diagnose = diagnose
         self._pending_train_voice = "--train-voice" in args
+        self._pending_listen = "--listen" in args
         ask = ""
         if "--ask" in args:
             index = args.index("--ask")
@@ -5396,6 +6362,10 @@ class ChatApp(Adw.Application):
         if ask:
             win.ask_view.get_buffer().set_text(ask)
             GLib.idle_add(win.submit_ask)
+        listen = self._pending_listen
+        self._pending_listen = False
+        if listen:
+            GLib.idle_add(win.begin_keyword_listen)
 
 
 def main() -> None:

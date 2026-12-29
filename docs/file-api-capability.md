@@ -64,6 +64,38 @@ embedding model for `rag`, vision model for `vision`.
 
 Interactive calls yield indexing the same way `/ask` does.
 
+## GPU session lease
+
+Any local app can reserve this host's Ollama GPU with the shared lease.
+MarvinOS Chat sends that acquire as soon as it hears the wake keyword and
+continues the spoken turn while the grant arrives. The lease stays until
+Chat goes back to listening for the keyword.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/gpu/session` | Whether a lease is active, and which app holds it |
+| `POST` | `/gpu/session` | `acquire`, `refresh`, `release`, or `status` |
+
+`POST /gpu/session` body:
+
+```json
+{"action":"acquire","owner":"chat","reason":"wake","ttl_sec":45}
+```
+
+A successful acquire returns `lease_id` as soon as the lease is written.
+Indexers stop claiming new GPU work at that point. Send that value as
+`X-MarvinOS-Gpu-Lease` on later File API calls. Refresh before the lease
+expires. Release when the app no longer needs the GPU.
+
+While a lease is active:
+
+- indexers stop claiming new GPU work
+- other `/llm/*`, Ask, GPU search, ranking, and sanitize calls return `429`
+- inbound fleet `/peer/ollama` generate, chat, and embed requests return `429`
+- Whisper and TTS stay available
+
+The desktop helper is `Client.gpu_session(...)`.
+
 ## Desktop helper
 
 `desktop/gnome/net.py` `Client` already sends the token and identity. Prefer

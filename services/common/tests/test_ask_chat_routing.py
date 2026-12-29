@@ -38,6 +38,19 @@ class AskChatRoutingTests(unittest.TestCase):
         self.assertTrue(file_api._is_casual_chat_intent("thanks"))
         self.assertTrue(file_api._is_casual_chat_intent("tell me a joke"))
         self.assertTrue(file_api._is_casual_chat_intent("sounds good"))
+        self.assertTrue(
+            file_api._is_casual_chat_intent(
+                "Well that sounds cold to me, does it sound cold to you?"
+            )
+        )
+        self.assertTrue(
+            file_api._is_casual_chat_intent(
+                "that's not a picture of a tree, that's a picture of a metal thing"
+            )
+        )
+        self.assertFalse(file_api._is_casual_chat_intent("tell me about the weather in Philadelphia tonight"))
+        self.assertFalse(file_api._is_casual_chat_intent("what about tomorrow?"))
+        self.assertFalse(file_api._is_casual_chat_intent("show me a picture with a tree in it"))
 
     def test_public_adoption_overrides_a_file_plan(self) -> None:
         import main as file_api
@@ -68,6 +81,54 @@ class AskChatRoutingTests(unittest.TestCase):
         )
         self.assertEqual(decided.search_target, "rag")
         self.assertTrue(decided.search_target_unsure)
+
+    def test_pictures_of_trees_stay_on_local_files(self) -> None:
+        import main as file_api
+
+        plan = SimpleNamespace(
+            source="llm",
+            search_target="web",
+            search_target_unsure=False,
+        )
+        decided = file_api._plan_search_target(
+            "Can you show me pictures of trees?",
+            plan,
+        )
+        self.assertEqual(decided.search_target, "rag")
+        self.assertFalse(decided.search_target_unsure)
+        self.assertFalse(file_api._is_open_intent("Can you show me pictures of trees?"))
+        self.assertFalse(
+            file_api._is_open_intent(
+                "Hey, can you show me pictures of trees from the file system here that's local?"
+            )
+        )
+
+    def test_narrow_followup_reruns_the_original_file_search(self) -> None:
+        import main as file_api
+
+        req = file_api.AskRequest(
+            question="I like the trees to be the main stuff.",
+            mode="auto",
+            history=[
+                {
+                    "role": "user",
+                    "content": "all the files that contain pictures of trees.",
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "Could you help me narrow it down by specifying if you're "
+                        "looking for trees in a natural setting?"
+                    ),
+                },
+            ],
+        )
+        rewritten = file_api._rewrite_narrow_followup(req)
+        self.assertIn("pictures of trees", rewritten.question)
+        self.assertIn("main stuff", rewritten.question)
+        self.assertEqual(rewritten.mode, "both")
+        self.assertTrue(rewritten.search_again)
+        self.assertFalse(file_api._is_casual_chat_intent(rewritten.question))
 
 
 if __name__ == "__main__":

@@ -253,11 +253,13 @@ duplicate groups from the database without the per-path filter used by search.
 | Ask prepare / clarify | `POST /ask/prepare` | Token + identity |
 | Ask | `POST /ask` or `POST /ask/stream` | Token + identity |
 | Chat health | `GET /chat/health` | Token + identity |
-| Chat session | `GET /chat/sessions`, `POST /chat/sessions`, `GET /chat/sessions/{id}`, `POST /chat/sessions/{id}/clear`, `DELETE /chat/sessions/{id}` | Token + identity |
+| Chat session | `GET /chat/sessions`, `POST /chat/sessions`, `GET /chat/sessions/{id}`, `POST /chat/sessions/{id}/utterance`, `POST /chat/sessions/{id}/clear`, `DELETE /chat/sessions/{id}` | Token + identity |
 | Chat prepare / ask / stream | `/chat/sessions/{id}/prepare`, `/ask`, `/ask/stream` | Token + identity |
-| Chat one-shot ask | `POST /chat/ask` or `POST /chat/ask/stream` | Token + identity |
+| Chat one-shot ask | `POST /chat/prepare`, `POST /chat/ask`, or `POST /chat/ask/stream` | Token + identity |
 | Chat search | `POST /chat/search` | Token + identity |
+| Chat model and tools | `GET /chat/tools`, `POST /chat/sessions/{id}/model`, `POST /chat/sessions/{id}/tools` | Token + identity |
 | Launch Chat window | `POST /chat/launch` | Token + identity |
+| Chat deep thinking | `POST /chat/mcp`, `GET /chat/tools`, `POST /chat/sessions/{id}/deep-thinking`, `/deep-thinking/stream` | Token + identity. See [`file-api-chat-deep-thinking.md`](file-api-chat-deep-thinking.md) |
 | File metadata | `GET /files/{id}` | Token + identity + path ACL |
 | Thumbnail / bytes | `GET /files/{id}/content` | Token + identity + path ACL |
 | Lookup by path | `GET /files/by-path?path=` | Token + identity + path ACL |
@@ -266,7 +268,10 @@ duplicate groups from the database without the per-path filter used by search.
 | Open on host | `POST /open` | Token + identity + path ACL |
 | Show containing folder | `POST /reveal` | Token + identity + path ACL |
 | Reprocess one file | `POST /ops/reprocess` | Admin |
-| List Ollama models and role assignments | `GET /ops/models` | Admin |
+| List standard Ollama models, role assignments, and the DeepThink list | `GET /ops/models` | Admin |
+| Set the default DeepThink model | `POST /ops/models/deepthink-default` | Admin |
+| Query the standard Ollama models that fit on the GPU | `GET /ops/models/library` | Admin |
+| Install a model from the library list | `POST /ops/models/library/install` | Admin |
 | Pull an Ollama model here and on the fleet | `POST /ops/models/pull` | Admin |
 | Assign a model to chat, RAG, vision, summary, or ranking | `POST /ops/models/apply` | Admin |
 | Pause / resume indexing | `POST /ops/indexing` | Admin |
@@ -347,7 +352,8 @@ for about 10 seconds; the three indexing flags are refreshed on every read.
 - `indexing_paused`: the user Pause indexing control
 - `indexing_yielded`: a Search/Ask GPU request is holding indexers, or the
   short idle grace after that request is still running
-- `indexing_held`: `indexing_paused` or `indexing_yielded`
+- `indexing_held`: `indexing_paused`, `indexing_yielded`, or an active GPU session
+- `gpu_session_active`: a local app currently holds the shared Ollama GPU lease
 
 Status, load, and worker-activity polls do not yield indexing.
 
@@ -522,6 +528,11 @@ Interactive yield is separate from this control. GPU Search and Ask set
 `indexing_paused`. Manual Resume does not need to run after Ask; the yield
 lease ends on its own. If indexing was already paused by the user, ending a
 yield leaves it paused.
+
+A GPU session lease is also separate from Pause indexing. Chat sends that
+acquire when it hears the wake keyword and continues the spoken turn while
+File API grants the lease. The shared routes are `GET /gpu/session` and
+`POST /gpu/session`. See [`file-api-capability.md`](file-api-capability.md).
 
 ```bash
 # pause

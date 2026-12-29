@@ -16,7 +16,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from starlette.responses import Response
 
 # Prefer on-disk common over a stale venv site-packages copy.
@@ -37,6 +37,7 @@ from marvinos_common.access import (
 from marvinos_common.dictation_flag import dictation_active
 from marvinos_common.config import get_settings
 from marvinos_common.db import FSIRepository, utc_now
+from marvinos_common import gpu_session
 from marvinos_common import peer_links
 from marvinos_common.local_auth import (
     TOKEN_HEADER,
@@ -210,6 +211,8 @@ def _service_snapshot_receive_path(path: str) -> bool:
         "/ops/models/receive-status",
         "/ops/models/receive-pull",
         "/ops/models/receive-apply",
+        "/ops/deep-thinking/receive-status",
+        "/ops/deep-thinking/receive-run",
     }
 
 
@@ -254,6 +257,9 @@ async def user_access_middleware(request: Request, call_next) -> Response:
 
     principal = _parse_principal(request) if settings.enforce_user_access else None
     token = set_current_principal(principal)
+    lease_token = gpu_session.bind_request_lease(
+        request.headers.get(gpu_session.LEASE_HEADER)
+    )
     try:
         cred = peercred_from_request(request)
         service_receive = (
@@ -306,6 +312,7 @@ async def user_access_middleware(request: Request, call_next) -> Response:
                 )
         return await call_next(request)
     finally:
+        gpu_session.reset_request_lease(lease_token)
         reset_current_principal(token)
 
 
@@ -554,6 +561,14 @@ class RebuildRequest(BaseModel):
 
 class IndexingPauseRequest(BaseModel):
     paused: bool
+
+
+class GpuSessionRequest(BaseModel):
+    action: Literal["acquire", "refresh", "release", "status"] = "status"
+    owner: str = ""
+    reason: str = ""
+    lease_id: str = ""
+    ttl_sec: float | None = None
 
 
 class SnapshotCreateRequest(BaseModel):
@@ -2808,7 +2823,10 @@ def _filter_endpoint_avg_rows(rows: list | None, keep: set[str]) -> list[dict]:
 
 
 def _compute_status_payload() -> dict[str, Any]:
-    stats = repo.stats(vision_pipeline=bool(settings.vision_enabled))
+    stats = repo.stats(
+        vision_pipeline=bool(settings.vision_enabled),
+        vision_max_image_bytes=int(settings.vision_max_image_bytes),
+    )
     stats["rag_enabled"] = settings.rag_enabled
     stats["vision_enabled"] = settings.vision_enabled
     stats["scan_roots"] = [str(p) for p in settings.resolved_scan_roots()]
@@ -2853,9 +2871,12 @@ def _with_live_indexing_hold(payload: dict[str, Any]) -> dict[str, Any]:
     out = dict(payload)
     paused = repo.indexing_paused()
     yielded = repo.indexing_yielded()
+    session = gpu_session.public_status()
     out["indexing_paused"] = paused
     out["indexing_yielded"] = yielded
-    out["indexing_held"] = paused or yielded
+    out["indexing_held"] = repo.indexing_held()
+    out["gpu_session"] = session
+    out["gpu_session_active"] = bool(session.get("active"))
     return out
 
 
@@ -3005,7 +3026,10 @@ def _probe_endpoint(url: str, *, timeout: float = 2.5) -> dict[str, Any]:
 @app.get("/system/ops-insights")
 def ops_insights() -> dict[str, Any]:
     """Queue + endpoint + GPU snapshot for the Files Ops Insights dialog."""
-    stats = repo.stats(vision_pipeline=bool(settings.vision_enabled))
+    stats = repo.stats(
+        vision_pipeline=bool(settings.vision_enabled),
+        vision_max_image_bytes=int(settings.vision_max_image_bytes),
+    )
     jobs_by_type: list[dict[str, Any]] = []
     try:
         with repo.connect() as conn:
@@ -4328,8 +4352,19 @@ def _drain_indexer_gpu(timeout: float = _INTERACTIVE_DRAIN_SEC) -> None:
         time.sleep(0.25)
 
 
+def _require_gpu_session_access() -> None:
+    """Refuse Ollama work that does not belong to the active GPU session holder."""
+    if gpu_session.blocks_current_request():
+        raise HTTPException(
+            status_code=429,
+            detail="GPU reserved for an active voice session",
+            headers={"Retry-After": "5"},
+        )
+
+
 @contextmanager
 def _interactive_gpu_hold() -> Iterator[None]:
+    _require_gpu_session_access()
     repo.begin_interactive_yield()
     try:
         _drain_indexer_gpu()
@@ -4615,6 +4650,44 @@ def _search_fleet_replicas(
     return out
 
 
+def _widen_deep_selection(selected: list[str], pool: list[SearchHit], query: str) -> list[str]:
+    """Add more relevant documents for a deep-thinking answer."""
+    out = list(dict.fromkeys(p for p in selected if p))
+    if len(out) >= _DEEP_SOURCES:
+        return out
+    by_path = {h.path: h for h in pool}
+    picked = [by_path[p] for p in out if p in by_path]
+    docs_only = bool(picked) and not any(_is_media_hit(h) for h in picked)
+    no_code = bool(picked) and not any(_looks_like_code_file(h) for h in picked)
+    scores = [float(h.rag_score) for h in pool if h.rag_score is not None]
+    best = max(scores) if scores else 0.0
+    subject = _subject_tokens(query)
+    have_subj_resume = len(subject) >= 2 and any(_subject_named_resume(h, query) for h in picked)
+    seen = set(out)
+    words = [t.lower() for t in subject if len(t) >= 4]
+    extra: list[tuple[float, str]] = []
+    for hit in pool:
+        if not hit.path or hit.path in seen or hit.hidden_duplicate:
+            continue
+        if docs_only and _is_media_hit(hit):
+            continue
+        if no_code and _looks_like_code_file(hit):
+            continue
+        if _foreign_resume_for_subject(hit, query, have_subject_resume=have_subj_resume):
+            continue
+        ratio = float(hit.rag_score) / best if hit.rag_score is not None and best > 0 else 0.0
+        body = f"{hit.filename or ''} {hit.summary or ''} {hit.fact_card or ''}".lower()
+        overlap = sum(1 for w in words if w in body)
+        mentions = _mentions_query_subject(hit, query)
+        if not (mentions or ratio >= 0.7 or (overlap and ratio >= 0.6)):
+            continue
+        extra.append((ratio + 0.1 * overlap + (0.2 if mentions else 0.0), hit.path))
+        seen.add(hit.path)
+    extra.sort(key=lambda row: row[0], reverse=True)
+    out.extend(path for _, path in extra[: _DEEP_SOURCES - len(out)])
+    return out
+
+
 def _run_search(
     *,
     q: str,
@@ -4628,6 +4701,7 @@ def _run_search(
     scope: Literal["local", "fleet"] = "local",
     prefer_doc_classes: list[str] | None = None,
     restrict_path: str | None = None,
+    deep: bool = False,
 ) -> SearchResponse:
     fsi_hits: list[SearchHit] = []
     rag_hits: list[SearchHit] = []
@@ -4792,7 +4866,15 @@ def _run_search(
                     "limit": min(limit, ranker_budget),
                     "strategy": "batch",
                 }
-                resp = client.post(f"{settings.ranker_url.rstrip('/')}/rank", json=payload)
+                rank_headers = {}
+                lease = gpu_session.current_request_lease()
+                if lease:
+                    rank_headers[gpu_session.LEASE_HEADER] = lease
+                resp = client.post(
+                    f"{settings.ranker_url.rstrip('/')}/rank",
+                    json=payload,
+                    headers=rank_headers or None,
+                )
                 resp.raise_for_status()
                 data = resp.json()
                 ranked_hits: list[SearchHit] = []
@@ -4865,7 +4947,7 @@ def _run_search(
         # Ask: expansive retrieval for ranking, then a tight packed evidence set.
         # Search limit stays large (64+); packing must not pass all of that to the LLM.
         select_limit = (
-            min(max(limit, 8), 12)
+            (_DEEP_SOURCES if deep else min(max(limit, 8), 12))
             if force_rank
             else (4 if build_context else min(max(limit, 4), 6))
         )
@@ -4873,10 +4955,12 @@ def _run_search(
             merged_pool,
             ranking_query,
             ranker_selected=selected_paths,
-            per_channel=2,
+            per_channel=4 if deep else 2,
             limit=select_limit,
             prefer_doc_classes=prefer_doc_classes,
         )
+        if deep and force_rank:
+            selected_paths = _widen_deep_selection(selected_paths, merged_pool, ranking_query)
         # Ensure selected docs stay visible in results even if ranker truncated them.
         by_path = {c.path: c for c in candidates}
         for path in selected_paths:
@@ -4944,6 +5028,11 @@ def _run_search(
         selected_paths = [c.path for c in candidates[:3]]
         for c in candidates[:3]:
             c.selected = True
+    if deep and force_rank and mode == "rag" and selected_paths:
+        selected_paths = _widen_deep_selection(selected_paths, candidates, ranking_query)
+        chosen = set(selected_paths)
+        for c in candidates:
+            c.selected = c.path in chosen
 
     if build_context and (selected_paths or candidates):
         paths = selected_paths or [c.path for c in candidates[:3]]
@@ -4993,6 +5082,22 @@ class AskRequest(BaseModel):
     restrict_path: str | None = None
     # Optional plan from POST /ask/prepare so Chat can acknowledge before RAG.
     retrieval_plan: dict[str, Any] | None = None
+    # Deep thinking gathers context here and answers with Magnitude afterwards.
+    _defer_answer: bool = PrivateAttr(default=False)
+    # Chat model chosen for this conversation.
+    _answer_model: str = PrivateAttr(default="")
+
+
+def _deferring_answer(req: Any) -> bool:
+    return bool(getattr(req, "_defer_answer", False))
+
+
+def _answer_model_for(req: Any) -> str:
+    return getattr(req, "_answer_model", "") or settings.answer_model.strip() or settings.summary_model
+
+
+_DEEP_CONTEXT_CHARS = 72_000
+_DEEP_SOURCES = 24
 
 
 def _assistant_name_tokens(name: str | None) -> set[str]:
@@ -5188,7 +5293,35 @@ _CASUAL_CHAT_RE = re.compile(
     r"|\blet'?s\s+(?:chat|talk)\b"
     r"|\bwhat\s+do\s+you\s+think\b"
     r"|\bhow\s+was\s+your\s+(?:day|night)\b"
+    r"|\b(?:sounds?|seems?)\b"
+    r"|\bto\s+(?:me|you)\b"
+    r"|\b(?:i\s+think|i\s+feel|i\s+guess)\b"
+    r"|\b(?:that(?:'s|\s+is)\s+not|i\s+meant)\b"
+    r"|\b(?:does|did|do|would|could)\s+(?:it|that|this|you)\b"
     r")",
+    re.IGNORECASE,
+)
+_FACTUAL_LOOKUP_RE = re.compile(
+    r"(?:"
+    r"\btell\s+me\b"
+    r"|\b(?:search|find|look\s+up|look\s+for|locate)\b"
+    r"|\b(?:history|adoption|weather|forecast|temperature|tomorrow|tonight)\b"
+    r"|\b(?:who|what|where|when|why|how)\b"
+    r"|\b(?:explain|describe|define|compare|summar(?:y|ize)|list)\b"
+    r")",
+    re.IGNORECASE,
+)
+_FILE_REQUEST_RE = re.compile(
+    r"(?:"
+    r"\b(?:find|search|locate|look\s+up|look\s+for|show|open|play|display)\b"
+    r"|\bdo\s+you\s+have\b"
+    r"|\bare\s+there\s+(?:any\s+)?(?:invoices?|receipts?|statements?|files?|documents?|photos?)\b"
+    r")",
+    re.IGNORECASE,
+)
+_CONVERSATION_PLAN_RE = re.compile(
+    r"\b(?:personal|conversation|conversational|chat|chit[\s-]?chat|small\s+talk|"
+    r"opinion|greeting|interaction|reaction)\b",
     re.IGNORECASE,
 )
 _INFO_REQUEST_RE = re.compile(
@@ -5266,6 +5399,22 @@ def _is_open_intent(question: str) -> bool:
     text = (question or "").strip()
     if not text or not _OPEN_INTENT_RE.search(text):
         return False
+    # A folder of every matching picture or file is a results-folder request.
+    if re.search(
+        r"\b(?:all|every)\b.{0,32}\b(?:pictures?|photos?|images?|files?|results?)\b",
+        text,
+        re.IGNORECASE,
+    ) or re.search(
+        r"\b(?:open|show|see|display)\b.{0,40}\bfolder\b.{0,40}"
+        r"\b(?:pictures?|photos?|images?|files?|results?)\b",
+        text,
+        re.IGNORECASE,
+    ) or re.search(
+        r"\b(?:pictures|photos|images|files)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
     # Pure status questions should not also trigger open.
     if _is_health_intent(text) and not re.search(
         r"\b(?:show|open|play|display)\b.+\b(?:file|resume|photo|video|music|pdf)\b",
@@ -5293,14 +5442,27 @@ def _is_casual_chat_intent(question: str) -> bool:
     text = (question or "").strip()
     if not text:
         return False
-    if _is_health_intent(text) or _is_open_intent(text) or _is_fileish_intent(text):
+    if _is_health_intent(text) or _is_open_intent(text):
         return False
-    if _CASUAL_CHAT_RE.search(text):
+    if _FILE_REQUEST_RE.search(text):
+        return False
+    if re.search(
+        r"\b(?:hello|hi|hey|thanks|thank\s+you|good\s+(?:morning|afternoon|evening|night)|"
+        r"what\s+can\s+you\s+do|who\s+are\s+you|tell\s+me\s+a\s+joke|"
+        r"let'?s\s+(?:chat|talk)|what\s+do\s+you\s+think|"
+        r"how\s+was\s+your\s+(?:day|night))\b",
+        text,
+        re.IGNORECASE,
+    ):
         return True
+    if _CASUAL_CHAT_RE.search(text) and not _FACTUAL_LOOKUP_RE.search(text):
+        return True
+    if _is_fileish_intent(text):
+        return False
     # Proper nouns / org names (Tamman, Vincent, Linux) → search, not chit-chat.
     if _has_named_topic(text):
         return False
-    if _INFO_REQUEST_RE.search(text):
+    if _INFO_REQUEST_RE.search(text) or _FACTUAL_LOOKUP_RE.search(text):
         return False
     # Short chit-chat without a content interrogative → converse, don't search files.
     words = text.split()
@@ -5314,6 +5476,24 @@ def _is_casual_chat_intent(question: str) -> bool:
     return False
 
 
+def _plan_is_conversation(plan: Any) -> bool:
+    intent = str(getattr(plan, "intent", "") or "")
+    return bool(_CONVERSATION_PLAN_RE.search(intent))
+
+
+def _should_chat_instead_of_search(question: str, plan: Any = None) -> bool:
+    if _is_casual_chat_intent(question):
+        return True
+    if plan is None or not _plan_is_conversation(plan):
+        return False
+    text = (question or "").strip()
+    if not text or _is_health_intent(text) or _is_open_intent(text):
+        return False
+    if _FILE_REQUEST_RE.search(text) or _FACTUAL_LOOKUP_RE.search(text):
+        return False
+    return True
+
+
 def _chat_answer(
     req: AskRequest,
     *,
@@ -5322,10 +5502,15 @@ def _chat_answer(
     chat_history: str,
 ) -> AskResponse:
     name = assistant_name or "MarvinOS"
+    if _deferring_answer(req):
+        return AskResponse(question=req.question, mode=req.mode, answer="", local_intent="chat")
     system = (
         f"You are {name}, a friendly local desktop assistant for MarvinOS. "
         "You can chat casually, and you can also help with local files when asked. "
-        "Do not invent contents of the user's files. If they ask about files, say you can search them. "
+        "Continue the conversation naturally. React to what the person just said. "
+        "You may use facts already established in this conversation. "
+        "Do not invent new facts, and do not invent contents of the user's files. "
+        "If they ask about files, say you can search them. "
         "Keep answers concise and natural for spoken replies."
     )
     prompt = (
@@ -5335,7 +5520,7 @@ def _chat_answer(
         f"{name}:"
     )
     answer = ollama.generate(
-        settings.answer_model.strip() or settings.summary_model,
+        _answer_model_for(req),
         prompt,
         system=system,
         options={"temperature": 0.6, "num_predict": 512},
@@ -5674,7 +5859,78 @@ def _hits_for_paths(paths: list[str]) -> list[SearchHit]:
     return hits
 
 
-def _build_ask_context(question: str, search_result: SearchResponse) -> str:
+def _deep_excerpt(text: str, tokens: list[str], budget: int) -> str:
+    """Keep the passages of a document that best match the question."""
+    text = text.strip()
+    if len(text) <= budget:
+        return text
+    size = min(1_200, max(400, budget // 2))
+    chunks = [text[i : i + size] for i in range(0, len(text), size)]
+    words = [t.lower() for t in tokens if len(t) >= 3]
+
+    def score(i: int) -> tuple[int, int]:
+        low = chunks[i].lower()
+        return (-sum(low.count(w) for w in words), i)
+
+    keep = max(1, budget // size)
+    picked = sorted(sorted(range(len(chunks)), key=score)[:keep])
+    return "\n…\n".join(chunks[i].strip() for i in picked)[:budget]
+
+
+def _deep_ask_context(question: str, search_result: SearchResponse, context: str, budget: int) -> str:
+    """Add document text and summaries so the large model sees more of each source."""
+    room = budget - len(context)
+    if room < 1_000:
+        return context[:budget]
+    by_path = {h.path: h for h in search_result.results}
+    hits = [
+        by_path[p]
+        for p in (search_result.selected_paths or [])
+        if p in by_path and not str(p).startswith(("http://", "https://"))
+    ]
+    if not hits:
+        return context
+    hits.sort(key=lambda h: float(h.rag_score or 0.0), reverse=True)
+    from marvinos_common.yaml_doc import strip_fact_card_chunks
+
+    tokens = list(_subject_tokens(question)) + list(_facet_tokens(question))
+    per_doc = max(1_200, min(12_000, room // len(hits) - 200))
+    bits: list[str] = []
+    for hit in hits:
+        if room < 500:
+            break
+        body = ""
+        rec = None
+        if hit.id is not None and not hit.host_id:
+            try:
+                rec = repo.get_by_id(hit.id)
+            except Exception:
+                rec = None
+        if rec is not None and rec.path == hit.path and _principal_may_read(rec.path):
+            body = (getattr(rec, "extracted_text", None) or "").strip()
+        if not body:
+            body = strip_fact_card_chunks((hit.fact_card or hit.summary or "").strip(), max_chars=per_doc)
+        if not body:
+            continue
+        excerpt = _deep_excerpt(body, tokens, min(per_doc, room - 200))
+        block = f"### Source: {hit.filename}\nPath: {hit.path}\nDocument text:\n{excerpt}"
+        bits.append(block)
+        room -= len(block) + 2
+    if not bits:
+        return context
+    extra = "\n\n".join(bits)
+    return (f"{context}\n\n{extra}" if context else extra)[:budget]
+
+
+def _office_file_text(path: str) -> str:
+    """Indexed text of one file the caller may read."""
+    rec = repo.get_by_path(path)
+    if rec is None or not _principal_may_read(rec.path):
+        return ""
+    return str(getattr(rec, "extracted_text", None) or "")
+
+
+def _build_ask_context(question: str, search_result: SearchResponse, *, deep: bool = False) -> str:
     context = (search_result.context or "").strip()
     if context:
         return context
@@ -5690,14 +5946,14 @@ def _build_ask_context(question: str, search_result: SearchResponse) -> str:
             h.selected = True
     # Newer documents first — then cap. Truncating before the sort used to keep
     # stale named resumes and drop the freshest Documents CV.
-    hits = _sort_hits_newest_first(hits)[:10]
+    hits = _sort_hits_newest_first(hits)[: _DEEP_SOURCES if deep else 10]
     search_result.selected_paths = [h.path for h in hits]
 
     # Prefer attributed lines (with resume location synthesis) over raw card dumps.
     from marvinos_common.yaml_doc import select_attributed_lines, strip_fact_card_chunks
 
     bits = []
-    budget = 24_000
+    budget = _DEEP_CONTEXT_CHARS // 2 if deep else 24_000
     used = 0
     subject = _subject_tokens(question)
     for hit in hits:
@@ -5764,7 +6020,7 @@ def _build_ask_context(question: str, search_result: SearchResponse) -> str:
                 json={
                     "user_query": question,
                     "paths": paths,
-                    "max_chars": 24_000,
+                    "max_chars": budget,
                     "include_excerpts": False,
                     "select_yaml_parts": True,
                     "lines_only": True,
@@ -5802,7 +6058,7 @@ def _host_diagnosis_events(req: AskRequest) -> Iterator[dict[str, Any]]:
             "Explain this host failure from the context only.\n\n"
             f"Question: {req.question}\n\nContext:\n{context}\n"
         )
-    model = settings.answer_model.strip() or settings.summary_model
+    model = _answer_model_for(req)
     answer = ""
     model_ok = False
     try:
@@ -5841,7 +6097,13 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
     from marvinos_common.prompts import PromptLoader
 
     prompts = PromptLoader(settings.prompts_dir)
-    req = _rewrite_search_choice(req)
+    defer = _deferring_answer(req)
+    chosen_model = getattr(req, "_answer_model", "")
+    req = _rewrite_narrow_followup(_rewrite_search_choice(req))
+    if defer:
+        req._defer_answer = True
+    if chosen_model:
+        req._answer_model = chosen_model
     assistant_name = (req.assistant_name or "").strip() or None
     if req.mode == "host-diagnosis":
         yield from _host_diagnosis_events(req)
@@ -6006,6 +6268,19 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         "prefer_doc_classes": prefer_doc_classes,
     }
 
+    if _should_chat_instead_of_search(question_for_retrieval, retrieval_plan) or _should_chat_instead_of_search(
+        req.question, retrieval_plan
+    ):
+        yield {"type": "status", "step": "answer", "label": "Chatting…"}
+        chat = _chat_answer(
+            req,
+            assistant_name=assistant_name,
+            identity=identity,
+            chat_history=chat_history,
+        )
+        yield {"type": "result", "data": chat.model_dump()}
+        return
+
     # Model could not tell what information to retrieve — ask instead of guessing.
     if req.mode == "auto":
         from marvinos_common.ask_retrieval_plan import WEB_RAG_CLARIFY
@@ -6022,6 +6297,10 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         retrieval_plan.search_target_unsure = False
     req.mode = _resolve_auto_mode(req.mode, retrieval_plan)
 
+    if defer and retrieval_plan.needs_clarification and retrieval_plan.clarify_question.strip():
+        chat = _chat_answer(req, assistant_name=assistant_name, identity=identity, chat_history=chat_history)
+        yield {"type": "result", "data": chat.model_dump()}
+        return
     if retrieval_plan.needs_clarification and retrieval_plan.clarify_question.strip():
         clarify = retrieval_plan.clarify_question.strip()
         yield {
@@ -6127,7 +6406,10 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 "retrieval_query": web_query,
             }
             try:
-                web_hits, web_context = _web_hits_and_context(web_query)
+                if defer:
+                    web_hits, web_context = _web_hits_and_context(web_query, deep=True)
+                else:
+                    web_hits, web_context = _web_hits_and_context(web_query)
             except HTTPException as exc:
                 if req.mode == "web":
                     raise
@@ -6221,7 +6503,8 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 q=retrieval_query,
                 mode=_file_search_mode(req.mode),
                 # Expansive FTS+RAG pool; pairwise bubble sort ranks the head.
-                limit=max(req.limit, 64),
+                limit=max(req.limit, 128 if defer else 64),
+                deep=defer,
                 rank=True,
                 build_context=False,
                 force_rank=True,
@@ -6245,7 +6528,7 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 "sources": len(selected),
                 "hits": len(search_result.results),
             }
-            if _search_needs_narrowing(search_result):
+            if not defer and _search_needs_narrowing(search_result):
                 count = int(search_result.match_count or search_result.candidate_count or 0)
                 clarify = _narrow_search_question(
                     question_for_retrieval,
@@ -6268,8 +6551,9 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 yield {"type": "result", "data": result.model_dump()}
                 return
 
+        context_cap = _DEEP_CONTEXT_CHARS if defer else 24_000
         if use_sticky_context:
-            context = sticky_context[:24_000]
+            context = sticky_context[:context_cap]
             selected = list(search_result.selected_paths or selected)
             yield {
                 "type": "status",
@@ -6310,12 +6594,12 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                             json={
                                 "user_query": req.question,
                                 "paths": file_paths,
-                                "max_chars": 24_000,
+                                "max_chars": context_cap // 2 if defer else 24_000,
                                 "include_excerpts": False,
                                 "select_yaml_parts": True,
                                 "lines_only": True,
                                 "subject_tokens": subject,
-                                "max_lines_per_doc": 40,
+                                "max_lines_per_doc": 400 if defer else 40,
                             },
                         )
                         if resp.status_code == 200:
@@ -6327,12 +6611,18 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 except Exception as exc:
                     log.info(f"ask context build failed err={exc}")
 
-            context = _build_ask_context(req.question, search_result)
+            if defer:
+                context = _build_ask_context(req.question, search_result, deep=True)
+                if req.mode != "web":
+                    file_cap = context_cap * 2 // 3 if web_context else context_cap
+                    context = _deep_ask_context(question_for_retrieval or req.question, search_result, context, file_cap)
+            else:
+                context = _build_ask_context(req.question, search_result)
             if req.mode == "web":
                 context = web_context or context
             elif web_context:
-                file_budget = 12_000 if context else 0
-                web_budget = 24_000 - min(len(context), file_budget)
+                file_budget = (context_cap * 2 // 3 if defer else 12_000) if context else 0
+                web_budget = context_cap - min(len(context), file_budget)
                 context = "\n\n".join(
                     part
                     for part in (
@@ -6350,8 +6640,8 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 ]
                 search_result.selected_paths = selected
             # Hard ceiling — answer model cannot use 100k+ char dumps.
-            if len(context) > 24_000:
-                context = context[:24_000]
+            if len(context) > context_cap:
+                context = context[:context_cap]
             selected = list(search_result.selected_paths or selected)
             for h in search_result.results:
                 h.selected = h.path in set(selected)
@@ -6386,6 +6676,32 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
                 + prompt
             )
 
+        if defer:
+            from marvinos_common.ask_grounding import ask_citations
+
+            result = AskResponse(
+                question=req.question,
+                mode=req.mode,
+                answer="",
+                selected_paths=selected,
+                results=search_result.results,
+                context_chars=len(context),
+                assembled_context=context or "",
+                reused_sources=reused,
+                reused_context=use_sticky_context,
+                citations=ask_citations(selected),
+                retrieval_query=retrieval_query,
+                question_for_retrieval=question_for_retrieval,
+                fts_tokens=list(fts_tokens),
+                subject_tokens=list(subject),
+                retrieval_plan=retrieval_plan.as_status() if retrieval_plan else None,
+                prefer_doc_classes=list(prefer_doc_classes),
+                search_again=bool(req.search_again),
+                scope=getattr(req, "scope", None) or "local",
+            )
+            yield {"type": "result", "data": result.model_dump()}
+            return
+
         yield {
             "type": "status",
             "step": "answer",
@@ -6394,7 +6710,7 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
         }
 
         answer = ollama.generate(
-            settings.answer_model.strip() or settings.summary_model,
+            _answer_model_for(req),
             prompt,
             options={
                 "temperature": 0.2,
@@ -6450,7 +6766,7 @@ def _ask_events(req: AskRequest) -> Iterator[dict[str, Any]]:
             prefer_doc_classes=list(prefer_doc_classes),
             search_again=bool(req.search_again),
             scope=getattr(req, "scope", None) or "local",
-            answer_model=settings.answer_model.strip() or settings.summary_model,
+            answer_model=_answer_model_for(req),
         )
         yield {"type": "result", "data": result.model_dump()}
     except HTTPException as exc:
@@ -6517,6 +6833,53 @@ def _rewrite_search_choice(req: AskRequest) -> AskRequest:
     return AskRequest(**payload)
 
 
+_NEW_ASK_RE = re.compile(
+    r"^\s*(?:hey[, ]+)?(?:can you|could you|please|tell me|search|find|"
+    r"show me|open|what|where|who|when|why|how)\b",
+    re.IGNORECASE,
+)
+
+
+def _assistant_asked_followup(text: str) -> bool:
+    from marvinos_common.ask_retrieval_plan import is_search_choice_clarify
+
+    spoken = (text or "").strip()
+    if not spoken:
+        return False
+    if is_search_choice_clarify(spoken):
+        return True
+    lowered = spoken.lower()
+    if "narrow it down" in lowered or "narrow down" in lowered:
+        return True
+    return spoken.endswith("?")
+
+
+def _rewrite_narrow_followup(req: AskRequest) -> AskRequest:
+    """Turn a narrowing answer back into a search of the original question."""
+    history = list(req.history or [])
+    if len(history) < 2:
+        return req
+    prev_role, prev_question = _history_role_content(history[-2])
+    last_role, last_answer = _history_role_content(history[-1])
+    if prev_role != "user" or last_role != "assistant":
+        return req
+    if not _assistant_asked_followup(last_answer) or not prev_question.strip():
+        return req
+    follow = (req.question or "").strip()
+    if not follow or _NEW_ASK_RE.search(follow):
+        return req
+    payload = req.model_dump()
+    payload["question"] = f"{prev_question.strip()} {follow}".strip()
+    payload["history"] = [
+        item.model_dump() if hasattr(item, "model_dump") else item for item in history[:-2]
+    ]
+    payload["retrieval_plan"] = None
+    payload["search_again"] = True
+    if payload.get("mode") in {None, "", "auto", "web"}:
+        payload["mode"] = "both"
+    return AskRequest(**payload)
+
+
 def _file_search_mode(mode: str) -> str:
     if mode in _FILE_SEARCH_MODES:
         return mode
@@ -6564,10 +6927,11 @@ def _plan_search_target(question: str, plan: Any) -> Any:
     return plan
 
 
-def _web_hits_and_context(query: str) -> tuple[list[SearchHit], str]:
+def _web_hits_and_context(query: str, *, deep: bool = False) -> tuple[list[SearchHit], str]:
     from web_research import web_page_text, web_research
 
-    data = web_research(query, 3)
+    data = web_research(query, 6 if deep else 3)
+    page_chars = 10_000 if deep else 3500
     pages = {
         str(page.get("url") or ""): page
         for page in (data.get("pages") or [])
@@ -6596,7 +6960,7 @@ def _web_hits_and_context(query: str) -> tuple[list[SearchHit], str]:
                 selected=True,
             )
         )
-        bits.append(f"Web source: {title}\nURL: {url}\n{body[:3500]}".strip())
+        bits.append(f"Web source: {title}\nURL: {url}\n{body[:page_chars]}".strip())
     return hits, "\n\n".join(bits).strip()
 
 
@@ -6613,7 +6977,7 @@ def _prepare_ask(req: AskRequest) -> AskPrepareResponse:
     )
     from marvinos_common.prompts import PromptLoader
 
-    req = _rewrite_search_choice(req)
+    req = _rewrite_narrow_followup(_rewrite_search_choice(req))
     assistant_name = (req.assistant_name or "").strip() or None
     question_for_retrieval = _strip_assistant_name(req.question, assistant_name) or req.question
     try:
@@ -6673,6 +7037,15 @@ def _prepare_ask(req: AskRequest) -> AskPrepareResponse:
             question=question_for_retrieval,
             acknowledgment="",
             clarify_question=plan.clarify_question.strip(),
+            retrieval_plan=plan.as_status(),
+        )
+    if _should_chat_instead_of_search(question_for_retrieval, plan) or _should_chat_instead_of_search(
+        req.question, plan
+    ):
+        return AskPrepareResponse(
+            action="local",
+            question=question_for_retrieval,
+            acknowledgment="I'll answer that.",
             retrieval_plan=plan.as_status(),
         )
     if req.mode == "auto":
@@ -7001,6 +7374,65 @@ def _systemctl_indexer_units(cmd: str) -> dict[str, str]:
     after = {unit: _unit_active(unit) for unit in _INDEXER_UNITS}
     log.info("indexer services %s units=%s", cmd, after)
     return after
+
+
+def _gpu_session_uid() -> int | None:
+    principal = get_current_principal()
+    if principal is None:
+        return None
+    try:
+        return int(principal.uid)
+    except (TypeError, ValueError):
+        return None
+
+
+def _gpu_session_response(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    status = gpu_session.public_status()
+    out = {"ok": True, **status}
+    if payload:
+        out["lease_id"] = str(payload.get("lease_id") or "")
+        out["expires_at"] = payload.get("expires_at")
+    return out
+
+
+@app.get("/gpu/session")
+def gpu_session_status() -> dict[str, Any]:
+    """Shared GPU session status. Whisper and TTS are never held by this lease."""
+    return _gpu_session_response()
+
+
+@app.post("/gpu/session")
+def gpu_session_control(req: GpuSessionRequest) -> dict[str, Any]:
+    """Acquire, refresh, or release the host GPU session lease.
+
+    Any local app can use this. While the lease is active, other Ollama GPU
+    work waits or is refused, including inbound fleet sessions. Whisper and
+    TTS stay available. The holder sends ``X-MarvinOS-Gpu-Lease`` on later
+    File API calls.
+    """
+    action = (req.action or "status").strip().lower()
+    if action == "status":
+        return _gpu_session_response()
+    try:
+        if action == "acquire":
+            held = gpu_session.acquire(
+                owner=req.owner,
+                reason=req.reason,
+                uid=_gpu_session_uid(),
+                ttl_sec=req.ttl_sec,
+            )
+            return _gpu_session_response(held)
+        if action == "refresh":
+            held = gpu_session.refresh(req.lease_id, ttl_sec=req.ttl_sec)
+            return _gpu_session_response(held)
+        if action == "release":
+            gpu_session.release(req.lease_id)
+            return _gpu_session_response()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    raise HTTPException(status_code=400, detail="unknown GPU session action")
 
 
 @app.post("/ops/indexing")
@@ -8617,6 +9049,8 @@ def public_config() -> dict[str, Any]:
 from capability_api import register_capability_routes  # noqa: E402
 from chat_api import register_chat_routes  # noqa: E402
 from models_api import register_model_routes  # noqa: E402
+from generator_api import register_generator_routes  # noqa: E402
+from office_api import register_office_routes  # noqa: E402
 from vision_api import register_vision_routes  # noqa: E402
 
 register_capability_routes(
@@ -8627,6 +9061,8 @@ register_capability_routes(
     to_host_path=to_host_path,
 )
 register_model_routes(app, repo=repo)
+register_office_routes(app)
+register_generator_routes(app)
 register_vision_routes(
     app,
     repo=repo,
@@ -8677,4 +9113,9 @@ register_chat_routes(
     interactive_hold=lambda: _interactive_gpu_hold(),
     search_files=lambda **kwargs: search(**kwargs),
     launch_chat=lambda payload: _launch_chat_via_agent(payload),
+    file_text=lambda path: _office_file_text(path),
 )
+
+from deep_thinking import recover_after_restart as _recover_deep_thinking  # noqa: E402
+
+_recover_deep_thinking()

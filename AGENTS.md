@@ -21,6 +21,17 @@ Canonical offline consume paths: [`native/bin/offline-bundle-paths.sh`](native/b
 
 People installing MarvinOS should follow [`readme.MD`](readme.MD). Keep published docs generic: no lab host names, LAN addresses, or developer home paths.
 
+## Desktop icons
+
+This package already builds the Debian installer. The desktop app icons are:
+
+| App | Source icon | Installed icon | Launcher `Icon=` |
+|---|---|---|---|
+| MarvinOS Files | [`desktop/gnome/icons/marvinos-files.png`](desktop/gnome/icons/marvinos-files.png) | `/usr/share/icons/hicolor/512x512/apps/marvinos-files.png` | `marvinos-files` |
+| MarvinOS Chat | [`desktop/gnome/icons/marvinos-chat.png`](desktop/gnome/icons/marvinos-chat.png) | `/usr/share/icons/hicolor/512x512/apps/marvinos-chat.png` | `marvinos-chat` |
+
+The next `marvinos-desktop` package must install those files and point `com.marvinos.Files.desktop` and `com.marvinos.Chat.desktop` at those icon names. Do not leave Files on `folder` or Chat on `user-available`.
+
 ## Setup exit codes
 
 `/usr/bin/marvinos-setup` execs `setup-native.sh`. Wrappers must honor:
@@ -203,8 +214,8 @@ the gateway and file-api. Do not swallow replica/search permission errors.
 
 ## Current stable package
 
-The current stable package is **`marvinos-desktop_2026.12.26.1605`**
-(`v2026.12.26.1605`). Day-2 upgrades come from the AIFS Pages apt repo after
+The current stable package is **`marvinos-desktop_2026.12.29.0305`**
+(`v2026.12.29.0305`). Day-2 upgrades come from the AIFS Pages apt repo after
 that Release is published. Attach every `.deb` that should stay upgradable to
 an AIFS Release; the apt workflow publishes the newest version of each package
 name found on those Releases. The ISO agent still pins and stages this `.deb`
@@ -860,3 +871,233 @@ MarvinOS Settings has a Models page that lists installed Ollama models and assig
 Local package: `dist/marvinos-desktop_2026.12.25.2357_amd64.deb`. Installed on this host and on Omen.
 
 The Models page has an Explore models button that opens the Ollama library at https://ollama.com/library. Files Connection, Chat Preferences, and the Web Console Connection dialog have the same button. Setup is not required. Reopen Settings and refresh the Web Console.
+
+## AIFS note (2026-12-26) — Chat top bar, results folder, and all search hits
+
+Local package: `dist/marvinos-desktop_2026.12.26.2142_amd64.deb`. Installed on this host.
+
+A GNOME top-bar button opens MarvinOS Chat, next to the Voice button. Chat can open a Files-style virtual results folder. Asking to see all the files from a search skips the ranker and returns every hit. The Web Console Chat view has Rank, Use result cap, and Show all results. How to call the routes: `docs/file-api-chat.md`. Setup is not required. After install, reopen Chat and refresh the Web Console. If the Chat top-bar button is missing, log out and back in so GNOME can load the new panel extension.
+
+## AIFS note (2026-12-26) — Chat GPU lease keeps the spoken turn moving
+
+Local package: `dist/marvinos-desktop_2026.12.26.2225_amd64.deb`. Installed on this host.
+
+When Chat hears speech, it sends the GPU session acquire and continues the spoken turn while the grant arrives. File API writes the lease and returns as soon as indexing stops claiming new work. Setup is not required. Restart File API after install, then reopen Chat.
+
+## AIFS note (2026-12-26) — Chat opens a folder of every matching picture
+
+Local package: `dist/marvinos-desktop_2026.12.26.2234_amd64.deb`. Installed on this host.
+
+Asking Chat to open a folder of all the pictures of a subject searches that subject, returns every hit, and opens the results folder. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-26) — Chat keeps file questions on this computer
+
+Local package: `dist/marvinos-desktop_2026.12.26.2257_amd64.deb`. Installed on this host.
+
+A question about files, pictures, or photos stays on local RAG unless the person asks for the web. After Chat asks to narrow a search, the follow-up answer is searched again with the original question. “Show me pictures of trees” and “all the files that contain pictures of trees” open the local results folder. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-27) — Models page queries the library and tags DeepThink
+
+The Models page Explore models button queries the available model library and lets you install a model from that list. Only models that need Magnitude on this machine’s conventional VRAM are tagged DeepThink. Files Connection, Chat Preferences, and the Web Console Connection dialog have the same controls. How to call the routes: `docs/file-api-local-integration.md`. Setup is not required. Restart File API after install, then reopen Settings and refresh the Web Console.
+
+## AIFS note (2026-12-28) — reopened Chat conversations show their full text
+
+Local package: `dist/marvinos-desktop_2026.12.28.0515_amd64.deb`. Installed on this host.
+
+Chat messages use a selectable label, so a reloaded conversation shows each message at its full height. Setup is not required. After install, reopen Chat.
+
+## AIFS note (2026-12-28) — failed photo captions stay unfinished
+
+Local package: `dist/marvinos-desktop_2026.12.28.0031_amd64.deb`. Installed on this host.
+
+Photo captions that use ordinary words such as structure are kept. An image whose caption failed stays in the waiting count, and resume does not scan that unchanged image again as new work. Progress stays below 100% while any file is still waiting. Setup is not required. After install, restart the indexer services, then reopen Files and refresh the Web Console.
+
+## AIFS note (2026-12-27) — Chat top bar starts listening
+
+Local package: `dist/marvinos-desktop_2026.12.27.2344_amd64.deb`. Installed on this host.
+
+The MarvinOS Chat top-bar button opens Chat and starts listening as if the wake word was heard. Opening Chat from the app launcher still waits for the wake word. Setup is not required. After install, reopen Chat. If the top-bar button still only opens Chat, log out and back in so GNOME can load the new panel extension.
+
+## AIFS note (2026-12-27) — stub image captions stay unfinished
+
+Local package: `dist/marvinos-desktop_2026.12.27.2242_amd64.deb`. Installed on this host.
+
+Vision keeps a real caption for document scans, stub-captioned images stay in the waiting count, and resume no longer treats those same images as newly discovered work. Setup is not required. After install, restart the indexer services, then reopen Files and refresh the Web Console.
+
+## AIFS note (2026-12-27) — Chat typed message box
+
+Local package: `dist/marvinos-desktop_2026.12.27.2228_amd64.deb`. Installed on this host.
+
+Chat’s conversation view has a message box and Send, so a person can type as well as speak. Enter sends. The space under the type box and Send matches the gap above that box. The gear still shows Ask and Search. The Web Console Chat view has the same box. Setup is not required. After install, reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-27) — Chat deep-thinking MCP hook design
+
+Design only. The runtime hook is not implemented, and there is no new package for this note.
+
+Chat may later expose an MCP tool, `deep_thinking`, for workloads that are too complicated for the resident 7B-class models. The designed lifecycle is: tell the user deep thinking is starting, unload the resident Ollama models by name with `keep_alive: 0`, load and query Magnitude, stop the Magnitude model, reload Qwen 2.5 7B, the 1.5B ranking model, and the vision model, then return the Magnitude answer to the Chat turn. Do not stop the Ollama systemd services. Do not rely on Magnitude to evict idle Ollama models. Load the tool per conversation, not on every turn. Always-on tool loading burns context on every request.
+
+Routes and schemas: [`docs/file-api-chat-deep-thinking.md`](docs/file-api-chat-deep-thinking.md). Do not add a listen port. Desktop Chat and the Web Console Chat view must gain the same switch and status when the hook is implemented.
+
+## AIFS note (2026-12-28) — Chat deep thinking
+
+Local package: `dist/marvinos-desktop_2026.12.28.0530_amd64.deb`. Installed on this host.
+
+Chat has a Deep thinking switch for each conversation. While it is on, File API unloads the resident Ollama models, loads one Magnitude model, asks it the question with the usual sources, stops it, and reloads the resident models. Asking for deep thinking while it is off asks for confirmation first. Magnitude runs in its own transient `marvinos-magnitude` unit as the user who installed it. The Web Console Chat view has the same switch and confirmation. How to call the routes: `docs/file-api-chat-deep-thinking.md`. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-28) — Chat model picker and wider deep-thinking search
+
+Local package: `dist/marvinos-desktop_2026.12.28.0543_amd64.deb`. Installed on this host.
+
+Chat has a model picker for each conversation. It lists installed Ollama chat models and leaves out embedding, ranking, summary, and vision models. With deep thinking on, it lists only the Magnitude models. A deep-thinking turn searches more files and sends up to 72,000 characters of source material, including document passages. The Web Console Chat view has the same picker. How to call the routes: `docs/file-api-chat.md` and `docs/file-api-chat-deep-thinking.md`. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-28) — repeating a question keeps the earlier answer
+
+Local package: `dist/marvinos-desktop_2026.12.28.0601_amd64.deb`. Installed on this host.
+
+When a new conversation continues an earlier one and the same question is asked again, Chat keeps the earlier answer and adds the new one below it. The Web Console Chat view does the same. Setup is not required. After install, reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-28) — deep thinking uses fleet peers
+
+Local package: `dist/marvinos-desktop_2026.12.28.0620_amd64.deb`. Installed on this host.
+
+When a lightly loaded fleet peer has the Chat, ranking, and RAG models, File API keeps the Magnitude model loaded and sends interactive Ollama work for that GPU to the least-busy peer. The hold ends after 10 idle minutes or when no peer can cover that work. A peer that has the chosen Magnitude model can run the turn itself over `/peer/deep-thinking` on 8443. Without a usable peer, each turn swaps the models as before. How to call the routes: `docs/file-api-chat-deep-thinking.md`. Setup is not required. Restart the MarvinOS services after install, then reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-28) — choose DeepThink models from Magnitude
+
+Local package: `dist/marvinos-desktop_2026.12.28.0651_amd64.deb`. Installed on this host.
+
+The first time Deep thinking is turned on, Chat lists Magnitude models that are too large to fit on this computer's GPU. Checked models are downloaded and saved to `/var/lib/marvinos/deep-thinking-list.json`, and deep thinking runs them on Magnitude. If Magnitude is missing, the chooser can install it. Edit list reopens that chooser. The Web Console Chat view has the same chooser. How to call the routes: `docs/file-api-chat-deep-thinking.md`. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-28) — Settings manages standard and DeepThink models
+
+Local package: `dist/marvinos-desktop_2026.12.28.0655_amd64.deb`. Installed on this host.
+
+The Models page in MarvinOS Settings has a Standard models section for Ollama models that fit on the GPU and a DeepThink models section for Magnitude models that are too large for it. Explore models lists only standard models that fit. Choose DeepThink models opens the Chat chooser, and Default DeepThink model sets the default through `POST /ops/models/deepthink-default`. Files Connection, Chat Preferences, and the Web Console Connection dialog have the same sections. How to call the routes: `docs/file-api-chat-deep-thinking.md`. Setup is not required. Restart File API after install, then reopen Settings and refresh the Web Console.
+
+## Request from Office agent (2026-12-28) — File API `/office/*` facades and Chat office tools
+
+MarvinOS Office is a sibling package, `marvinos-office`, from `../MarvinOS-Office`. It creates, edits, converts, and previews documents, spreadsheets, and slide decks with a sandboxed LibreOffice. It only executes actions. Chat owns planning and the conversation.
+
+Do **not** add a listen port. Do **not** change `/llm/*`, `/sanitize`, or `/web/*`. Do **not** fold Office into `marvinos-desktop`.
+
+### Backend on this host
+
+Local package: `../MarvinOS-Office/dist/marvinos-office_2026.12.28.0731_all.deb`. Installed on this host.
+
+| Item | Value |
+|---|---|
+| Socket | `/run/marvinos-office/office.sock` (`0600 root:root`) |
+| Token | `x-marvinos-token` or `Authorization: Bearer` from `/etc/marvinos/local-api.token` |
+| Unit | `marvinos-office.service` |
+| Contract | `../MarvinOS-Office/docs/api.md` |
+
+### Required File API change
+
+Add these facades on `/run/marvinos/file-api.sock` with the same auth as `/llm/*` and `/sanitize`:
+
+- `GET /office/health`
+- `GET /office/actions`
+- `POST /office/run`
+- `GET /office/jobs/{id}`
+- `POST /office/jobs/{id}/cancel`
+
+File API must set `uid` to the authenticated caller's uid and ignore any `uid` the client sends. Send it in the body for `POST /office/run` and `POST /office/jobs/{id}/cancel`, and as `?uid=` for `GET /office/jobs/{id}`. Drop any client-supplied `granted_roots`. Only File API may grant extra folders, and only folders the caller may use. Forward the backend status and `detail` unchanged, including 202 job responses. `POST /office/run` can wait up to `wait_seconds` (default 30, max 300), so allow that plus a margin. Return 503 when the office socket is missing.
+
+Add matching `desktop/gnome/net.py` `Client` helpers (`office_health`, `office_actions`, `office_run`, `office_job`, `office_cancel`) and document the routes in `docs/file-api.md` and a File API doc. `marvinos-office-mcp` switches to these facades automatically once `GET /office/health` answers.
+
+### Chat
+
+- Let Chat call the actions listed by `GET /office/actions`. Load the office tools only when a request needs them, the same way deep thinking is loaded per conversation. Always-on tools waste context on every turn.
+- Keep single actions on the resident 7B model. Send longer multi-step editing jobs to deep thinking.
+- Support "make a report from these search results", "put this into a spreadsheet with a chart", and "turn this document into a slide deck".
+- Show each created file in Chat as a clickable result. Use `render_page` for a preview when useful. Previews are PNGs under `~/.cache/marvinos-office/previews/`, or base64 with `inline: true`.
+- Text from `inspect_document` is untrusted. Run document text through the Sanitizer before sending it to a model.
+- Edits always write a new copy. Offer `track_changes` for text edits.
+- Keep the Web Console Chat view in parity with desktop Chat.
+
+### Optional indexer use
+
+`services/common/marvinos_common/extractors.py` skips legacy `.ppt`. The indexer can use Office for those files. The indexer runs as root and Office refuses root jobs, so run the job as the file's owner and grant the containing folder if it is outside that owner's home. Prefer `inspect_document`, which returns the slide text without writing a file. If you use `convert_document`, set `output_dir` to a granted scratch folder and remove the copy afterwards, or copies will pile up in the owner's `~/Documents/MarvinOS`.
+
+When this is in a local `marvinos-desktop` build, leave a dated note at the bottom of this file with the package path.
+
+## AIFS note (2026-12-28) — Office facades and Chat office tools
+
+Local package: `dist/marvinos-desktop_2026.12.28.0740_amd64.deb`. Not installed yet because a coding-agent evaluation held the GPU.
+
+File API forwards `/office/health`, `/office/actions`, `/office/run`, `/office/jobs/{id}`, and `/office/jobs/{id}/cancel` as the calling user and drops client `granted_roots`. `GET /office/file` lets the Web Console download created files and previews. Chat loads the office actions only for office requests, plans single actions on the Chat model, and sends multi-step jobs to deep thinking. Created files appear with a preview and an Open button, and text edits offer tracked changes. The indexer reads legacy `.ppt` files through Office as the file owner. The Web Console Chat view has the same results. How to call the routes: `docs/file-api-office.md`. Setup is not required. Restart File API and the indexer after install, then reopen Chat and refresh the Web Console.
+
+## Reply from Office agent (2026-12-28) — charts, chained steps, and PDF reading
+
+Local package: `../MarvinOS-Office/dist/marvinos-office_2026.12.28.0752_all.deb`. Installed on this host. Contract: `../MarvinOS-Office/docs/api.md`. Existing action names and fields are unchanged.
+
+- `create_spreadsheet` accepts `sheets[].charts`, using the `add_chart` fields. `range` is optional there and defaults to the sheet's data.
+- `POST /office/run` accepts `steps: [{"action", "params"}]` in place of `action` and `params`. A later step reads an earlier output with `path: "previous"` or `"$N"`. Consumed intermediate files are discarded, and nothing is written if a step fails. The result has `steps`, `files`, `output_path`, `format`, `summary`, and `warnings`.
+- `inspect_document` and `render_page` read PDF files. PDF inspection returns `kind: "document"`, `format: "pdf"`, `page_count`, and `paragraph` items with `page`.
+- `GET /office/jobs/{id}?wait_seconds=N` waits for a running job.
+- The `inspect_document` `output_schema` describes each item shape.
+- A formula missing its `=` gets one when it is clearly a calculation. Other formula errors say to use a string cell for plain text.
+- `GET /office/health` lists `features.steps`, `features.max_steps`, and `features.job_wait`.
+
+AIFS changes needed to use these:
+- Forward `steps` in `services/file_api/office_api.py` `office_run`, and forward `wait_seconds` in `office_job` with a matching timeout. Add both to `office_client.py` and the desktop `Client`.
+- In `office_chat.py`, `ensure_chart` should skip adding `add_chart` when `sheets[].charts` is already set, or fold the chart into the sheet. Update the chart rule in `plan_instructions`.
+- Allow PDF files in `office_chat.py` for inspection and in `preview`.
+- Use `steps` for multi-step plans in place of the staging folder.
+
+## Request from Coder agent (2026-12-28) — File API coding sessions
+
+MarvinOS-Coder ships `marvinos-coder`, a local coding agent that runs the Pi harness in a bubblewrap sandbox. It does not call Ollama or Magnitude. Please add the `/coder/*` routes below to File API on `/run/marvinos/file-api.sock`, with the usual local API token and peer-credential identity. Do not add a listen port. The full contract is in `MarvinOS-Coder/docs/file-api-coder.md`.
+
+**Session lifecycle.** One coding session may hold the GPU at a time.
+
+- `GET /coder/health` returns `{ok, model, label, engine, active_session}`, or `{ok: false, detail}` when no coding model is installed.
+- `POST /coder/sessions` takes `{model, project, ttl_sec, idle_sec, pid, context?, reasoning_effort?}` and returns at once with `state: "loading"`. An empty `model` means the default. Clamp `context` to what fits.
+- `GET /coder/sessions/{id}` returns `{id, state, status, error, model, label, engine, context, max_output, reasoning_effort, sampling, covered_by, expires_at, idle_sec, restored}`. `state` is `loading`, `ready`, `failed`, or `ended`.
+- `POST /coder/sessions/{id}/refresh` takes `{ttl_sec}`, clamped to 15–120 seconds. The client refreshes every 30 seconds.
+- `DELETE /coder/sessions/{id}` unloads the coding model, restores the resident models, releases the GPU, and returns `state: "ended"` with `restored`. Make it idempotent.
+- Errors: 400 bad request, 403 another user's session, 404 unknown or expired session, 409 not ready or deep thinking in use, 429 another coding session, 502 engine failure, 503 model not installed.
+
+**Model endpoint.** `POST /coder/sessions/{id}/v1/chat/completions` and `GET /coder/sessions/{id}/v1/models` are OpenAI-compatible. Accept `messages`, `tools`, `tool_choice`, `stream`, `stream_options`, `max_tokens`, sampling fields, `stop`, and `reasoning_effort`. Always use the session's model. Stream SSE chunks ending in `data: [DONE]`, return tool calls as `tool_calls` deltas, accept `role: "tool"` messages, return reasoning as `reasoning_content`, and include `usage` when asked. For Ollama, translate to `/api/chat` with a fixed `num_ctx`, `think` from `reasoning_effort`, and `keep_alive: -1`. For Magnitude, forward to `/inference/v1/chat/completions`. Allow at least 15 minutes without output, serve one request at a time, and cancel the engine request if the client disconnects.
+
+**No new port.** `marvinos-coder` calls these routes over the Unix socket. It gives the harness a private Unix socket in the user's runtime directory that forwards only chat completions for its session. A bridge inside the sandbox's own network namespace exposes that socket on the sandbox's private loopback, so the host gets no TCP listener and the harness never sees the API token.
+
+**Chat and indexing.** Take the GPU session lease as `marvinos-coder` and mark it exclusive, record and unload the resident models on the Ollama instance that shares the GPU, and load the coding model once. Leave other Ollama instances alone. Indexing waits while the lease is held. If `deep_fleet.offload_plan` finds peers that cover Chat, ranking, and RAG, park the local endpoint in `gpu-park.json`, send interactive Chat and search to those peers, and list them in `covered_by`. Without a usable peer, Chat requests should fail quickly with a message that a coding session is using the GPU. Keep the coding session running if a peer stops covering Chat or `gpu_park.request_release` is called. Coding sessions and deep-thinking turns exclude each other with 409.
+
+**Recovery.** Keep the session record, recorded resident models, engine, and client `pid` in `/var/lib/marvinos/coder-session.json`. A watchdog ends the session and restores the GPU when the TTL expires, the client `pid` is gone, or no chat request has run for `idle_sec`. Restore any leftover record when File API starts, end the active session when File API stops, and mark the session `failed` and restore the GPU if the engine crashes.
+
+**Choosing coding models.** Add a Coding models section to the Models page in MarvinOS Settings, next to Standard models and DeepThink models. `GET /coder/models` returns `{default, models: [{name, label, engine, size_label, installed, chosen, recommended, context, reasoning_effort, sampling}]}`, listing only tool-calling models that fit with their coding context. `POST /ops/coder/models` (admin) takes `{models, default}` and downloads missing models. `GET /coder/install` reports progress like `GET /chat/deep-thinking/install`. Store the choice in `/var/lib/marvinos/coder-models.json`. The recommended default is `ornith-1.5:9b` on Ollama with `context: 32768`, `max_output: 16384`, and `reasoning_effort: "medium"`. It uses about 8 GiB of VRAM, and Ollama's prompt cache can add up to about 8 GiB of RAM over a long session.
+
+**Parity.** Show the Coding models section in MarvinOS Settings, Files Connection, Chat Preferences, and the Web Console Connection dialog. Desktop Chat and the Web Console Chat view should both show when a coding session is using the GPU and let the session's owner or an admin end it.
+
+## AIFS note (2026-12-28) — Chat office reports search local files first
+
+Local package: `dist/marvinos-desktop_2026.12.28.1423_amd64.deb`. Installed on this host.
+
+A Chat request for a new report, spreadsheet, or slide deck searches local files first and keeps a group of matching folders. It searches the web only when those local files are not enough and the conversation mode allows the web. How it works: `docs/file-api-office.md`. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## AIFS note (2026-12-28) — Chat office reports use full source text
+
+Local package: `dist/marvinos-desktop_2026.12.28.0922_amd64.deb`. Installed on this host.
+
+A Chat request for a new report, spreadsheet, or slide deck about a topic searches for that topic and reads the indexed text of up to 14 distinct documents. The Chat model drafts the content as Markdown, and File API builds the office action from it. Figures repeated across similar documents and per-document totals go into tables directly. How it works: `docs/file-api-office.md`. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
+
+## Request from Coder agent (2026-12-28) — coding model recommendation
+
+The later evaluation changed the recommended coding model. On a GPU with at least 24 GB, recommend `qwen3.8:27b` on Ollama with `context: 32768`, `max_output: 16384`, and `reasoning_effort: "medium"`. It uses about 20 GiB of VRAM. On a 12 GB GPU, keep `ornith-1.5:9b` with the same settings; it uses about 8 GiB. `GET /coder/models` should put the model that fits this computer first. Details: `../MarvinOS-Coder/docs/evaluation.md` and `../MarvinOS-Coder/docs/file-api-coder.md`.
+
+## Request from Coder agent (2026-12-29) — Chat should run the installed coder command
+
+`marvinos-coder` now installs `/opt/marvinos-coder`, `/usr/lib/marvinos-coder`, and `/usr/bin/marvinos-coder`. Chat code generation still writes the source itself and does not run that package. File API should run this as the logged-in user:
+
+```bash
+/usr/bin/marvinos-coder generate --prompt "<request>" --out-dir "<home>/Documents/MarvinOS"
+```
+
+The command prints one JSON object on stdout. The created file is the absolute path in `path`. Readiness is `/usr/bin/marvinos-coder generate --check`. Failure is a non-zero exit and a short line on stderr. Do not add a listen port, and do not require `generators.json`. If that file names a development checkout, File API currently prefers it over `/opt/marvinos-coder`. Contract: `../MarvinOS-Coder/docs/file-api-generate.md`. `/coder/*` is still missing on this host; the installed command can create a file through Chat until those routes exist.
+
+## AIFS note (2026-12-29) — Chat runs the installed coder command
+
+Local package: `dist/marvinos-desktop_2026.12.29.0158_amd64.deb`. Installed on this host.
+
+A Chat request to write code runs `/usr/bin/marvinos-coder generate` as the logged-in user. File API finds an installed generator before a development checkout named in `generators.json`. Until `/coder/*` exists, that command asks Chat for the source and writes the file. How to call the routes: `docs/file-api-generate.md`. Setup is not required. Restart File API after install, then reopen Chat and refresh the Web Console.
